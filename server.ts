@@ -48,8 +48,10 @@ import {
   abortActiveRun,
   attachRunListener,
   findActiveRunByConversation,
+  findLatestRunByConversation,
   finishActiveRun,
   getActiveRun,
+  listActiveRunSummaries,
   markRunDetached,
   pushRunEvent,
   registerActiveRun,
@@ -1736,12 +1738,14 @@ app.post('/api/ai/stream', async (req, res) => {
   const requestLocale: 'zh-CN' | 'en-US' = req.body?.locale === 'en-US' ? 'en-US' : 'zh-CN';
   const requestAbort = new AbortController();
   let terminalEvent = 'none';
-  // 登记在途运行：对话带 conversationId 时，客户端断连不再杀任务——
-  // 服务端转入后台继续跑（detached），终态回写对话存档并通知；
-  // 无 conversationId 的运行（QQ 机器人等）保持断连即中止的旧语义。
+  // 登记在途运行：对话带 conversationId 或 conversationContextId 时，客户端切换对话/断连不再杀任务——
+  // 服务端转入后台继续跑（detached），终态先回写对话存档再通知前端；
+  // 仅完全无对话标识的匿名请求才在断连时中止。
   const runConversationId = typeof req.body?.conversationId === 'string' && req.body.conversationId ? req.body.conversationId : undefined;
-  const existingConversationRun = runConversationId
-    ? findActiveRunByConversation(runConversationId)
+  const runContextId = typeof req.body?.conversationContextId === 'string' && req.body.conversationContextId ? req.body.conversationContextId : undefined;
+  const canDetachToBackground = Boolean(runConversationId || runContextId);
+  const existingConversationRun = canDetachToBackground
+    ? findActiveRunByConversation(runConversationId, runContextId)
     : undefined;
   if (existingConversationRun) {
     clearInterval(heartbeat);
@@ -1757,13 +1761,14 @@ app.post('/api/ai/stream', async (req, res) => {
   const activeRun = registerActiveRun({
     requestId: aiRequestId,
     conversationId: runConversationId,
+    conversationContextId: runContextId,
     sessionId: sessionId ?? undefined,
     abort: requestAbort,
   });
   const onResponseClose = () => {
-    if (terminalEvent === 'none' && runConversationId) {
+    if (terminalEvent === 'none' && canDetachToBackground) {
       markRunDetached(activeRun);
-      console.warn('[AI:%s] client detached after %dms; run continues in background', aiRequestId, Date.now() - aiStartedAt);
+      console.warn('[AI:%s] client detached after %dms; run continues in background (conv=%s ctx=%s)', aiRequestId, Date.now() - aiStartedAt, runConversationId || '-', runContextId || '-');
       return;
     }
     if (!res.writableEnded) {
@@ -2467,10 +2472,10 @@ app.post('/api/ai/stream', async (req, res) => {
     clearInterval(heartbeat);
     res.off('close', onResponseClose);
     if (!res.writableEnded && !res.destroyed) res.end();
-    // 后台（detached）运行的收尾：把最终答复追加进对话存档并广播 ai:resumed，
-    // 用户回到该对话时自动刷新出结果；未脱离的连接由客户端自己保存，不写两遍。
+    // 后台（detached）运行的收尾：务必先落盘保存最终答复，再调用 finishActiveRun 关闭 attach 监听
+    // 并广播 ai:resumed，避免切回该对话的前端在落盘完成前读到旧消息。
     const terminalKind = terminalEvent === 'done' ? 'done' as const : 'error' as const;
-    finishActiveRun(activeRun, terminalKind, activeRun.text);
+    let finalPersistedContent = activeRun.text.trim();
     if (activeRun.detached && runConversationId) {
       const text = activeRun.text.trim();
       const failure = [...activeRun.events].reverse().find(event => event.type === 'error');
@@ -2481,7 +2486,7 @@ app.post('/api/ai/stream', async (req, res) => {
           ? (requestLocale === 'en-US' ? `[Decision needed]\n${askQuestion}` : `【需要你确认】\n${askQuestion}`)
           : (requestLocale === 'en-US' ? '(The background turn ended without text.)' : '(后台任务已结束，未产生文本)')))
         : `${text ? `${text}\n\n` : ''}${failureText}`;
-      // Await persistence BEFORE emitting ai:resumed so returning clients never fetch stale history.
+      finalPersistedContent = content;
       await appendJobResumeConversation(runConversationId, [
         ...(activeRun.latestPlan ? [{ role: 'system', content: serializeAgentPlanCheckpoint(activeRun.latestPlan.plan) }] : []),
         ...unconsumedSteers.map(steerText => ({ role: 'user', content: steerText })),
@@ -2489,6 +2494,7 @@ app.post('/api/ai/stream', async (req, res) => {
       ], activeRun.sessionId).catch(err => {
         console.warn('[AI:%s] failed to persist detached run: %s', aiRequestId, err instanceof Error ? err.message : String(err));
       });
+      finishActiveRun(activeRun, terminalKind, finalPersistedContent);
       const sid = activeRun.sessionId || 'local-workbench';
       io.to(workflowRunRoom(sid)).emit('ai:resumed', {
         type: 'ai:resumed',
@@ -2496,6 +2502,8 @@ app.post('/api/ai/stream', async (req, res) => {
         conversationId: runConversationId,
         preview: content.slice(0, 200),
       });
+    } else {
+      finishActiveRun(activeRun, terminalKind, finalPersistedContent);
     }
     console.log(
       '[AI:%s] request finalized outcome=%s aborted=%s elapsed=%dms',
@@ -2507,21 +2515,34 @@ app.post('/api/ai/stream', async (req, res) => {
   }
 });
 
-// ─── 后台 AI 运行管理：查询 / 续流 / 中止 ──────────────────────────────
-// 切换对话/窗口后任务不停止：客户端断连只是 detached，可凭 conversationId 找回。
+// ─── 后台 AI 运行管理：查询 / 列表 / 续流 / 中止 ────────────────────────
+// 切换对话/窗口后任务不停止：客户端断连只是 detached，可凭 conversationId 或 conversationContextId 找回。
 app.get('/api/ai/active', (req, res) => {
   const conversationId = String(req.query.conversationId || '');
-  if (!conversationId) {
-    res.status(400).json({ success: false, error: '缺少 conversationId' });
+  const conversationContextId = String(req.query.conversationContextId || '');
+  if (!conversationId && !conversationContextId) {
+    res.status(400).json({ success: false, error: '缺少 conversationId 或 conversationContextId' });
     return;
   }
-  const run = findActiveRunByConversation(conversationId);
+  const latest = findLatestRunByConversation(conversationId || undefined, conversationContextId || undefined);
+  const running = Boolean(latest && !latest.terminal);
   res.json({
     success: true,
-    running: Boolean(run),
-    requestId: run?.requestId,
-    startedAt: run?.startedAt,
-    textPreview: run?.text.slice(-200) || '',
+    running,
+    requestId: running ? latest?.requestId : undefined,
+    startedAt: latest?.startedAt,
+    finishedAt: latest?.finishedAt,
+    terminal: latest?.terminal ?? null,
+    completedRecently: Boolean(latest && latest.terminal),
+    terminalContent: latest?.terminal ? latest.terminalText : undefined,
+    textPreview: (latest?.terminalText || latest?.text || '').slice(-200),
+  });
+});
+
+app.get('/api/ai/active-runs', (_req, res) => {
+  res.json({
+    success: true,
+    runs: listActiveRunSummaries(),
   });
 });
 

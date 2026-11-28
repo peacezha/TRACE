@@ -1,1 +1,1 @@
-export const LAB_VERSION = '1.9.2';
+export const LAB_VERSION = '1.9.3';

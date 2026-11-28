@@ -3,8 +3,10 @@ import {
   abortActiveRun,
   attachRunListener,
   findActiveRunByConversation,
+  findLatestRunByConversation,
   finishActiveRun,
   getActiveRun,
+  listActiveRunSummaries,
   markRunDetached,
   pushRunEvent,
   registerActiveRun,
@@ -79,6 +81,37 @@ describe('activeRuns（后台 AI 运行登记处）', () => {
     expect(abort.signal.aborted).toBe(false); // 断连不再中止
     abortActiveRun(run);
     expect(abort.signal.aborted).toBe(true); // 显式停止仍生效
+  });
+
+  it('tracks runs by conversationContextId, exposes summaries, and finds recently finished runs on return', () => {
+    const abortA = new AbortController();
+    const abortB = new AbortController();
+    const runA = registerActiveRun({ requestId: 'bg-a', conversationId: 'conv-bg-a', conversationContextId: 'ctx-bg-a', abort: abortA });
+    const runB = registerActiveRun({ requestId: 'bg-b', conversationContextId: 'ctx-bg-b', abort: abortB });
+
+    // 即使新对话尚未拿到持久化 conversationId，仍可凭 conversationContextId 找回在途运行
+    expect(findActiveRunByConversation(undefined, 'ctx-bg-b')?.requestId).toBe('bg-b');
+
+    markRunDetached(runA);
+    expect(abortA.signal.aborted).toBe(false);
+    pushRunEvent(runA, { type: 'content', content: '后台分析完成结果' });
+    finishActiveRun(runA, 'done', '后台分析完成结果');
+
+    // 已完成任务仍可通过 findLatestRunByConversation 在 TTL 内找回终态
+    const latestA = findLatestRunByConversation('conv-bg-a');
+    expect(latestA?.terminal).toBe('done');
+    expect(latestA?.terminalText).toBe('后台分析完成结果');
+
+    // listActiveRunSummaries 同时覆盖在途运行与近期完成摘要
+    const summaries = listActiveRunSummaries();
+    expect(summaries.find(s => s.requestId === 'bg-b')?.running).toBe(true);
+    expect(summaries.find(s => s.requestId === 'bg-a')).toMatchObject({
+      running: false,
+      terminal: 'done',
+      conversationId: 'conv-bg-a',
+    });
+
+    finishActiveRun(runB, 'done', 'done');
   });
 });
 

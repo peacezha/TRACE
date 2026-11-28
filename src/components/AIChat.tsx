@@ -130,7 +130,7 @@ interface AIChatProps {
   onNewChat?: () => void;
   onForkFromMessage?: (index: number) => void;
   triggerAI?: { tabId: string; count: number }; // external trigger: increments → auto-respond to last user msg (agent mode)
-  activeConversationId?: string | null; // changes → abort any running AI request
+  activeConversationId?: string | null; // changes → detach view only; server run continues in background
   /** Stable per-conversation key; unlike sessionId it changes for every new chat. */
   conversationContextId?: string;
   loadingConversationId?: string | null; // non-null while a conversation is being loaded
@@ -157,6 +157,8 @@ interface AIChatProps {
   onStartWorkflowRun?: (message: string) => void;
   /** 提交前确保对话已入存档并返回 id：后台运行（detached）要凭 conversationId 回写结果 */
   onEnsureConversation?: (messages: Message[]) => Promise<string | null>;
+  /** 通知外层工作台刷新后台运行态列表（用于侧栏实时运行徽章与跨对话后台完成同步） */
+  onRunActivity?: () => void;
 }
 
 //  Provider defaults 
@@ -656,7 +658,7 @@ function AgentSettingsFields({
 // 
 // AIChat Component
 // 
-export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSkillsChange, messages, onMessagesChange, onNewChat, onForkFromMessage, triggerAI, activeConversationId, conversationContextId, loadingConversationId, onSaveToCluster, aiClusterControl, conversationSummary, onPickRemoteFolder, onOpenRemoteFolder, workspaceLayout = false, workspaceActionsRef, workspaceTargetLabel, workspaceTargetConnected = false, onOpenComputeBackend, jobStatusBar, onOpenWebPanel, onStartWorkflowRun, onEnsureConversation }: AIChatProps) {
+export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSkillsChange, messages, onMessagesChange, onNewChat, onForkFromMessage, triggerAI, activeConversationId, conversationContextId, loadingConversationId, onSaveToCluster, aiClusterControl, conversationSummary, onPickRemoteFolder, onOpenRemoteFolder, workspaceLayout = false, workspaceActionsRef, workspaceTargetLabel, workspaceTargetConnected = false, onOpenComputeBackend, jobStatusBar, onOpenWebPanel, onStartWorkflowRun, onEnsureConversation, onRunActivity }: AIChatProps) {
   const { locale, isEnglish, t } = useI18n();
   // AI Config
   // 惰性初始化：localStorage 同步读取 + JSON.parse 仅在挂载时执行一次；
@@ -1333,6 +1335,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
         throw new Error(errMsg);
       }
 
+      onRunActivity?.();
       reader = response.body!.getReader();
       agentReaderRef.current = reader;
       const decoder = new TextDecoder();
@@ -1716,14 +1719,18 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
               case 'steer_unconsumed':
                 setSteerNotice(isEnglish ? 'The turn ended before the steer was consumed; it is saved in the conversation.' : '本轮在插话生效前已结束，内容已存入对话，下一轮生效。');
                 break;
-              case 'ask':
+              case 'ask': {
                 if (fullText.trim()) addMessage({ role: 'assistant', content: fullText.trim() });
                 fullText = '';
                 setStreamingContent('');
                 userQuestions.handleEvent(event);
-                addMessage({ role: 'assistant', content: formatUserQuestionMessage(String(event.question || ''), event.options, isEnglish, event.optionDetails, event.questions) });
+                const formattedAsk = formatUserQuestionMessage(String(event.question || ''), event.options, isEnglish, event.optionDetails, event.questions);
+                if (messagesRef.current.at(-1)?.content !== formattedAsk) {
+                  addMessage({ role: 'assistant', content: formattedAsk });
+                }
                 setAiStatus(isEnglish ? 'Waiting for your answer…' : '正在等待你回答…');
                 break;
+              }
               case 'ask_resolved':
                 userQuestions.handleEvent(event);
                 break;
@@ -1766,30 +1773,41 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
                 setIsStreaming(false);
                 setStreamingContent('');
                 setStreamingReasoning('');
-                // detached 运行的终态由服务端追加进对话存档：这里重新拉取，
-                // 避免与服务端回写重复；拉取失败才退回本地追加
+                // 服务端已改为先落盘再结束流；这里拉取最新存档（必要时短重试 1 次），
+                // 仅当服务端记录不少于本地时覆盖，避免旧缓存盖掉答复；拉取失败才退回本地追加。
                 const fallbackText = resolveAgentDoneText(event.authoritative ? '' : fullText, event.content);
                 const fallbackThoughts = fullReasoning.trim() ? [{ step: 1, content: fullReasoning.trim() }] : undefined;
                 const convId = activeConversationId;
+                const beforeCount = messagesRef.current.length;
+                onRunActivity?.();
                 void (async () => {
-                  await new Promise(r => setTimeout(r, 400));
-                  if (!isCurrentAiRun(aiRunIdRef.current, runId)) return;
-                  try {
-                    const res = await fetch(`/api/conversations/${convId}`, {
-                      credentials: 'include' as RequestCredentials,
-                      headers: sessionId ? { 'X-SSH-Session-Id': sessionId } : {},
-                    });
-                    const data = await res.json();
-                    if (!isCurrentAiRun(aiRunIdRef.current, runId)) return;
-                    if (data?.success && Array.isArray(data.conversation?.messages)) {
-                      onMessagesChange(data.conversation.messages.filter(
-                        (m: any) => m && ['system', 'user', 'assistant'].includes(m.role) && typeof m.content === 'string',
-                      ));
-                      return;
+                  if (convId) {
+                    for (const waitMs of [120, 450]) {
+                      await new Promise(r => setTimeout(r, waitMs));
+                      if (!isCurrentAiRun(aiRunIdRef.current, runId)) return;
+                      try {
+                        const res = await fetch(`/api/conversations/${convId}`, {
+                          credentials: 'include' as RequestCredentials,
+                          headers: sessionId ? { 'X-SSH-Session-Id': sessionId } : {},
+                        });
+                        const data = await res.json();
+                        if (!isCurrentAiRun(aiRunIdRef.current, runId)) return;
+                        if (data?.success && Array.isArray(data.conversation?.messages)) {
+                          const loaded: Message[] = data.conversation.messages.filter(
+                            (m: any) => m && ['system', 'user', 'assistant'].includes(m.role) && typeof m.content === 'string',
+                          );
+                          if (loaded.length > beforeCount || (loaded.length >= beforeCount && loaded.at(-1)?.role === 'assistant')) {
+                            onMessagesChange(loaded);
+                            return;
+                          }
+                        }
+                      } catch { /* fall through to retry / local append */ }
                     }
-                  } catch { /* fall through to local append */ }
+                  }
                   if (!isCurrentAiRun(aiRunIdRef.current, runId)) return;
-                  if (fallbackText) addMessage({ role: 'assistant', content: fallbackText, ...(fallbackThoughts ? { thoughtSteps: fallbackThoughts } : {}) });
+                  if (fallbackText && messagesRef.current.at(-1)?.content !== fallbackText) {
+                    addMessage({ role: 'assistant', content: fallbackText, ...(fallbackThoughts ? { thoughtSteps: fallbackThoughts } : {}) });
+                  }
                 })();
                 setAiStatus(isAskDone
                   ? (isEnglish ? 'Waiting for your answer…' : '正在等待你回答…')
@@ -1838,25 +1856,53 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
     }
   };
 
-  // 回到某对话时若它有后台运行，自动 attach 接续显示
+  // 回到某对话时：若它仍在后台运行，自动 attach 接续实时流；若已于切走期间完成，立即从服务端拉取最新结果
   useEffect(() => {
-    if (!activeConversationId || aiRunningRef.current) return;
+    if ((!activeConversationId && !conversationContextId) || aiRunningRef.current) return;
     let cancelled = false;
     void (async () => {
       try {
-        const res = await fetch(`/api/ai/active?conversationId=${encodeURIComponent(activeConversationId)}`, {
+        const qs = new URLSearchParams();
+        if (activeConversationId) qs.set('conversationId', activeConversationId);
+        if (conversationContextId) qs.set('conversationContextId', conversationContextId);
+        const res = await fetch(`/api/ai/active?${qs.toString()}`, {
           credentials: 'include' as RequestCredentials,
           headers: sessionId ? { 'X-SSH-Session-Id': sessionId } : {},
         });
         const data = await res.json();
-        if (cancelled || !data?.success || !data.running || !data.requestId) return;
-        const runId = ++aiRunIdRef.current;
-        await attachToRun(String(data.requestId), runId);
+        if (cancelled || !data?.success) return;
+        if (data.running && data.requestId) {
+          const runId = ++aiRunIdRef.current;
+          await attachToRun(String(data.requestId), runId);
+          return;
+        }
+        if (data.completedRecently) {
+          if (activeConversationId) {
+            const convRes = await fetch(`/api/conversations/${activeConversationId}`, {
+              credentials: 'include' as RequestCredentials,
+              headers: sessionId ? { 'X-SSH-Session-Id': sessionId } : {},
+            });
+            const convData = await convRes.json();
+            if (!cancelled && convData?.success && Array.isArray(convData.conversation?.messages)) {
+              const loaded: Message[] = convData.conversation.messages.filter(
+                (m: any) => m && ['system', 'user', 'assistant'].includes(m.role) && typeof m.content === 'string',
+              );
+              if (loaded.length > messagesRef.current.length) {
+                onMessagesChange(loaded);
+              }
+            }
+          } else if (typeof data.terminalContent === 'string' && data.terminalContent.trim()) {
+            const text = data.terminalContent.trim();
+            if (messagesRef.current.at(-1)?.content !== text) {
+              addMessage({ role: 'assistant', content: text });
+            }
+          }
+        }
       } catch { /* 查询失败不影响对话 */ }
     })();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeConversationId]);
+  }, [activeConversationId, conversationContextId]);
 
   // Clear stream on new submit
 
@@ -1930,6 +1976,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
         setIsAiLoading(false);
         setIsStreaming(false);
       }
+      onRunActivity?.();
     }
   };
 

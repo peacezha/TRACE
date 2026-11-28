@@ -109,6 +109,19 @@ function conversationStorageKey(tab: Pick<ClusterTab, 'sessionId' | 'conversatio
 interface TabCallbacks {
   executeCommand: (cmd: string, waitAndCapture?: boolean, silent?: boolean) => Promise<string>;
   onMessagesChange: (msgs: Message[]) => void;
+  onEnsureConversation: (msgs: Message[]) => Promise<string | null>;
+}
+
+interface BackgroundRunSummary {
+  requestId: string;
+  conversationId?: string;
+  conversationContextId?: string;
+  sessionId?: string;
+  running: boolean;
+  terminal: 'done' | 'error' | null;
+  startedAt: number;
+  finishedAt?: number;
+  textPreview: string;
 }
 
 export default function App() {
@@ -470,6 +483,13 @@ export default function App() {
     for (const tab of tabs) {
       const storageKey = conversationStorageKey(tab);
       if (tab.messages.length === 0 || autoSaveSeenMessagesRef.current.get(storageKey) === tab.messages) continue;
+      // 若服务端正在后台执行该对话，禁止用前端本地缓存覆盖服务端正在回写的最新消息
+      if (
+        (tab.activeConversationId && backgroundRunningKeysRef.current.has(tab.activeConversationId))
+        || backgroundRunningKeysRef.current.has(tab.conversationContextId)
+      ) {
+        continue;
+      }
       autoSaveSeenMessagesRef.current.set(storageKey, tab.messages);
       const previousTimer = autoSaveTimersRef.current.get(storageKey);
       if (previousTimer) clearTimeout(previousTimer);
@@ -709,6 +729,163 @@ export default function App() {
     }
   }, [updateTab]);
 
+  // 后台在途运行同步：跨任务切换后保持服务端任务继续执行，实时把运行态同步到侧栏，
+  // 并在后台任务完成时自动拉取最新服务端消息回填到对应任务快照（防止旧快照覆盖）。
+  const backgroundRunningKeysRef = useRef<Set<string>>(new Set());
+  const syncedTerminalRunsRef = useRef<Set<string>>(new Set());
+  const [hasBackgroundRuns, setHasBackgroundRuns] = useState(false);
+
+  const syncConversationFromServer = useCallback(async (
+    conversationId: string,
+    targetSessionId: string,
+    expectedContextId?: string,
+    targetTaskId?: string,
+  ) => {
+    if (!conversationId) return;
+    try {
+      const res = await fetch(`/api/conversations/${encodeURIComponent(conversationId)}`, {
+        credentials: 'include' as RequestCredentials,
+        headers: targetSessionId ? { 'X-SSH-Session-Id': targetSessionId } : {},
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data?.success || !Array.isArray(data.conversation?.messages)) return;
+      const serverMessages: Message[] = data.conversation.messages.filter(
+        (m: any) => m && (m.role === 'system' || m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string',
+      );
+      if (serverMessages.length === 0) return;
+      const summary = String(data.conversation.summary || '');
+      const resolvedContextId = expectedContextId || String(data.conversation.contextKey || `saved-${conversationId}`);
+
+      // 若该对话正处于当前某标签页，且服务端消息更新更全，则原地无闪烁合并并更新 autoSave 哨兵
+      const matchingTab = tabsRef.current.find(t =>
+        t.activeConversationId === conversationId
+        || (expectedContextId && t.conversationContextId === expectedContextId),
+      );
+      if (matchingTab) {
+        const shouldReplace = serverMessages.length > matchingTab.messages.length
+          || (serverMessages.length === matchingTab.messages.length
+            && serverMessages.at(-1)?.content !== matchingTab.messages.at(-1)?.content);
+        if (shouldReplace) {
+          const sk = conversationStorageKey(matchingTab);
+          autoSaveConversationIdsRef.current.set(sk, conversationId);
+          autoSaveSeenMessagesRef.current.set(sk, serverMessages);
+          updateConversationTab(matchingTab.sessionId, matchingTab.conversationContextId, {
+            activeConversationId: conversationId,
+            messages: serverMessages,
+            ...(summary ? { conversationSummary: summary } : {}),
+          });
+        }
+      }
+
+      // 同步回填到对应 Lab 任务快照（即使该任务当前在后台未激活，切回去也立刻可见完整答复）
+      setLabState(state => {
+        let changed = false;
+        const tasks = state.tasks.map(task => {
+          const isMatch = (targetTaskId && task.id === targetTaskId)
+            || task.snapshot?.activeConversationId === conversationId
+            || (expectedContextId && task.snapshot?.conversationContextId === expectedContextId);
+          if (!isMatch) return task;
+          const prevMsgs = task.snapshot?.messages ?? [];
+          const shouldUpdateMsgs = serverMessages.length > prevMsgs.length
+            || (serverMessages.length === prevMsgs.length && serverMessages.at(-1)?.content !== prevMsgs.at(-1)?.content);
+          const needsId = task.snapshot?.activeConversationId !== conversationId;
+          if (!shouldUpdateMsgs && !needsId) return task;
+          changed = true;
+          return {
+            ...task,
+            updatedAt: new Date().toISOString(),
+            snapshot: {
+              messages: shouldUpdateMsgs ? serverMessages : prevMsgs,
+              activeConversationId: conversationId,
+              conversationContextId: task.snapshot?.conversationContextId || resolvedContextId,
+              conversationSummary: summary || task.snapshot?.conversationSummary || '',
+              sessionId: task.snapshot?.sessionId || targetSessionId,
+            },
+          };
+        });
+        return changed ? { ...state, tasks } : state;
+      });
+    } catch { /* 后台同步失败不打断前台操作 */ }
+  }, [setLabState, updateConversationTab]);
+
+  const refreshBackgroundRuns = useCallback(async () => {
+    try {
+      const res = await fetch('/api/ai/active-runs', { credentials: 'include' as RequestCredentials });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data?.success || !Array.isArray(data.runs)) return;
+      const runList = data.runs as BackgroundRunSummary[];
+      const liveKeys = new Set<string>();
+      const finishedRuns: BackgroundRunSummary[] = [];
+      let anyRunning = false;
+      for (const run of runList) {
+        if (run.running) {
+          anyRunning = true;
+          if (run.conversationId) liveKeys.add(run.conversationId);
+          if (run.conversationContextId) liveKeys.add(run.conversationContextId);
+        } else if (run.terminal) {
+          finishedRuns.push(run);
+        }
+      }
+      const prevKeys = backgroundRunningKeysRef.current;
+      backgroundRunningKeysRef.current = liveKeys;
+      setHasBackgroundRuns(anyRunning);
+
+      // 同步侧栏任务运行状态：后台在跑的任务保持 'running'，刚跑完的自动翻回 'done'
+      setLabState(state => {
+        let changed = false;
+        const tasks = state.tasks.map(task => {
+          const cid = task.snapshot?.activeConversationId;
+          const ctx = task.snapshot?.conversationContextId;
+          const isLive = Boolean((cid && liveKeys.has(cid)) || (ctx && liveKeys.has(ctx)));
+          const wasLive = Boolean((cid && prevKeys.has(cid)) || (ctx && prevKeys.has(ctx)));
+          const matchedFinished = finishedRuns.find(r =>
+            (cid && r.conversationId === cid) || (ctx && r.conversationContextId === ctx),
+          );
+          if (isLive && task.status !== 'running') {
+            changed = true;
+            return { ...task, status: 'running' as const, updatedAt: new Date().toISOString() };
+          }
+          if (!isLive && task.status === 'running' && (wasLive || matchedFinished)) {
+            changed = true;
+            return { ...task, status: 'done' as const, updatedAt: new Date().toISOString() };
+          }
+          return task;
+        });
+        return changed ? { ...state, tasks } : state;
+      });
+
+      // 刚在后台结束且带有 conversationId 的运行：自动把最新落盘消息同步回对应任务快照
+      for (const run of finishedRuns) {
+        if (!run.conversationId || syncedTerminalRunsRef.current.has(run.requestId)) continue;
+        syncedTerminalRunsRef.current.add(run.requestId);
+        if (syncedTerminalRunsRef.current.size > 100) {
+          const oldest = syncedTerminalRunsRef.current.values().next().value;
+          if (oldest) syncedTerminalRunsRef.current.delete(oldest);
+        }
+        void syncConversationFromServer(
+          run.conversationId,
+          run.sessionId || LOCAL_WORKBENCH_ID,
+          run.conversationContextId,
+        );
+      }
+    } catch { /* 查询失败静默 */ }
+  }, [setLabState, syncConversationFromServer]);
+
+  useEffect(() => {
+    void refreshBackgroundRuns();
+    const onFocus = () => { void refreshBackgroundRuns(); };
+    window.addEventListener('focus', onFocus);
+    return () => { window.removeEventListener('focus', onFocus); };
+  }, [refreshBackgroundRuns]);
+
+  useEffect(() => {
+    if (!hasBackgroundRuns) return;
+    const timer = setInterval(() => { void refreshBackgroundRuns(); }, 2_500);
+    return () => clearInterval(timer);
+  }, [hasBackgroundRuns, refreshBackgroundRuns]);
+
   // A task owns its complete conversation context, independently of project metadata.
   useEffect(() => {
     const select = (event: Event) => {
@@ -723,19 +900,32 @@ export default function App() {
       const old = tabsRef.current.find(t => t.sessionId === activeTabIdRef.current);
       setLabState(s => ({...s, taskId:task.id, projectId:task.projectId, tasks:s.tasks.map(t => t.id === s.taskId && old ? {...t,snapshot:{messages:old.messages,activeConversationId:old.activeConversationId,conversationContextId:old.conversationContextId,conversationSummary:old.conversationSummary,sessionId:old.sessionId}} : t)}));
       if (loadAbortRef.current) loadAbortRef.current.abort();
-      setActiveTabId(targetId);
-      updateTab(targetId, saved
+      const restored = saved
         ? targetId === saved.sessionId ? saved : taskContextForResource(saved)
-        : {messages:[],activeConversationId:null,conversationContextId:createConversationContextId(),conversationSummary:''});
-      setWorkspaceView('chat'); setWorkbenchSidebarTab('conversations');
-      if (saved?.activeConversationId && saved.messages.length === 0 && targetId === saved.sessionId) {
-        if (targetId === activeTabIdRef.current) void handleLoadConversation(saved.activeConversationId);
-        else pendingConversationLoadRef.current = saved.activeConversationId;
+        : {messages:[],activeConversationId:null,conversationContextId:createConversationContextId(),conversationSummary:''};
+      // 预置 autoSave 哨兵：切回历史/后台任务时绝不把旧快照反写覆盖服务端已完成的后台答复
+      const nextStorageKey = `${targetId}\u0000${restored.conversationContextId}`;
+      autoSaveSeenMessagesRef.current.set(nextStorageKey, restored.messages);
+      if (restored.activeConversationId) {
+        autoSaveConversationIdsRef.current.set(nextStorageKey, restored.activeConversationId);
       }
+      setActiveTabId(targetId);
+      updateTab(targetId, restored);
+      setWorkspaceView('chat'); setWorkbenchSidebarTab('conversations');
+      if (saved?.activeConversationId && targetId === saved.sessionId) {
+        if (saved.messages.length === 0) {
+          if (targetId === activeTabIdRef.current) void handleLoadConversation(saved.activeConversationId);
+          else pendingConversationLoadRef.current = saved.activeConversationId;
+        } else {
+          // 即使本地快照已有消息，也后台拉取一次服务端存档，及时带回切走期间完成的 AI 答复
+          void syncConversationFromServer(saved.activeConversationId, targetId, saved.conversationContextId, task.id);
+        }
+      }
+      void refreshBackgroundRuns();
     };
     window.addEventListener('lab-task-open',select);
     return () => window.removeEventListener('lab-task-open',select);
-  },[setLabState,updateTab,handleLoadConversation]);
+  },[setLabState,updateTab,handleLoadConversation,syncConversationFromServer,refreshBackgroundRuns]);
   useEffect(() => {
     const current = activeTab;
     if (!current) return;
@@ -869,13 +1059,32 @@ export default function App() {
     setTimeout(() => setTriggerAI(previous => ({ tabId: targetTabId, count: previous.count + 1 })), 40);
   }, [setLabState]);
 
-  /** 串行确保当前对话已有持久化 ID，与 1.2s 自动保存共享同一队列，避免竞态重复创建。 */
-  const ensureConversationSaved = useCallback(async (msgs: Message[]): Promise<string | null> => {
-    const targetTabId = activeTabIdRef.current || LOCAL_WORKBENCH_ID;
-    const tab = tabsRef.current.find(t => t.sessionId === targetTabId);
-    if (!tab) return null;
-    const storageKey = conversationStorageKey(tab);
-    const knownId = autoSaveConversationIdsRef.current.get(storageKey) ?? tab.activeConversationId;
+  /** 串行确保指定对话已有持久化 ID，与 1.2s 自动保存共享同一队列；显式绑定源 sessionId/contextId/taskId，
+   *  即使在请求发出瞬间用户立刻切换到别的任务，也能把新生成的 conversationId 精准写回原任务快照。 */
+  const ensureConversationSaved = useCallback(async (
+    msgs: Message[],
+    origin?: { sessionId: string; contextId: string; taskId?: string },
+  ): Promise<string | null> => {
+    const targetTabId = origin?.sessionId || activeTabIdRef.current || LOCAL_WORKBENCH_ID;
+    const liveTab = tabsRef.current.find(t =>
+      t.sessionId === targetTabId && (!origin?.contextId || t.conversationContextId === origin.contextId),
+    );
+    const originTask = origin?.taskId
+      ? labStateRef.current.tasks.find(t => t.id === origin.taskId)
+      : undefined;
+    const baseTab: ClusterTab | null = liveTab ?? (origin?.contextId ? {
+      kind: targetTabId === LOCAL_WORKBENCH_ID ? 'local' : 'cluster',
+      sessionId: targetTabId,
+      connInfo: { host: '', port: '', username: '' },
+      home: '',
+      messages: msgs,
+      activeConversationId: originTask?.snapshot?.activeConversationId ?? null,
+      conversationContextId: origin.contextId,
+      conversationSummary: originTask?.snapshot?.conversationSummary ?? '',
+    } : null);
+    if (!baseTab) return null;
+    const storageKey = conversationStorageKey(baseTab);
+    const knownId = autoSaveConversationIdsRef.current.get(storageKey) ?? baseTab.activeConversationId;
     if (knownId) return knownId;
     const pendingTimer = autoSaveTimersRef.current.get(storageKey);
     if (pendingTimer) {
@@ -888,7 +1097,7 @@ export default function App() {
       .catch(() => { /* 上一次失败不阻断 */ })
       .then(async () => {
         const latest = tabsRef.current.find(item => (
-          item.sessionId === tab.sessionId && item.conversationContextId === tab.conversationContextId
+          item.sessionId === baseTab.sessionId && item.conversationContextId === baseTab.conversationContextId
         ));
         const alreadySaved = autoSaveConversationIdsRef.current.get(storageKey) ?? latest?.activeConversationId ?? null;
         if (alreadySaved) {
@@ -896,14 +1105,33 @@ export default function App() {
           return;
         }
         const effectiveMessages = latest && latest.messages.length > msgs.length ? latest.messages : msgs;
-        const snapshotTab: ClusterTab = latest ? { ...latest, messages: effectiveMessages } : { ...tab, messages: effectiveMessages };
+        const snapshotTab: ClusterTab = latest ? { ...latest, messages: effectiveMessages } : { ...baseTab, messages: effectiveMessages };
         autoSaveSeenMessagesRef.current.set(storageKey, snapshotTab.messages);
         resolvedId = await saveConversationSnapshot(snapshotTab);
+        if (resolvedId && origin?.taskId) {
+          const finalId = resolvedId;
+          setLabState(state => ({
+            ...state,
+            tasks: state.tasks.map(task => {
+              if (task.id !== origin.taskId) return task;
+              return {
+                ...task,
+                snapshot: {
+                  messages: task.snapshot?.messages?.length ? task.snapshot.messages : effectiveMessages,
+                  activeConversationId: finalId,
+                  conversationContextId: task.snapshot?.conversationContextId || baseTab.conversationContextId,
+                  conversationSummary: task.snapshot?.conversationSummary || '',
+                  sessionId: task.snapshot?.sessionId || baseTab.sessionId,
+                },
+              };
+            }),
+          }));
+        }
       });
     autoSaveQueuesRef.current.set(storageKey, nextWrite);
     await nextWrite;
     return resolvedId;
-  }, [saveConversationSnapshot]);
+  }, [saveConversationSnapshot, setLabState]);
 
   /** 流程主页面创建/恢复运行后，把执行协议交给后台 AI。
    *  dedicatedConversation=true（启动/恢复正式运行）→ 开专属对话；
@@ -929,8 +1157,8 @@ export default function App() {
   // 每个“集群 + 对话上下文”的 AIChat 回调缓存一次。旧请求即使在切换后
   // 才完成，也只能写回自己的 contextId，不能污染当前对话。
   const tabCallbacksRef = useRef<Map<string, TabCallbacks>>(new Map());
-  const getTabCallbacks = useCallback((executionSessionId: string, contextId: string, storageSessionId = executionSessionId): TabCallbacks => {
-    const callbackKey = `${storageSessionId}\u0000${contextId}\u0000execute:${executionSessionId}`;
+  const getTabCallbacks = useCallback((executionSessionId: string, contextId: string, storageSessionId = executionSessionId, taskId?: string): TabCallbacks => {
+    const callbackKey = `${storageSessionId}\u0000${contextId}\u0000execute:${executionSessionId}\u0000task:${taskId || ''}`;
     let cbs = tabCallbacksRef.current.get(callbackKey);
     if (!cbs) {
       cbs = {
@@ -941,11 +1169,12 @@ export default function App() {
             : Promise.resolve(executionSessionId === LOCAL_WORKBENCH_ID ? '[提示]: 当前使用本地 AI 模式，未选择计算资源' : '[错误]: 计算资源终端未就绪');
         },
         onMessagesChange: msgs => updateConversationTab(storageSessionId, contextId, { messages: msgs.map(message => message.resourceSessionId ? message : {...message,resourceSessionId:executionSessionId}) }),
+        onEnsureConversation: msgs => ensureConversationSaved(msgs, { sessionId: storageSessionId, contextId, taskId }),
       };
       tabCallbacksRef.current.set(callbackKey, cbs);
     }
     return cbs;
-  }, [updateConversationTab]);
+  }, [updateConversationTab, ensureConversationSaved]);
 
   useEffect(() => {
     if (tabCallbacksRef.current.size > 24) tabCallbacksRef.current.clear();
@@ -1040,7 +1269,7 @@ export default function App() {
   // 对话在哪个计算目标上打开，就在哪里执行：本地工作台 = 本地模式，集群 = 该集群
   const executionSessionId = conversationTab?.sessionId ?? LOCAL_WORKBENCH_ID;
   const chatCallbacks = conversationTab
-    ? getTabCallbacks(executionSessionId, conversationTab.conversationContextId, conversationTab.sessionId)
+    ? getTabCallbacks(executionSessionId, conversationTab.conversationContextId, conversationTab.sessionId, labState.taskId)
     : null;
 
   return (
@@ -1200,7 +1429,8 @@ export default function App() {
                 )}
                 onOpenWebPanel={openWebPanel}
                 onStartWorkflowRun={startWorkflowRunConversation}
-                onEnsureConversation={ensureConversationSaved}
+                onEnsureConversation={chatCallbacks.onEnsureConversation}
+                onRunActivity={refreshBackgroundRuns}
               />
             </div>
           )}

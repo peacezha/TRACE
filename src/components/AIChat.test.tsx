@@ -789,3 +789,129 @@ describe('AIChat 计划审批 / 插话 / 任务清单', () => {
     await waitFor(() => expect(screen.queryByText(/插话已注入/)).toBeNull());
   });
 });
+
+describe('AIChat 切换对话后台保活与切回自动续流/同步', () => {
+  it('切走（卸载）时不调用 /api/ai/abort，切回仍在运行的对话时自动 attach 续流并展示结果', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/ai/stream') {
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: 'status', phase: 'working', message: '后台执行中…', requestId: 'req-bg-1' })}\n\n`));
+          },
+        }));
+      }
+      if (url.startsWith('/api/ai/active?')) {
+        return Response.json({ success: true, running: true, requestId: 'req-bg-1' });
+      }
+      if (url.startsWith('/api/ai/stream/attach?')) {
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: 'content', content: '切回后接续输出的完整答复' })}\n\n`));
+            controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: 'done', content: '切回后接续输出的完整答复', authoritative: true, requestId: 'req-bg-1' })}\n\n`));
+            controller.close();
+          },
+        }));
+      }
+      if (url === '/api/conversations/conv-bg-1') {
+        return Response.json({
+          success: true,
+          conversation: {
+            id: 'conv-bg-1',
+            messages: [
+              { role: 'user', content: '后台跑 RNA-seq 分析' },
+              { role: 'assistant', content: '切回后接续输出的完整答复' },
+            ],
+          },
+        });
+      }
+      return Response.json({ success: true, skills: [], workflows: [], runs: [] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    function Wrapper({ initial }: { initial: any[] }) {
+      const [msgs, setMsgs] = useState<any[]>(initial);
+      return (
+        <LocaleProvider>
+          <AIChat
+            isOpen
+            executeCommand={vi.fn()}
+            socket={null}
+            sessionId="local-workbench"
+            activeConversationId="conv-bg-1"
+            conversationContextId="ctx-bg-1"
+            messages={msgs}
+            onMessagesChange={setMsgs}
+            onSkillsChange={() => {}}
+          />
+        </LocaleProvider>
+      );
+    }
+
+    // 1. 发送消息后立刻卸载（模拟切换到其他对话）
+    const first = render(<Wrapper initial={[]} />);
+    fireEvent.change(screen.getByPlaceholderText('输入任务描述...'), { target: { value: '后台跑 RNA-seq 分析' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(fetchMock.mock.calls.some(call => String(call[0]) === '/api/ai/stream')).toBe(true));
+    first.unmount();
+
+    // 切换离开不得中止服务端运行
+    expect(fetchMock.mock.calls.some(call => String(call[0]) === '/api/ai/abort')).toBe(false);
+
+    // 2. 切回该对话：自动探测 /api/ai/active 并 attach 续流
+    render(<Wrapper initial={[{ role: 'user', content: '后台跑 RNA-seq 分析' }]} />);
+    await waitFor(() => expect(fetchMock.mock.calls.some(call => String(call[0]).startsWith('/api/ai/stream/attach?'))).toBe(true));
+    expect(await screen.findByText('切回后接续输出的完整答复')).toBeVisible();
+  });
+
+  it('切回在后台已经完成的对话时，自动从服务端补拉已完成答复而不停留在旧消息', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/api/ai/active?')) {
+        return Response.json({
+          success: true,
+          running: false,
+          completedRecently: true,
+          terminal: 'done',
+          terminalContent: '后台已完成的最终结论',
+        });
+      }
+      if (url === '/api/conversations/conv-done-1') {
+        return Response.json({
+          success: true,
+          conversation: {
+            id: 'conv-done-1',
+            messages: [
+              { role: 'user', content: '查 TP53 基因注释' },
+              { role: 'assistant', content: '后台已完成的最终结论' },
+            ],
+          },
+        });
+      }
+      return Response.json({ success: true, skills: [], workflows: [], runs: [] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    function ReturnedChat() {
+      const [msgs, setMsgs] = useState<any[]>([{ role: 'user', content: '查 TP53 基因注释' }]);
+      return (
+        <LocaleProvider>
+          <AIChat
+            isOpen
+            executeCommand={vi.fn()}
+            socket={null}
+            sessionId="local-workbench"
+            activeConversationId="conv-done-1"
+            conversationContextId="ctx-done-1"
+            messages={msgs}
+            onMessagesChange={setMsgs}
+            onSkillsChange={() => {}}
+          />
+        </LocaleProvider>
+      );
+    }
+
+    render(<ReturnedChat />);
+    expect(await screen.findByText('后台已完成的最终结论')).toBeVisible();
+  });
+});
