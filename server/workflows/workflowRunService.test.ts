@@ -17,7 +17,7 @@ import { needsAutomaticOutputReview } from './runAnnotate';
 
 describe('workflowRunService', () => {
   it('hands each job off as waiting_jobs and progresses three steps from completion events without another user request', async () => {
-    const runDir = '/home/u/trace_flows/wf/03_workspace/runs/r1';
+    const runDir = '/home/u/trace_lab_flows/wf/03_workspace/runs/r1';
     let stored: WorkflowRun = {
       runId: 'r1', workflowId: 'wf', workflowName: 'Test', workflowVersion: 1, revision: 1,
       runDir, status: 'running', startedAt: 1, updatedAt: 1, heartbeatAt: 1,
@@ -47,7 +47,7 @@ describe('workflowRunService', () => {
     expect(stored.steps.every(step => step.status === 'done')).toBe(true);
   });
   it('续跑对账链路可放宽 SSH 超时：read/reconcile/update 透传自定义超时，默认不变', async () => {
-    const runDir = '/home/u/trace_flows/wf/03_workspace/runs/r-timeout';
+    const runDir = '/home/u/trace_lab_flows/wf/03_workspace/runs/r-timeout';
     let stored: WorkflowRun = {
       runId: 'r-timeout', workflowId: 'wf', workflowName: 'T', workflowVersion: 1, revision: 1,
       runDir, status: 'waiting_jobs', startedAt: 1, updatedAt: 1, heartbeatAt: 1,
@@ -81,12 +81,12 @@ describe('workflowRunService', () => {
   });
 
   it('只允许流程运行工作区路径', () => {    const home = '/public/home/u';
-    expect(resolveWorkflowRunDir(home, '~/trace_flows/rna/03_workspace/runs/r1'))
-      .toBe('/public/home/u/trace_flows/rna/03_workspace/runs/r1');
-    expect(resolveWorkflowRunDir(home, '/public/home/u/trace_flows/rna/03_workspace/runs/r1'))
-      .toBe('/public/home/u/trace_flows/rna/03_workspace/runs/r1');
-    expect(resolveWorkflowRunDir(home, '/public/home/u/trace_flows/rna/04_results/r1')).toBeNull();
-    expect(resolveWorkflowRunDir(home, '~/trace_flows/../../etc')).toBeNull();
+    expect(resolveWorkflowRunDir(home, '~/trace_lab_flows/rna/03_workspace/runs/r1'))
+      .toBe('/public/home/u/trace_lab_flows/rna/03_workspace/runs/r1');
+    expect(resolveWorkflowRunDir(home, '/public/home/u/trace_lab_flows/rna/03_workspace/runs/r1'))
+      .toBe('/public/home/u/trace_lab_flows/rna/03_workspace/runs/r1');
+    expect(resolveWorkflowRunDir(home, '/public/home/u/trace_lab_flows/rna/04_results/r1')).toBeNull();
+    expect(resolveWorkflowRunDir(home, '~/trace_lab_flows/../../etc')).toBeNull();
   });
 
   it('清洗运行配置并保留步骤参数', () => {
@@ -130,13 +130,33 @@ describe('workflowRunService', () => {
       referenceOverrides: { INDEX: '/ref/star' },
       stepCommandOverrides: { 1: 'fastqc {{INPUT_DIR}} --threads {{THREADS}}' },
     });
-    const runDir = '/public/home/u/trace_flows/rna/03_workspace/runs/run-1';
+    const runDir = '/public/home/u/trace_lab_flows/rna/03_workspace/runs/run-1';
     expect(workflowStepScriptPath(runDir, 1)).toBe(`${runDir}/code/step-01.sh`);
     const script = buildWorkflowStepScript(workflow, config, 1, runDir);
     expect(script).toContain('步骤 1/2：质控');
     expect(script).toContain('fastqc /data/reads --threads 8');
     expect(script).toContain('可以在流程面板中查看和修改');
     expect(script).not.toContain('TRACE_REVIEW_REQUIRED');
+  });
+
+  it('报告/决策/纯说明步骤必须显式失败（防假成功），而不是裸文本直接运行', () => {
+    const workflow: Workflow = {
+      id: 'wf-report', name: '报告流程', description: '', keywords: [], params: [],
+      steps: [
+        { title: '生成分析报告', command: '按 analysis-report 技能汇总本次运行产物并输出报告', agent: { kind: 'report', sourcePath: 'x' } as never },
+        { title: '需要 AI 协助的步骤', command: '# 本步骤没有可直接执行的固定代码，需要 AI 协助生成一次性脚本。' },
+      ],
+      source: 'user', createdAt: 1, updatedAt: 1,
+    };
+    const config = sanitizeRunConfig({});
+    const runDir = '/home/u/trace_lab_flows/w/03_workspace/runs/r1';
+    const reportScript = buildWorkflowStepScript(workflow, config, 1, runDir);
+    expect(reportScript).toContain('TRACE_REVIEW_REQUIRED');
+    expect(reportScript).toContain('exit 2');
+    expect(reportScript).not.toContain('按 analysis-report 技能汇总本次运行产物并输出报告\n');
+    const noCodeScript = buildWorkflowStepScript(workflow, config, 2, runDir);
+    expect(noCodeScript).toContain('TRACE_REVIEW_REQUIRED');
+    expect(noCodeScript).toContain('exit 2');
   });
 
   it('把 LSF 指令放在首个 shell 命令之前，确保 bsub 能读取资源参数', () => {
@@ -149,7 +169,7 @@ describe('workflowRunService', () => {
       workflow,
       sanitizeRunConfig({ params: { THREADS: 8, QUEUE: 'normal' } }),
       1,
-      '/home/u/trace_flows/w/03_workspace/runs/r1',
+      '/home/u/trace_lab_flows/w/03_workspace/runs/r1',
     );
     expect(script.indexOf('#BSUB -J test_job')).toBeLessThan(script.indexOf('set -eo pipefail'));
     expect(script.match(/#BSUB -J test_job/g)).toHaveLength(1);
@@ -163,7 +183,7 @@ describe('workflowRunService', () => {
       steps: [{ title: '定量', command: 'kallisto quant -i {{INDEX}} {{READS}}' }],
       source: 'user', createdAt: 1, updatedAt: 1,
     };
-    const script = buildWorkflowStepScript(workflow, sanitizeRunConfig({}), 1, '/home/u/trace_flows/w/03_workspace/runs/r1');
+    const script = buildWorkflowStepScript(workflow, sanitizeRunConfig({}), 1, '/home/u/trace_lab_flows/w/03_workspace/runs/r1');
     expect(script).toContain('TRACE_REVIEW_REQUIRED');
     expect(script).toContain('INDEX, READS');
   });
@@ -193,7 +213,7 @@ describe('workflowRunService', () => {
   it('从运行证据生成不消耗模型 Token 的报告', () => {
     const run = {
       runId: 'r1', workflowId: 'wf', workflowName: 'RNA 流程', workflowVersion: 1,
-      revision: 2, runDir: '/home/u/trace_flows/rna/03_workspace/runs/r1',
+      revision: 2, runDir: '/home/u/trace_lab_flows/rna/03_workspace/runs/r1',
       status: 'done', startedAt: 1, updatedAt: 2, endedAt: 2, heartbeatAt: 2,
       currentStep: 1, totalSteps: 1,
       config: { inputs: [], params: {}, stepParams: {}, referenceOverrides: {}, skippedSteps: [], stepCommandOverrides: {} },
@@ -207,7 +227,7 @@ describe('workflowRunService', () => {
   });
 
   it('用户要求重跑时原子重置目标步骤及后续步骤，并保留已有脚本', async () => {
-    const runDir = '/home/u/trace_flows/rna/03_workspace/runs/rerun-1';
+    const runDir = '/home/u/trace_lab_flows/rna/03_workspace/runs/rerun-1';
     let stored = {
       runId: 'rerun-1', workflowId: 'wf-rna', workflowName: 'RNA', workflowVersion: 1,
       revision: 4, runDir, workspacePolicy: 'isolated-run-v1' as const,
@@ -246,7 +266,7 @@ describe('workflowRunService', () => {
 
   it('RUN/PEND/UNKNOWN 作业禁止重跑且不清空任何状态', async () => {
     for (const schedulerState of ['RUN', 'PEND', 'UNKNOWN'] as const) {
-      const runDir = `/home/u/trace_flows/wf/03_workspace/runs/reject-${schedulerState}`;
+      const runDir = `/home/u/trace_lab_flows/wf/03_workspace/runs/reject-${schedulerState}`;
       const stored = {
         runId: 'r', workflowId: 'wf', workflowName: 'W', workflowVersion: 1, revision: 1,
         runDir, status: 'running', startedAt: 1, updatedAt: 1, heartbeatAt: 1,
@@ -267,7 +287,7 @@ describe('workflowRunService', () => {
   });
 
   it('重跑涉及作业但未传 scheduler 时 fail closed', async () => {
-    const runDir = '/home/u/trace_flows/wf/03_workspace/runs/no-scheduler';
+    const runDir = '/home/u/trace_lab_flows/wf/03_workspace/runs/no-scheduler';
     const stored = {
       runId: 'r', workflowId: 'wf', workflowName: 'W', workflowVersion: 1, revision: 1,
       runDir, status: 'done', startedAt: 1, updatedAt: 1, heartbeatAt: 1,
@@ -281,7 +301,7 @@ describe('workflowRunService', () => {
   });
 
   it('取消前核实全部作业，活跃时拒绝，全部终态后才标记 cancelled', async () => {
-    const runDir = '/home/u/trace_flows/wf/03_workspace/runs/cancel-1';
+    const runDir = '/home/u/trace_lab_flows/wf/03_workspace/runs/cancel-1';
     let secondState = 'RUN';
     const stored = {
       runId: 'r', workflowId: 'wf', workflowName: 'W', workflowVersion: 1, revision: 1,
@@ -310,7 +330,7 @@ describe('workflowRunService', () => {
   });
 
   it('DAG 分支只等待声明的依赖，不被无关的前序步骤阻塞', async () => {
-    const runDir = '/home/u/trace_flows/dag/03_workspace/runs/dag-1';
+    const runDir = '/home/u/trace_lab_flows/dag/03_workspace/runs/dag-1';
     let stored = {
       runId: 'dag-1', workflowId: 'wf-dag', workflowName: 'DAG', workflowVersion: 1,
       revision: 1, runDir, workspacePolicy: 'isolated-run-v1' as const,

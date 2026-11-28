@@ -92,4 +92,11 @@ contextBridge.exposeInMainWorld('traceDesktop', {
       return () => ipcRenderer.removeListener('trace:beforeCloseDecision', handler);
     },
   },
+  webPanel: {
+    onOpenUrl: (callback) => {
+      const handler = (_event, payload) => callback(payload);
+      ipcRenderer.on('trace:webpanel:open-url', handler);
+      return () => ipcRenderer.removeListener('trace:webpanel:open-url', handler);
+    },
+  },
 });

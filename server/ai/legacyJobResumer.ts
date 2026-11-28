@@ -1,3 +1,4 @@
+import type { QuestionField } from '../../shared/aiQuestions';
 // legacy(内置)引擎的作业完成自动唤醒：jobWatcher 发现作业 DONE/EXIT 后调用
 // maybeResumeLegacyAgent。与 dshJobResumer 平级：不走 dsh sidecar，直接向内置
 // runAgent 投一条唤醒 prompt（模式抄 server.ts 的 resumeFinishedFormalWorkflowRun），
@@ -10,6 +11,7 @@ import type { JobAgentBinding } from '../dsh/jobAgentBindings';
 import type { JobSubmissionGuard } from './jobSubmissionGuard';
 import { JobWakeQueue } from './jobWakeQueue';
 import { AGENT_PLAN_CHECKPOINT, findLatestAgentPlanCheckpoint, serializeAgentPlanCheckpoint } from '../../shared/chatPlan';
+import { formatUserQuestionMessage } from '../../shared/userQuestionMessage';
 
 export interface LegacyResumeJobEvent {
   sessionId: string;
@@ -108,6 +110,9 @@ async function runResume(evt: LegacyResumeJobEvent, binding: JobAgentBinding, de
   try {
     let finalText = '';
     let askQuestion = '';
+    let askOptions: string[] = [];
+    let askFields: QuestionField[] | undefined;
+    let publicSummary = '';
     let runError = '';
     let latestPlan: unknown;
     // 续跑轮新提交的作业 id,用于空文本时合成真实交代
@@ -141,12 +146,12 @@ async function runResume(evt: LegacyResumeJobEvent, binding: JobAgentBinding, de
       locale: binding.locale ?? 'zh-CN',
     };
     const callbacks: AgentCB = {
-      onText: () => {},
+      onText: text => { publicSummary += text; },
       onReason: () => {},
       onToolCall: name => console.log('[legacy-resume:%s] tool=%s', evt.jobId, name),
       onToolResult: () => {},
       onStep: () => {},
-      onAsk: question => { askQuestion = question; },
+      onAsk: (question, options, fields) => { askQuestion = question; askOptions = options || []; askFields = fields; },
       onPlan: plan => { latestPlan = plan; },
       onPlanUpdate: plan => { latestPlan = plan; },
       onDone: text => { finalText = text; },
@@ -169,7 +174,7 @@ async function runResume(evt: LegacyResumeJobEvent, binding: JobAgentBinding, de
       assistantText = zh ? `(自动续跑失败：${runError})` : `(auto-resume failed: ${runError})`;
     } else if (finalText === '__ASK__') {
       assistantText = askQuestion
-        ? (zh ? `需要用户确认后继续：${askQuestion}` : `Waiting for the user's answer: ${askQuestion}`)
+        ? formatUserQuestionMessage([publicSummary.trim(), askQuestion].filter(Boolean).join('\n\n'), askOptions, !zh, undefined, askFields)
         : '';
     } else {
       assistantText = finalText;

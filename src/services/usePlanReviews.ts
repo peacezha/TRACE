@@ -1,3 +1,4 @@
+import { readPlanBrief, type PlanBrief } from '../../shared/chatPlan';
 import { useCallback, useRef, useState } from 'react';
 
 export interface PlanReviewStepInput { title: string; verification: string }
@@ -6,6 +7,8 @@ export interface PendingPlanReview {
   goal: string;
   steps: PlanReviewStepInput[];
   expiresAt?: number;
+  brief?: PlanBrief;
+  createdAt?: number;
 }
 export type PlanReviewAction = 'approve' | 'edit' | 'cancel';
 
@@ -33,7 +36,7 @@ export function usePlanReviews(opts: { english: boolean }) {
     if (resolved.current.size > 256) resolved.current.delete(resolved.current.values().next().value!);
     refresh();
   };
-  const decide = useCallback(async (id: string, action: PlanReviewAction, steps?: PlanReviewStepInput[]) => {
+  const decide = useCallback(async (id: string, action: PlanReviewAction, steps?: PlanReviewStepInput[], brief?: PlanBrief) => {
     if (!queue.current.has(id) || sending.current.has(id)) return;
     sending.current.add(id); setError(''); refresh();
     const epoch = generation.current;
@@ -41,7 +44,7 @@ export function usePlanReviews(opts: { english: boolean }) {
     try {
       const response = await fetch('/api/ai/plan-review', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id, action, ...(action === 'edit' && steps ? { steps } : {}) }),
+        body: JSON.stringify({ id, action, ...(action === 'edit' && steps ? { steps, ...(brief ? { brief } : {}) } : {}) }),
         signal: AbortSignal.timeout(30_000),
       });
       const receipt = await response.json();
@@ -87,7 +90,7 @@ export function usePlanReviews(opts: { english: boolean }) {
           .filter(step => step.title && step.verification)
       : [];
     if (!steps.length) return;
-    queue.current.set(id, { id, goal: String(event.goal || ''), steps, expiresAt: event.expiresAt });
+    queue.current.set(id, { id, goal: String(event.goal || ''), steps, brief: readPlanBrief(event.brief), createdAt: event.createdAt, expiresAt: event.expiresAt });
     setError(''); setNotice(''); refresh();
   }, []);
   const clear = useCallback(() => { generation.current++; queue.current.clear(); sending.current.clear(); setItems([]); setBusy(false); setError(''); }, []);

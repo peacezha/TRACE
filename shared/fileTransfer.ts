@@ -62,6 +62,10 @@ export interface TransferTask {
   sessionId?: string;
   /** remote-copy 的源集群会话；sessionId 为目标（写入侧）集群 */
   sourceSessionId?: string;
+  /** Server-verified destination identity for recovery after reconnecting. */
+  destinationIdentity?: string;
+  /** Commit only if the destination name is still available. */
+  protectExisting?: boolean;
   direction: TransferDirection;
   localPath: string;
   remotePath: string;

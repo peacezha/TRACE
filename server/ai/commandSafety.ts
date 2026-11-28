@@ -31,10 +31,13 @@ const READ_ONLY_COMMANDS = new Set([
   'wc', 'file', 'stat', 'namei', 'which', 'whereis', 'type', 'module', 'bjobs',
   'bhosts', 'bqueues', 'bacct', 'bhist', 'bpeek', 'quota', 'df', 'du', 'whoami',
   'hostname', 'date', 'env', 'printenv', 'uname', 'id', 'groups', 'grep', 'egrep',
-  'fgrep', 'awk', 'cut', 'sort', 'uniq', 'tr', 'paste', 'column', 'realpath',
-  'readlink', 'md5sum', 'sha1sum', 'sha256sum', 'diff', 'cmp', 'comm', 'test', '[',
-  'echo', 'printf', 'sed', 'cd', 'export', 'true', 'false',
+  'fgrep', 'zgrep', 'awk', 'cut', 'sort', 'uniq', 'tr', 'paste', 'column', 'realpath',
+  'readlink', 'basename', 'dirname', 'md5sum', 'sha1sum', 'sha256sum', 'diff', 'cmp',
+  'comm', 'test', '[', 'echo', 'printf', 'sed', 'cd', 'export', 'true', 'false',
+  // Slurm / PBS / Donau & system status read-only probes
+  'squeue', 'sinfo', 'sacct', 'scontrol', 'qstat', 'pbsnodes',
   'djob', 'dqueue', 'dnode', 'dpeek', 'dacct', 'duser', 'dcluster', 'drespool',
+  'ps', 'free', 'nproc', 'lscpu', 'nvidia-smi', 'uptime', 'lsblk', 'tree',
 ]);
 
 const WRITE_COMMANDS = new Set([
@@ -42,7 +45,7 @@ const WRITE_COMMANDS = new Set([
   'perl', 'python', 'python3', 'rscript', 'tar', 'gzip', 'gunzip', 'bgzip',
 ]);
 
-const JOB_COMMANDS = new Set(['bsub', 'bmod', 'bstop', 'bresume', 'brequeue', 'dsub', 'djctl', 'dmod']);
+const JOB_COMMANDS = new Set(['bsub', 'bmod', 'bstop', 'bresume', 'brequeue', 'sbatch', 'qsub', 'dsub', 'djctl', 'dmod']);
 const NETWORK_COMMANDS = new Set(['curl', 'wget', 'scp', 'sftp', 'rsync', 'ssh', 'git']);
 
 function commandWords(command: string): string[] {

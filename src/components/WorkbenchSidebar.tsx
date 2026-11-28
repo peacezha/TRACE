@@ -373,41 +373,44 @@ export default function WorkbenchSidebar({
 
         {activeTab === 'workflows' && (
           <div className="h-full min-h-0 flex flex-col">
-            <div className="flex items-center justify-between px-3 py-2 border-b border-scholar-700/60">
-              <div>
-                <p className="text-xs font-medium text-scholar-100">{displayText(catalogueView === 'active' ? '正式流程' : '待弃置')}</p>
-                <p className="text-[10px] text-scholar-400">选择后在主页面配置</p>
+            <div className="flex items-center justify-between px-3 py-2 border-b border-scholar-700/60 shrink-0">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-scholar-100">流程库</p>
+                <p className="text-[10px] text-scholar-400 truncate">点击流程在主区运行</p>
               </div>
-              <div className="flex items-center gap-0.5">
-                <button type="button" onClick={() => void refreshWorkflows()} className="btn-icon" aria-label="刷新流程" title="刷新流程">
+              <div className="flex items-center gap-1 shrink-0">
+                <button type="button" onClick={onManageWorkflows} className="btn-ghost !text-[11px] !px-2 !py-1" title="管理流程（新建/编辑/AI 生成/文献学习）">
+                  <Settings2 className="w-3.5 h-3.5" /> 管理
+                </button>
+                <button type="button" onClick={() => void refreshWorkflows()} className="btn-icon !w-7 !h-7" aria-label="刷新流程" title="刷新流程">
                   <RefreshCw className={`w-3.5 h-3.5 ${loadingWorkflows ? 'animate-spin' : ''}`} />
                 </button>
               </div>
             </div>
-            <div className="mx-2 mt-2 grid grid-cols-2 gap-1 rounded-lg bg-scholar-800 p-1" role="group" aria-label={displayText('流程板块')}>
-              <button type="button" aria-pressed={catalogueView === 'active'} onClick={() => setCatalogueView('active')} className={`rounded-md px-1 py-1.5 text-[11px] ${catalogueView === 'active' ? 'bg-accent/15 text-accent' : 'text-scholar-400'}`}>{displayText('正式流程')} {workflows.filter(w => !isPendingDisposal(w)).length}</button>
-              <button type="button" aria-pressed={catalogueView === 'pending_disposal'} onClick={() => setCatalogueView('pending_disposal')} className={`rounded-md px-1 py-1.5 text-[11px] ${catalogueView === 'pending_disposal' ? 'bg-amber-500/15 text-amber-400' : 'text-scholar-400'}`}>{displayText('待弃置')} {workflows.filter(isPendingDisposal).length}</button>
+            <div className="mx-2 mt-2 grid grid-cols-2 gap-1 rounded-lg bg-scholar-800 p-1 shrink-0" role="group" aria-label={displayText('流程板块')}>
+              <button type="button" aria-pressed={catalogueView === 'active'} onClick={() => setCatalogueView('active')} className={`rounded-md px-1 py-1 text-[11px] ${catalogueView === 'active' ? 'bg-accent/15 text-accent font-medium' : 'text-scholar-400'}`}>{displayText('正式流程')} {workflows.filter(w => !isPendingDisposal(w)).length}</button>
+              <button type="button" aria-pressed={catalogueView === 'pending_disposal'} onClick={() => setCatalogueView('pending_disposal')} className={`rounded-md px-1 py-1 text-[11px] ${catalogueView === 'pending_disposal' ? 'bg-amber-500/15 text-[var(--color-warn)] font-medium' : 'text-scholar-400'}`}>{displayText('待弃置')} {workflows.filter(isPendingDisposal).length}</button>
             </div>
-            <label className="relative mx-2 mt-2">
+            <label className="relative mx-2 mt-2 shrink-0">
               <Search className="w-3.5 h-3.5 absolute left-2 top-1/2 -translate-y-1/2 text-scholar-400" />
               <input
                 value={workflowSearch}
                 onChange={event => setWorkflowSearch(event.target.value)}
-                className="w-full rounded-md border border-scholar-700 bg-scholar-950 py-1.5 pl-7 pr-2 text-xs focus:outline-none focus:ring-1 focus:ring-accent/50"
+                className="w-full rounded-md border border-scholar-700 bg-scholar-900 py-1.5 pl-7 pr-2 text-xs focus:outline-none focus:ring-1 focus:ring-accent/50"
                 placeholder="搜索流程..."
               />
             </label>
-            <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
+            <div className="flex-1 min-h-0 overflow-y-auto p-2 space-y-1.5">
               {loadingWorkflows && workflows.length === 0 && <div className="p-8 flex justify-center"><Loader2 className="w-5 h-5 animate-spin text-accent" /></div>}
-              {workflowError && <p className="p-2 text-[11px] text-red-500">{workflowError}</p>}
+              {workflowError && <p className="p-2 text-[11px] text-[var(--color-danger)]">{workflowError}</p>}
               {groupedWorkflows.map(group => {
                 const collapsed = !!collapsedGroups[group.category];
                 return (
-                  <div key={group.category} className="space-y-1">
+                  <div key={group.category} className="space-y-0.5">
                     <button
                       type="button"
                       onClick={() => setCollapsedGroups(prev => ({ ...prev, [group.category]: !prev[group.category] }))}
-                      className="flex w-full items-center gap-1 px-1 pt-1 text-left text-[10px] font-medium text-scholar-500 transition-colors hover:text-scholar-300"
+                      className="flex w-full items-center gap-1 px-1 pt-1.5 pb-0.5 text-left text-[11px] font-medium text-scholar-400 transition-colors hover:text-scholar-100"
                       aria-expanded={!collapsed}
                     >
                       {collapsed ? <ChevronRight className="h-3 w-3 shrink-0" /> : <ChevronDown className="h-3 w-3 shrink-0" />}
@@ -418,7 +421,7 @@ export default function WorkbenchSidebar({
                         key={workflow.id}
                         className={`group flex items-center gap-1 rounded-lg border transition-colors ${
                           workflow.id === selectedWorkflowId
-                            ? 'border-accent/30 bg-accent/10'
+                            ? 'border-accent/35 bg-accent/12'
                             : 'border-transparent hover:bg-scholar-800'
                         }`}
                       >
@@ -431,24 +434,31 @@ export default function WorkbenchSidebar({
                         >
                           <span className="block text-xs font-medium text-scholar-100 truncate">{workflow.name}</span>
                         </button>
-                        {/* 真按钮：与点条目同通路（选中并打开运行配置页），hover/聚焦时显现 */}
                         <button
                           type="button"
                           onClick={() => onSelectWorkflow(workflow)}
                           title={displayText(isPendingDisposal(workflow) ? '查看待弃置流程' : '配置并运行')}
                           aria-label={displayText(isPendingDisposal(workflow) ? '查看待弃置流程' : '配置并运行')}
-                          className="mr-1.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-accent opacity-0 transition-opacity hover:bg-accent/15 group-hover:opacity-100 focus-visible:opacity-100"
+                          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-accent opacity-0 transition-opacity hover:bg-accent/15 group-hover:opacity-100 focus-visible:opacity-100"
                         >
                           <Play className="h-3 w-3" />
                         </button>
-                        <button type="button" onClick={() => setCatalogueAction({ workflow, kind: 'delete' })} title={displayText('删除流程定义')} aria-label={displayText('删除流程定义')} className="mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-scholar-400 hover:bg-red-500/10 hover:text-red-400"><Trash2 className="h-3 w-3" /></button>
+                        <button
+                          type="button"
+                          onClick={() => setCatalogueAction({ workflow, kind: 'delete' })}
+                          title={displayText('删除流程定义')}
+                          aria-label={displayText('删除流程定义')}
+                          className="mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-scholar-400 opacity-0 transition-opacity hover:bg-[rgb(var(--danger-rgb)/0.12)] hover:text-[var(--color-danger)] group-hover:opacity-100 focus-visible:opacity-100"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
                       </div>
                     ))}
                   </div>
                 );
               })}
             </div>
-            <div className="px-3 py-2 border-t border-scholar-700 text-[10px] text-scholar-400">
+            <div className="px-3 py-1.5 border-t border-scholar-700 text-[11px] text-scholar-400 shrink-0">
               {visibleWorkflows.length} 个匹配流程
             </div>
           </div>

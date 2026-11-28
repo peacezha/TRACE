@@ -14,6 +14,16 @@ describe('public resource search', () => {
     expect(result).toContain('https://github.com/org/tool');
   });
 
+  it('distinguishes literature metadata, abstract and accessible full text', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({
+      resultList: { result: [{ source: 'MED', id: '123', title: 'An article', abstractText: '<p>The abstract</p>', isOpenAccess: 'Y', pmcid: 'PMC123' }] },
+    }) }));
+    const text = await searchPublicResource({ source: 'europepmc', query: 'An article' });
+    expect(text).toContain('记录 https://europepmc.org/article/MED/123');
+    expect(text).toContain('摘要摘录：The abstract');
+    expect(text).toContain('开放全文入口 https://europepmc.org/articles/PMC123');
+  });
+
   it('resolves NCBI ids to summaries and stable links', async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce({ ok: true, json: async () => ({ esearchresult: { idlist: ['123'] } }) })

@@ -89,7 +89,7 @@ describe('isSubmissionCommand（v0.4.31：只有提交命令的输出才可信�
     expect(isSubmissionCommand('cat logs/step-03.submit.txt')).toBe(false);
     expect(isSubmissionCommand('bjobs -l 75572737')).toBe(false);
     expect(isSubmissionCommand('bhist -l 75572737')).toBe(false);
-    expect(isSubmissionCommand('echo "bsub 是提交命令"')).toBe(true); // 边界：含 bsub 字样的 echo 也放行——其输出不含真实回执格式
+    expect(isSubmissionCommand('echo "bsub 是提交命令"')).toBe(false);
     expect(isSubmissionCommand('')).toBe(false);
   });
 });

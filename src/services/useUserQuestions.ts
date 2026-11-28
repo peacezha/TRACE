@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { UserQuestionAnswer, UserQuestionOption } from '@/shared/aiQuestions';
+import type { QuestionField, UserQuestionAnswer, UserQuestionOption } from '@/shared/aiQuestions';
 import { ensureUserChoiceOptions } from '@/shared/askOptions';
 import { normalizeQuestionAnswer } from '@/shared/questionIntent';
+import { formatQuestionAnswer, formatUserQuestionMessage, questionOptionDetails } from '@/shared/userQuestionMessage';
 
 export interface PendingUserQuestion {
   key: string; id?: string; question: string; options: UserQuestionOption[]; multiSelect: boolean; expiresAt?: number;
+  fields?: QuestionField[];
+  transcript?: string;
   draft?: UserQuestionAnswer;
 }
 
@@ -33,11 +36,11 @@ export function useUserQuestions(opts: { english: boolean; onAnswered: (text: st
     refresh();
   };
   const reply = useCallback(async (answer: UserQuestionAnswer | null): Promise<void> => {
-    if (answer) answer = normalizeQuestionAnswer(answer);
     const pending = queue.current.values().next().value;
     if (!pending || sending.current.has(pending.key)) return;
+    if (answer) answer = normalizeQuestionAnswer(answer, pending.fields);
     const epoch = generation.current;
-    const text = answer ? [...answer.selected, answer.custom?.trim()].filter(Boolean).join('\n') : '';
+    const text = answer ? formatQuestionAnswer(answer, pending.fields) : '';
     if (answer && !text) return;
     // Replies entered in the main composer after deferral must also survive
     // delivery failures; that input is separate from the modal's local draft.
@@ -75,7 +78,7 @@ export function useUserQuestions(opts: { english: boolean; onAnswered: (text: st
       // A server acknowledgement can arrive on SSE before the HTTP receipt or
       // turn/end. Persist the exact accepted answer once, even if that turn ends fast.
       if (wasPending && event.reason === 'answered' && Array.isArray(event.answer?.selected)) {
-        recordAnswer(id, [...event.answer.selected, event.answer.custom].filter(item => typeof item === 'string' && item).join('\n'));
+        recordAnswer(id, formatQuestionAnswer(event.answer, queue.current.get(id)?.fields));
       }
       remove(id);
       if (wasPending && ['expired', 'cancelled'].includes(event.reason)) {
@@ -87,13 +90,13 @@ export function useUserQuestions(opts: { english: boolean; onAnswered: (text: st
     if (event.type !== 'ask' || (id && (resolved.current.has(key) || queue.current.has(key)))) return;
     if (typeof event.expiresAt === 'number' && event.expiresAt <= Date.now()) { remove(key); return; }
     const question = String(event.question || (settings.current.english ? 'Please confirm the next step.' : '请确认下一步。'));
-    const labels: string[] = id ? (Array.isArray(event.options) ? event.options.filter((item: unknown) => typeof item === 'string') : [])
+    const fields: QuestionField[] | undefined = Array.isArray(event.questions) && event.questions.length ? event.questions : undefined;
+    const labels: string[] = id || fields ? questionOptionDetails(event.options).map(item => item.label)
       : ensureUserChoiceOptions(question, event.options, settings.current.english ? 'en-US' : 'zh-CN');
-    const options = [...new Set(labels)].map(label => {
-      const description = Array.isArray(event.optionDetails) ? event.optionDetails.find((item: any) => item?.label === label)?.description : undefined;
-      return { label, ...(typeof description === 'string' ? { description } : {}) };
-    });
-    queue.current.set(key, { key, id, question, options, multiSelect: event.multiSelect === true, expiresAt: event.expiresAt });
+    const options = questionOptionDetails(labels, [...questionOptionDetails(event.optionDetails), ...questionOptionDetails(event.options)]);
+    queue.current.set(key, { key, id, question, fields, options,
+      transcript: formatUserQuestionMessage(question, event.options, settings.current.english, event.optionDetails, fields),
+      multiSelect: event.multiSelect === true, expiresAt: event.expiresAt });
     setError(''); setNotice(''); refresh();
   }, []);
   const clear = useCallback(() => {

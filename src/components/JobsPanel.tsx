@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Activity, RefreshCw, Loader2, X, Bell, BellOff, CheckCircle2, XCircle,
+  RefreshCw, Loader2, X, CheckCircle2, XCircle,
   ChevronDown, ChevronRight, Send, Settings,
 } from 'lucide-react';
 import { getStoredLocale } from '../i18n';
@@ -67,16 +67,9 @@ interface JobsPanelProps {
   onClose: () => void;
   /** 多集群标签页：作业查询路由到对应集群 */
   sessionId?: string | null;
+  /** 嵌入 ClusterConsole 时外层已有“作业监控/终端”切换条，省略冗余关闭按钮 */
+  embedded?: boolean;
 }
-
-// 深浅主题通用：500 级文字 + 同色相低透明底（参照 FlowRunnerDrawer 的 emerald 用法）
-const STATUS_STYLES: Record<string, string> = {
-  RUN: 'bg-emerald-500/15 text-emerald-500',
-  PEND: 'bg-amber-500/15 text-amber-500',
-  DONE: 'bg-scholar-700/50 text-scholar-300',
-  EXIT: 'bg-red-500/15 text-red-500',
-  UNKNOWN: 'bg-scholar-700/50 text-scholar-400',
-};
 
 const CHANNEL_LABELS: Record<string, string> = {
   serverchan: 'Server酱（微信推送）',
@@ -111,7 +104,7 @@ function notifyChannelReady(config: NotifyConfig): boolean {
   }
 }
 
-export default function JobsPanel({ isOpen, onClose, sessionId }: JobsPanelProps) {
+export default function JobsPanel({ isOpen, onClose, sessionId, embedded = false }: JobsPanelProps) {
   const [jobs, setJobs] = useState<JobEntry[]>([]);
   const [processes, setProcesses] = useState<ProcessEntry[]>([]);
   const [scheduler, setScheduler] = useState<SchedulerType>('lsf');
@@ -119,16 +112,19 @@ export default function JobsPanel({ isOpen, onClose, sessionId }: JobsPanelProps
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [config, setConfig] = useState<NotifyConfig | null>(null);
-  const [showSettings, setShowSettings] = useState(false);
+  const [view, setView] = useState<'jobs' | 'processes' | 'events' | 'settings'>('jobs');
+  const [filter, setFilter] = useState('');
+  const requestId = useRef(0);
+  const editingConfig = useRef(false);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [notice, setNotice] = useState('');
   // 完成事件展开状态：key 为 jobId-time 序号组合，值是否展开输出摘要
   const [expandedEvents, setExpandedEvents] = useState<Record<string, boolean>>({});
-  const scrollRef = useRef<HTMLDivElement>(null);
   const schedulerChangeRef = useRef(0);
 
   const refresh = useCallback(async () => {
+    const currentRequest = ++requestId.current;
     const schedulerChange = schedulerChangeRef.current;
     setLoading(true);
     setError('');
@@ -139,20 +135,21 @@ export default function JobsPanel({ isOpen, onClose, sessionId }: JobsPanelProps
         api('/api/notify/config', {}, sessionId),
         api('/api/jobs/scheduler', {}, sessionId),
       ]);
+      if (currentRequest !== requestId.current) return;
       if (jobsRes.ok) {
         setJobs(jobsRes.data.jobs || []);
         setProcesses(jobsRes.data.processes || []);
       } else setError(jobsRes.data?.error || '获取作业失败');
       if (eventsRes.ok) setEvents(eventsRes.data.events || []);
-      if (configRes.ok) setConfig(configRes.data.config);
+      if (configRes.ok) setConfig(previous => editingConfig.current ? previous : configRes.data.config);
       // 切换前已发出的慢刷新可能带着旧标签返回，不能覆盖用户刚保存的选择。
       if (schedulerRes.ok && schedulerChange === schedulerChangeRef.current) {
         setScheduler(normalizeSchedulerType(schedulerRes.data.scheduler));
       }
     } catch (e: any) {
-      setError(e.message || '网络错误');
+      if (currentRequest === requestId.current) setError(e.message || '网络错误');
     } finally {
-      setLoading(false);
+      if (currentRequest === requestId.current) setLoading(false);
     }
   }, [sessionId]);
 
@@ -175,7 +172,7 @@ export default function JobsPanel({ isOpen, onClose, sessionId }: JobsPanelProps
     schedulerChangeRef.current += 1;
     void refresh();
     const timer = setInterval(() => void refresh(), 30_000);
-    return () => clearInterval(timer);
+    return () => { clearInterval(timer); requestId.current += 1; };
   }, [isOpen, refresh]);
 
   const handleSaveConfig = async () => {
@@ -205,6 +202,26 @@ export default function JobsPanel({ isOpen, onClose, sessionId }: JobsPanelProps
   if (!isOpen) return null;
 
   const dateLocale = getStoredLocale();
+  const activeJobs = jobs.filter(job => job.status === 'RUN' || job.status === 'PEND');
+  const term = filter.trim().toLowerCase();
+  const matches = (...fields: string[]) => fields.some(field => String(field ?? '').toLowerCase().includes(term));
+  const visibleJobs = activeJobs.filter(job => matches(job.jobId, job.name, job.queue));
+  const visibleProcesses = processes.filter(process => matches(process.pid, process.command));
+  const visibleEvents = events.filter(event => matches(event.jobId, event.name, event.queue));
+  const sections = [
+    { id: 'jobs', label: '当前作业', count: activeJobs.length },
+    { id: 'processes', label: '我的进程', count: processes.length },
+    { id: 'events', label: '完成记录', count: events.length },
+  ] as const;
+  const openView = (next: typeof view) => {
+    editingConfig.current = false;
+    setView(next);
+    setFilter('');
+  };
+  const editConfig = (next: NotifyConfig) => {
+    editingConfig.current = true;
+    setConfig(next);
+  };
 
   const field = (
     label: string,
@@ -226,72 +243,50 @@ export default function JobsPanel({ isOpen, onClose, sessionId }: JobsPanelProps
   );
 
   return (
-    <div className="h-full flex flex-col bg-scholar-900/80 border-l border-scholar-700">
-      {/* 头部 */}
-      <div className="p-3 border-b border-scholar-700 shrink-0">
-        <div className="flex items-center justify-between">
-          <h3 className="text-sm font-medium text-scholar-100 flex items-center gap-2">
-            <Activity className="w-4 h-4 text-accent" /> 作业监控
-          </h3>
-          <div className="flex gap-1">
-            <button onClick={refresh} className="p-1 text-scholar-400 hover:text-scholar-200" title="刷新">
-              {loading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-            </button>
-            <button onClick={onClose} className="p-1 text-scholar-400 hover:text-scholar-200" aria-label="关闭">
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
+    <div className="jobs-monitor">
+      <header className="jobs-heading">
+        <h2>作业监控</h2>
+        <div className="jobs-actions">
+          <label className="jobs-scheduler"><span>调度器</span>
+            <select aria-label="调度器" value={scheduler} onChange={e => void handleSchedulerChange(e.target.value as SchedulerType)}>
+              {Object.entries(SCHEDULER_LABELS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+            </select>
+          </label>
+          <button type="button" aria-label="刷新作业监控" title="刷新" onClick={refresh}>
+            {loading ? <Loader2 size={16} className="animate-spin" /> : <RefreshCw size={16} />}
+          </button>
+          <button type="button" aria-label="通知设置" title="通知设置" aria-pressed={view === 'settings'}
+            onClick={() => openView(view === 'settings' ? 'jobs' : 'settings')}><Settings size={16} /></button>
+          {!embedded && (
+            <button type="button" onClick={onClose} aria-label="关闭作业监控" title="返回终端"><X size={16} /></button>
+          )}
         </div>
-        {/* 调度器选择 */}
-        <div className="mt-2 flex items-center gap-2">
-          <label className="text-[11px] text-scholar-400 shrink-0">调度器</label>
-          <select
-            value={scheduler}
-            onChange={e => void handleSchedulerChange(e.target.value as SchedulerType)}
-            className="flex-1 bg-scholar-950 border border-scholar-600 rounded px-2 py-1 text-xs text-scholar-100 focus:outline-none focus:ring-2 focus:ring-accent/50"
-          >
-            {Object.entries(SCHEDULER_LABELS).map(([k, v]) => (
-              <option key={k} value={k}>{v}</option>
-            ))}
-          </select>
-        </div>
-      </div>
-
-      <div className="flex-1 overflow-y-auto" ref={scrollRef}>
-        {/* 通知开关与设置 */}
-        {config && (
-          <div className="p-3 border-b border-scholar-700">
-            <div className="flex items-center justify-between">
-              <label className="flex items-center gap-2 cursor-pointer text-xs text-scholar-200 select-none">
-                <input
-                  type="checkbox"
-                  checked={config.enabled}
-                  onChange={e => setConfig({ ...config, enabled: e.target.checked })}
-                  className="w-3.5 h-3.5 accent-accent"
-                />
-                {config.enabled ? (
-                  <span className="flex items-center gap-1 text-emerald-600"><Bell className="w-3.5 h-3.5" /> 完成时提醒我</span>
-                ) : (
-                  <span className="flex items-center gap-1 text-scholar-400"><BellOff className="w-3.5 h-3.5" /> 提醒已关闭</span>
-                )}
-              </label>
-              <button
-                onClick={() => setShowSettings(s => !s)}
-                className="flex items-center gap-1 text-xs text-accent hover:underline"
-              >
-                <Settings className="w-3.5 h-3.5" />
-                {showSettings ? '收起' : '通知设置'}
-                {showSettings ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
-              </button>
-            </div>
-
-            {showSettings && (
-              <div className="mt-2.5 space-y-2">
+      </header>
+      <nav className="jobs-views" aria-label="监控类别">{sections.map(section =>
+        <button type="button" key={section.id} aria-pressed={view === section.id} onClick={() => openView(section.id)}>
+          {section.label}<span>{section.count}</span>
+        </button>)}</nav>
+      {error && <p role="alert" className="mx-3 mt-2 text-xs text-[var(--color-danger)]">{error}</p>}
+      {view !== 'settings' && <div className="jobs-filter">
+        {view === 'jobs' && <span>{activeJobs.filter(j => j.status === 'RUN').length} 运行中 · {activeJobs.filter(j => j.status === 'PEND').length} 排队中</span>}
+        <input type="search" aria-label="筛选监控列表" placeholder={view === 'processes' ? '搜索命令或 PID' : '搜索作业名、编号或队列'}
+          value={filter} onChange={e => setFilter(e.target.value)} />
+      </div>}
+      <div className="jobs-list-area" key={view}>
+        {view === 'settings' && !config && <p className="jobs-empty">{loading ? '正在读取通知设置…' : '无法读取通知设置，请刷新。'}</p>}
+        {view === 'settings' && config && (
+          <div className="jobs-settings">
+            <h3>通知设置</h3>
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" checked={config.enabled} onChange={e => editConfig({ ...config, enabled: e.target.checked })} />
+              {config.enabled ? '完成时提醒我' : '提醒已关闭'}
+            </label>
+            <div className="mt-3 space-y-2">
                 <div>
                   <label className="block text-[11px] text-scholar-400 mb-0.5">通知渠道</label>
                   <select
                     value={config.channel}
-                    onChange={e => setConfig({ ...config, channel: e.target.value as NotifyConfig['channel'] })}
+                    onChange={e => editConfig({ ...config, channel: e.target.value as NotifyConfig['channel'] })}
                     className="w-full bg-scholar-950 border border-scholar-600 rounded px-2 py-1.5 text-xs text-scholar-100 focus:outline-none focus:ring-2 focus:ring-accent/50"
                   >
                     {Object.entries(CHANNEL_LABELS).map(([k, v]) => (
@@ -300,17 +295,17 @@ export default function JobsPanel({ isOpen, onClose, sessionId }: JobsPanelProps
                   </select>
                 </div>
 
-                {config.channel === 'serverchan' && field('SendKey（sct.ftqq.com 登录后获取）', config.sendKey || '', v => setConfig({ ...config, sendKey: v }), 'SCU 或 sctp 开头')}
-                {config.channel === 'pushplus' && field('Token（pushplus.plus 获取）', config.token || '', v => setConfig({ ...config, token: v }))}
-                {config.channel === 'wecom' && field('群机器人 Webhook 地址', config.webhook || '', v => setConfig({ ...config, webhook: v }), 'https://qyapi.weixin.qq.com/...')}
-                {config.channel === 'feishu' && field('飞书机器人 Webhook 地址', config.webhook || '', v => setConfig({ ...config, webhook: v }), 'https://open.feishu.cn/open-apis/bot/v2/hook/...')}
+                {config.channel === 'serverchan' && field('SendKey（sct.ftqq.com 登录后获取）', config.sendKey || '', v => editConfig({ ...config, sendKey: v }), 'SCU 或 sctp 开头')}
+                {config.channel === 'pushplus' && field('Token（pushplus.plus 获取）', config.token || '', v => editConfig({ ...config, token: v }))}
+                {config.channel === 'wecom' && field('群机器人 Webhook 地址', config.webhook || '', v => editConfig({ ...config, webhook: v }), 'https://qyapi.weixin.qq.com/...')}
+                {config.channel === 'feishu' && field('飞书机器人 Webhook 地址', config.webhook || '', v => editConfig({ ...config, webhook: v }), 'https://open.feishu.cn/open-apis/bot/v2/hook/...')}
                 {config.channel === 'email' && (
                   <>
-                    {field('SMTP 服务器', config.smtpHost || '', v => setConfig({ ...config, smtpHost: v }), 'smtp.qq.com')}
-                    {field('端口', String(config.smtpPort ?? 465), v => setConfig({ ...config, smtpPort: Number(v) || 465 }), '465')}
-                    {field('邮箱账号', config.smtpUser || '', v => setConfig({ ...config, smtpUser: v }), 'you@qq.com')}
-                    {field('授权码（非登录密码）', config.smtpPass || '', v => setConfig({ ...config, smtpPass: v }), '', 'password')}
-                    {field('收件人', config.mailTo || '', v => setConfig({ ...config, mailTo: v }), 'you@qq.com')}
+                    {field('SMTP 服务器', config.smtpHost || '', v => editConfig({ ...config, smtpHost: v }), 'smtp.qq.com')}
+                    {field('端口', String(config.smtpPort ?? 465), v => editConfig({ ...config, smtpPort: Number(v) || 465 }), '465')}
+                    {field('邮箱账号', config.smtpUser || '', v => editConfig({ ...config, smtpUser: v }), 'you@qq.com')}
+                    {field('授权码（非登录密码）', config.smtpPass || '', v => editConfig({ ...config, smtpPass: v }), '', 'password')}
+                    {field('收件人', config.mailTo || '', v => editConfig({ ...config, mailTo: v }), 'you@qq.com')}
                   </>
                 )}
 
@@ -323,78 +318,49 @@ export default function JobsPanel({ isOpen, onClose, sessionId }: JobsPanelProps
                   </button>
                 </div>
               </div>
-            )}
             {notice && <p className="mt-2 text-xs text-accent">{notice}</p>}
           </div>
         )}
 
-        {error && <p className="mx-3 mt-2 text-xs text-red-600">{error}</p>}
-
-        {/* 在跑作业 */}
-        <div className="p-3 pb-2">
-          <h4 className="text-xs font-medium text-scholar-300 mb-2">在跑作业 · {SCHEDULER_LABELS[scheduler]} ({jobs.filter(j => j.status === 'RUN' || j.status === 'PEND').length})</h4>
-          {!loading && jobs.filter(j => j.status === 'RUN' || j.status === 'PEND').length === 0 ? (
-            <p className="text-xs text-scholar-500 py-3 text-center">没有在跑或排队的作业</p>
-          ) : (
-            <div className="space-y-1">
-              {jobs.filter(j => j.status === 'RUN' || j.status === 'PEND').map(j => (
-                <div key={j.jobId} className="flex items-center gap-2 px-2 py-1.5 rounded-lg bg-scholar-800/60 text-xs">
-                  <span className={`w-16 text-center px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0 ${STATUS_STYLES[j.status] || STATUS_STYLES.UNKNOWN}`}>{j.status}</span>
-                  <span className="flex-1 min-w-0 truncate text-scholar-100" title={j.name}>{j.name}</span>
-                  <span className="text-scholar-500 shrink-0">{j.jobId}</span>
-                  <span className="text-scholar-500 shrink-0 w-16 text-right truncate" title={j.queue}>{j.queue}</span>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-
-        {/* 我的进程（登录节点当前用户） */}
-        <div className="p-3 pt-1 pb-2">
-          <h4 className="text-xs font-medium text-scholar-300 mb-2">我的进程 ({processes.length})</h4>
-          {processes.length === 0 ? (
-            <p className="text-xs text-scholar-500 py-3 text-center">没有正在运行的进程</p>
-          ) : (
-            <div className="space-y-1">
-              {processes.map(p => (
-                <div key={p.pid} className="flex items-center gap-2 px-2 py-1.5 rounded-lg bg-scholar-800/60 text-xs">
-                  <span className="w-12 text-center px-1.5 py-0.5 rounded text-[10px] font-medium bg-sky-500/15 text-sky-500 shrink-0">{p.stat}</span>
-                  <span className="flex-1 min-w-0 truncate text-scholar-100" title={p.command}>{p.command}</span>
-                  <span className="text-scholar-500 shrink-0">{p.pid}</span>
-                  <span className="text-scholar-500 shrink-0 w-16 text-right">{p.etime}</span>
-                  <span className="text-scholar-500 shrink-0 w-20 text-right" title="CPU% · MEM%">{p.cpu}%·{p.mem}%</span>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-
-        {/* 完成事件 */}
-        <div className="p-3 pt-1">
-          <h4 className="text-xs font-medium text-scholar-300 mb-2">完成事件 ({events.length})</h4>
+        {view === 'jobs' && (
+          visibleJobs.length ? <table className="jobs-table">
+            <thead><tr><th>作业</th><th>状态</th><th>队列</th></tr></thead>
+            <tbody>{visibleJobs.map(job => <tr key={job.jobId}>
+              <td><strong>{job.name || job.jobId}</strong><small>{job.jobId}</small></td>
+              <td><span className="job-state" data-status={job.status}>{job.status === 'RUN' ? '运行中' : '排队中'}</span></td>
+              <td>{job.queue || '—'}</td>
+            </tr>)}</tbody>
+          </table> : <p className="jobs-empty">{loading ? '正在读取作业…' : error ? '作业数据暂不可用' : term ? '没有匹配的作业' : '没有在跑或排队的作业'}</p>
+        )}
+        {view === 'processes' && (
+          visibleProcesses.length ? <table className="jobs-table">
+            <thead><tr><th>进程 / PID</th><th>状态</th><th>用时</th><th>CPU / 内存</th></tr></thead>
+            <tbody>{visibleProcesses.map(process => <tr key={process.pid}>
+              <td><strong>{process.command}</strong><small>{process.pid}</small></td>
+              <td>{process.stat}</td><td>{process.etime}</td><td>{process.cpu}% / {process.mem}%</td>
+            </tr>)}</tbody>
+          </table> : <p className="jobs-empty">{loading ? '正在读取进程…' : error ? '进程数据暂不可用' : term ? '没有匹配的进程' : '没有正在运行的进程'}</p>
+        )}
+        {view === 'events' && <div className="p-3">
           {/* 未启用任何通知渠道时，提示可配置飞书/邮件推送（桌面 toast 不受此开关影响） */}
           {config && !notifyChannelReady(config) && (
             <div className="mb-2 flex items-center gap-2 rounded-lg border border-scholar-700 bg-scholar-800/40 px-2 py-1.5">
               <p className="flex-1 text-[10px] leading-4 text-scholar-400">可在通知设置里配置飞书/邮件推送作业完成消息</p>
               <button
                 type="button"
-                onClick={() => {
-                  setShowSettings(true);
-                  // jsdom 等环境没有 scrollTo 实现，可选调用兜底
-                  scrollRef.current?.scrollTo?.({ top: 0, behavior: 'smooth' });
-                }}
+                onClick={() => openView('settings')}
                 className="shrink-0 text-[10px] text-accent hover:underline"
               >
                 通知设置
               </button>
             </div>
           )}
-          {events.length === 0 ? (
-            <p className="text-xs text-scholar-500 py-3 text-center">暂无完成的作业</p>
+          {visibleEvents.length === 0 ? (
+            <p className="text-xs text-scholar-500 py-3 text-center">{loading ? '正在读取完成记录…' : term ? '没有匹配的完成记录' : '暂无完成的作业'}</p>
           ) : (
             <div className="space-y-1">
-              {events.slice(0, 20).map((e, i) => {
-                const eventKey = `${e.jobId}-${e.time}-${i}`;
+              {visibleEvents.map((e) => {
+                const eventKey = `${e.jobId}-${e.time}`;
                 const expanded = !!expandedEvents[eventKey];
                 return (
                   <div key={eventKey} className="rounded-lg bg-scholar-800/60 text-xs">
@@ -436,7 +402,7 @@ export default function JobsPanel({ isOpen, onClose, sessionId }: JobsPanelProps
               })}
             </div>
           )}
-        </div>
+        </div>}
       </div>
     </div>
   );

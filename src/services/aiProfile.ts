@@ -1,7 +1,8 @@
 import { desktopSecrets } from './desktopSecrets';
 import { isPublicWeb, getPublicCluster } from './publicWeb';
+import { type AIProvider, normalizeProvider, normalizeBaseUrl, normalizeProviderModel, normalizeProviderKey } from '../../shared/aiProviderConfig';
 
-export type AIProvider = 'gemini' | 'openai' | 'deepseek' | 'grok' | 'moonshot' | 'custom-openai';
+export { type AIProvider, PROVIDER_MODELS } from '../../shared/aiProviderConfig';
 
 export interface AIProfile {
   provider: AIProvider;
@@ -14,28 +15,20 @@ export interface AIProfile {
 
 export type AIProfileInput = Omit<Partial<AIProfile>, 'provider'> & { provider?: string };
 
-export const PROVIDER_MODELS: Record<AIProvider, string[]> = {
-  deepseek: ['deepseek-flash', 'deepseek-v4-pro'],
-  openai: ['gpt-4o', 'gpt-4o-mini', 'gpt-4-turbo'],
-  gemini: ['gemini-3.1-pro-preview', 'gemini-3.1-flash-preview', 'gemini-2.5-flash'],
-  grok: ['grok-2', 'grok-2-latest'],
-  moonshot: ['moonshot-v1-8k', 'moonshot-v1-32k', 'moonshot-v1-128k'],
-  'custom-openai': ['custom-model'],
-};
-
 export const PROVIDER_LABELS: Record<AIProvider, string> = {
   deepseek: 'DeepSeek',
   openai: 'OpenAI',
   gemini: 'Gemini',
   grok: 'Grok',
-  moonshot: 'Moonshot/Kimi',
+  moonshot: 'Moonshot/Kimi（开放平台 API Key）',
+  'kimi-oauth': 'Kimi Code（账号 OAuth 登录）',
   'custom-openai': 'Custom OpenAI-compatible',
 };
 
-const STORAGE_KEY = 'trace_ai_profile';
+const STORAGE_KEY = 'trace_lab_ai_profile';
 // 桌面端加密存储中本模块使用的 key（secret-store.cjs 白名单内）
 const DESKTOP_SECRET_KEY = 'aiProfile';
-const LEGACY_KEYS = ['ai_provider', 'ai_model', 'ai_api_key', 'ai_base_url'];
+const LEGACY_KEYS = ['trace_lab_ai_provider', 'trace_lab_ai_model', 'trace_lab_ai_api_key', 'trace_lab_ai_base_url'];
 
 // 模块级内存缓存：AI 补全按键路径（aiTerminal.requestAutocomplete）每键都会调
 // loadAIProfile，未命中时还要连读 4 个 legacy key；缓存后仅首次读存储。
@@ -45,27 +38,18 @@ let profileCache: AIProfile | null = null;
 const publicProfiles = new Map<string, AIProfile>();
 
 if (typeof window !== 'undefined') {
-  window.addEventListener('trace-ai-profile-change', (event) => {
+  window.addEventListener('trace_lab-ai-profile-change', (event) => {
     profileCache = (event as CustomEvent<AIProfile>).detail ?? null;
   });
 }
 
-function normalizeProvider(value: string | null | undefined): AIProvider {
-  if (value === 'kimi') return 'moonshot';
-  if (value === 'gemini' || value === 'openai' || value === 'deepseek' || value === 'grok' || value === 'moonshot' || value === 'custom-openai') {
-    return value;
-  }
-  return 'deepseek';
-}
-
 export function normalizeAIProfile(input: AIProfileInput = {}): AIProfile {
   const provider = normalizeProvider(input.provider);
-  const model = input.model?.trim() || PROVIDER_MODELS[provider][0];
   return {
     provider,
-    baseUrl: input.baseUrl?.trim() || undefined,
-    model,
-    apiKey: input.apiKey?.trim() || '',
+    baseUrl: normalizeBaseUrl(provider, input.baseUrl),
+    model: normalizeProviderModel(provider, input.model),
+    apiKey: normalizeProviderKey(provider, input.apiKey),
     name: input.name?.trim() || undefined,
     temperature: typeof input.temperature === 'number' ? input.temperature : 0.1,
   };
@@ -80,20 +64,20 @@ function loadFromLocalStorage(): AIProfile {
     // Fall through to legacy keys.
   }
   return normalizeAIProfile({
-    provider: localStorage.getItem('ai_provider') || undefined,
-    model: localStorage.getItem('ai_model') || undefined,
-    apiKey: localStorage.getItem('ai_api_key') || undefined,
-    baseUrl: localStorage.getItem('ai_base_url') || undefined,
+    provider: localStorage.getItem('trace_lab_ai_provider') || undefined,
+    model: localStorage.getItem('trace_lab_ai_model') || undefined,
+    apiKey: localStorage.getItem('trace_lab_ai_api_key') || undefined,
+    baseUrl: localStorage.getItem('trace_lab_ai_base_url') || undefined,
   });
 }
 
 function writeToLocalStorage(profile: AIProfile): void {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(profile));
-  localStorage.setItem('ai_provider', profile.provider);
-  localStorage.setItem('ai_model', profile.model);
-  localStorage.setItem('ai_api_key', profile.apiKey);
-  if (profile.baseUrl) localStorage.setItem('ai_base_url', profile.baseUrl);
-  else localStorage.removeItem('ai_base_url');
+  localStorage.setItem('trace_lab_ai_provider', profile.provider);
+  localStorage.setItem('trace_lab_ai_model', profile.model);
+  localStorage.setItem('trace_lab_ai_api_key', profile.apiKey);
+  if (profile.baseUrl) localStorage.setItem('trace_lab_ai_base_url', profile.baseUrl);
+  else localStorage.removeItem('trace_lab_ai_base_url');
 }
 
 // 密钥已入桌面端加密存储后，清掉 localStorage 里的历史明文
@@ -130,7 +114,7 @@ export async function hydrateAIProfile(): Promise<void> {
     // 生产桌面端不得因 safeStorage 故障回退到 localStorage 明文。
     profileCache = normalizeAIProfile();
     console.warn('[aiProfile] 加密存储水合失败，仅使用内存配置:', err);
-    window.dispatchEvent(new CustomEvent('trace-persistence-error', {
+    window.dispatchEvent(new CustomEvent('trace_lab-persistence-error', {
       detail: '桌面加密存储不可用，AI 密钥仅保留在当前内存中，不会写入明文存储。',
     }));
   }
@@ -159,14 +143,14 @@ export function saveAIProfile(profile: AIProfileInput, sessionId = getPublicClus
       .then(() => clearPlaintextStorage())
       .catch(err => {
         console.warn('[aiProfile] 加密存储写入失败，仅保留内存配置:', err);
-        window.dispatchEvent(new CustomEvent('trace-persistence-error', {
+        window.dispatchEvent(new CustomEvent('trace_lab-persistence-error', {
           detail: 'AI 密钥保存到桌面加密存储失败，当前仅在内存中生效，重启后需重新配置。',
         }));
       });
   } else if (!isPublicWeb()) {
     writeToLocalStorage(normalized);
   }
-  window.dispatchEvent(new CustomEvent('trace-ai-profile-change', { detail: normalized }));
+  window.dispatchEvent(new CustomEvent('trace_lab-ai-profile-change', { detail: normalized }));
   return normalized;
 }
 

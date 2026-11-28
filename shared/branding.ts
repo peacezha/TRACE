@@ -3,7 +3,7 @@ export const GITHUB_REPOSITORY = 'peacezha/TRACE';
 export const GITHUB_URL = 'https://github.com/' + GITHUB_REPOSITORY;
 
 export function currentProvider(value: string | undefined): string | undefined {
-  return value === 'hpclaw' ? 'trace' : value === 'hpclaw-native' ? 'trace-native' : value;
+  return value === 'hpclaw' ? 'trace' : value === 'hpclaw-native' ? 'trace_lab-native' : value;
 }
 
 /** Display metadata only. Do not rewrite historical evidence or executable paths. */

@@ -8,7 +8,7 @@ import { SCHEDULER_REVIEW_PENDING } from '../../shared/workflowContinuation';
 import '../index.css';
 
 if (!(import.meta as ImportMeta & { env: { DEV: boolean } }).env.DEV) throw new Error('QA is not available in production');
-const runDir = '/home/qa/trace_flows/fixture/03_workspace/runs/fixture-run-1';
+const runDir = '/home/qa/trace_lab_flows/fixture/03_workspace/runs/fixture-run-1';
 const marker = formatWorkflowExecutionContext({ workflowId: 'qa-only', runId: 'fixture-run-1', runDir });
 const workflow = { id: 'qa-only', name: '隔离验证流程 / Isolated QA workflow', description: 'Artificial fixture; no real cluster.', params: [], keywords: [], source: 'user', steps: [{ title: 'Output validation', command: 'echo QA' }], createdAt: 1, updatedAt: 1 };
 const run = {

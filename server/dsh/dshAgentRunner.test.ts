@@ -63,7 +63,7 @@ afterEach(() => {
 });
 
 function pendingRun(overrides: Record<string, any> = {}) {
-  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'trace-dsh-sdk-'));
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'trace_lab-dsh-sdk-'));
   tempDirs.push(dataRoot);
   const sent: any[] = [];
   const abort = new AbortController();
@@ -91,7 +91,7 @@ function interaction(sessionId: string) {
 
 describe('runDshAgent (sdk channel)', () => {
   it('falls back to legacy without an active SSH session instead of throwing', async () => {
-    const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'trace-dsh-nosession-'));
+    const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'trace_lab-dsh-nosession-'));
     tempDirs.push(dataRoot);
     const { ensureSidecar } = await import('./dshSidecar');
     (ensureSidecar as ReturnType<typeof vi.fn>).mockClear();
@@ -160,7 +160,7 @@ describe('runDshAgent (sdk channel)', () => {
     await vi.waitFor(() => expect(fakeClient.onSessionEvent).toHaveBeenCalled());
     await waitForPrompt();
     const sessionId = fakeClient.prompt.mock.calls[0][0].sessionId;
-    expect(sessionId).toMatch(/^trace-/);
+    expect(sessionId).toMatch(/^trace_lab-/);
     emit(sessionId, { type: 'turn/end', data: { reason: { kind: 'aborted' } } });
     await run.promise;
   });
@@ -183,10 +183,11 @@ describe('runDshAgent (sdk channel)', () => {
     const sessionId = fakeClient.prompt.mock.calls[0][0].sessionId;
     const answer = await interaction(sessionId).onQuestions({
       requestId: 'q-1', sessionId,
-      questions: [{ id: 'samples', question: 'Which samples?', multiSelect: true, options: [{ label: 'A' }, { label: 'B' }] }],
+      questions: [{ id: 'samples', question: 'Which samples?', multiSelect: true, options: [{ label: 'A', description: 'Preserve the matched control.' }, { label: 'B' }] }],
     });
     expect(answer).toEqual({ answers: [{ id: 'samples', selected: ['A', 'B'], custom: 'Keep control' }] });
     expect(onQuestion).toHaveBeenCalledTimes(1);
+    expect(onQuestion.mock.calls[0][0].questions[0].options[0].description).toBe('Preserve the matched control.');
     expect(harness.calls.filter(c => c === 'prompt')).toHaveLength(1);
     emit(sessionId, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '按 A+B 处理完成。' }] } } });
     emit(sessionId, { type: 'turn/end', data: { reason: { kind: 'completed' } } });

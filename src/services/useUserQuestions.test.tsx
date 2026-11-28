@@ -10,6 +10,24 @@ function fixture() {
   return { ...hook, ask, onAnswered, onLegacyAnswer };
 }
 describe('user question receipts and UI lifecycle', () => {
+  it('sends a structured native answer back as one follow-up with each decision labelled', async () => {
+    const f = fixture();
+    f.ask('', { questions: [
+      { id: '1', question: '格式？', options: [{ label: 'CSV' }] },
+      { id: '2', question: '标题？', options: [] },
+    ] });
+    await act(async () => f.result.current.reply({ selected: [], answers: [
+      { id: '1', selected: ['CSV'] }, { id: '2', selected: [], custom: '本周结果' },
+    ] }));
+    expect(f.onLegacyAnswer).toHaveBeenCalledExactlyOnceWith(['1. 格式？', 'CSV', '', '2. 标题？', '本周结果'].join('\n'));
+    expect(f.result.current.pending).toBeUndefined();
+  });
+
+  it('keeps real option descriptions supplied by either question engine', () => {
+    const f = fixture();
+    f.ask('descriptions', { options:[{label:'修复样本去重',description:'保留全部 barcode 映射。'},{label:'先保留现状'}] });
+    expect(f.result.current.pending?.options).toEqual([{label:'修复样本去重',description:'保留全部 barcode 映射。'},{label:'先保留现状'}]);
+  });
   it('sends a clarification on the original stream without selecting or authorizing an option', async () => {
     const fetch = vi.fn(async () => Response.json({ success: true })); vi.stubGlobal('fetch', fetch);
     const f = fixture(); f.ask();

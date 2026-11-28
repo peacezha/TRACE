@@ -1,3 +1,5 @@
+import { readPlanBrief, type PlanBrief, type PlanReviewStatus } from '../../shared/chatPlan';
+
 export type AgentPlanStepStatus = 'pending' | 'running' | 'waiting' | 'done' | 'failed' | 'skipped';
 
 export interface AgentPlanStep {
@@ -13,6 +15,8 @@ export interface AgentPlanStep {
 
 export interface AgentExecutionPlan {
   goal: string;
+  brief?: PlanBrief;
+  reviewStatus?: PlanReviewStatus;
   steps: AgentPlanStep[];
   createdAt: number;
   updatedAt: number;
@@ -47,6 +51,8 @@ export class AgentPlanState {
     this.value = {
       goal: String(raw.goal).trim().slice(0, 500),
       steps,
+      ...(readPlanBrief(raw.brief) ? { brief: readPlanBrief(raw.brief) } : {}),
+      ...(['approved', 'edited', 'pending', 'expired'].includes(raw.reviewStatus || '') ? { reviewStatus: raw.reviewStatus } : {}),
       createdAt: Number.isFinite(raw.createdAt) ? Number(raw.createdAt) : now,
       updatedAt: Number.isFinite(raw.updatedAt) ? Number(raw.updatedAt) : now,
       status: raw.status === 'cancelled' ? 'cancelled' : 'active',
@@ -54,7 +60,7 @@ export class AgentPlanState {
     return this.snapshot();
   }
 
-  set(goal: string, steps: Array<{ title: string; verification: string }>, now = Date.now()): AgentExecutionPlan {
+  set(goal: string, steps: Array<{ title: string; verification: string }>, now = Date.now(), brief?: PlanBrief): AgentExecutionPlan {
     if (this.value) throw new Error('计划已经创建；请更新已有步骤，不要重复创建计划。');
     const cleanSteps = steps
       .map((step, index) => ({
@@ -68,6 +74,7 @@ export class AgentPlanState {
     this.value = {
       goal: String(goal || '').trim().slice(0, 500),
       steps: cleanSteps,
+      ...(brief ? { brief } : {}),
       createdAt: now,
       updatedAt: now,
       status: 'active',
@@ -75,9 +82,19 @@ export class AgentPlanState {
     return this.snapshot()!;
   }
 
+  markReview(reviewStatus: PlanReviewStatus): AgentExecutionPlan {
+    if (!this.value) throw new Error('尚未创建计划。');
+    this.value.reviewStatus = reviewStatus;
+    this.value.updatedAt = Date.now();
+    return this.snapshot()!;
+  }
+
   get(): AgentExecutionPlan | null {
     return this.snapshot();
   }
+
+  get reviewStatus() { return this.value?.reviewStatus; }
+  get cancelled() { return this.value?.status === 'cancelled'; }
 
   hasPlan(): boolean {
     return this.value !== null;
@@ -145,12 +162,20 @@ export class AgentPlanState {
    * 计划审批"编辑后批准"：整体替换步骤列表（仅允许在还没有 running 步骤时调用，
    * 审批发生在执行前，天然满足）。返回新快照。
    */
-  replaceSteps(steps: Array<{ title: string; verification: string }>, now = Date.now()): AgentExecutionPlan {
+  replaceSteps(steps: Array<{ title: string; verification: string }>, now = Date.now(), brief?: PlanBrief): AgentExecutionPlan {
     if (!this.value) throw new Error('尚未创建计划。');
     if (this.activeStep()) throw new Error('已有步骤在执行中，不能整体替换计划步骤。');
-    const goal = this.value.goal;
+    const previous = this.value;
     this.value = null;
-    return this.set(goal, steps, now);
+    try {
+      this.set(previous.goal, steps, now, brief ?? previous.brief);
+      this.value!.createdAt = previous.createdAt;
+      this.value!.reviewStatus = previous.reviewStatus;
+      return this.snapshot()!;
+    } catch (error) {
+      this.value = previous;
+      throw error;
+    }
   }
 
   recordActiveEvidence(items: string[], now = Date.now()): AgentExecutionPlan | null {

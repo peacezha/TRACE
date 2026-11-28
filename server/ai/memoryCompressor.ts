@@ -44,22 +44,29 @@ export function shouldCompress(
 }
 
 export class MemoryCompressor {
-  buildCompressionPrompt(messages: AIMessage[], maxMessages: number = 15): string {
+  buildCompressionPrompt(messages: AIMessage[], maxMessages: number = 24): string {
     const nonSystem = messages
       .filter(m => m.role !== 'system')
       .slice(-maxMessages);
 
+    const clipPreserveEnds = (text: string, maxChars = 1200): string => {
+      if (text.length <= maxChars) return text;
+      const head = Math.floor(maxChars * 0.62);
+      const tail = maxChars - head - 20;
+      return `${text.slice(0, head)}\n...[omitted]...\n${text.slice(-tail)}`;
+    };
+
     const conversation = nonSystem
-      .map(m => `${m.role}: ${(m.content || '').slice(0, 300)}`)
+      .map(m => `${m.role}: ${clipPreserveEnds(m.content || '', 1200)}`)
       .join('\n');
 
-    return `Summarize this HPC bioinformatics conversation in structured JSON format:\n\n${conversation}`;
+    return `Summarize this HPC bioinformatics conversation in structured JSON format, preserving concrete file paths, job IDs, parameters, software versions, decisions, and unresolved blockers:\n\n${conversation}`;
   }
 
   buildCompressionRequest(
     messages: AIMessage[],
     model: string = 'deepseek-flash',
-    maxMessages: number = 15,
+    maxMessages: number = 24,
   ) {
     return {
       model,
@@ -68,7 +75,7 @@ export class MemoryCompressor {
         { role: 'user', content: this.buildCompressionPrompt(messages, maxMessages) },
       ],
       temperature: 0,
-      maxTokens: 800,
+      maxTokens: 2048,
     };
   }
 

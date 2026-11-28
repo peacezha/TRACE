@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
-import { act, render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, cleanup, waitFor, within } from '@testing-library/react';
 import { LocaleProvider } from '../i18n';
 import AIChat, { buildConversationTimeline, extractOutputFiles } from './AIChat';
+import { formatQuestionFields } from '../../shared/userQuestionMessage';
 import { saveAIProfile } from '../services/aiProfile';
 import { saveAgentWorkspace, clearAgentWorkspace } from '../services/agentWorkspace';
 import { useState } from 'react';
@@ -85,6 +86,35 @@ afterEach(() => {
   delete (window as any).traceDesktop;
 });
 
+it('isolates provider drafts and sends chat with the saved Kimi Code profile', async () => {
+  saveAIProfile({ provider: 'deepseek', model: 'deepseek-chat', apiKey: 'deepseek-test', baseUrl: 'https://proxy.example.com/v1' });
+  renderChat(null);
+  fireEvent.click(screen.getByRole('button', { name: 'AI 设置' }));
+  const provider = screen.getByLabelText('AI 服务商') as HTMLSelectElement;
+  fireEvent.change(provider, { target: { value: 'moonshot' } });
+  expect(screen.getByLabelText('API Key')).toHaveValue('');
+  expect(screen.getByLabelText(/API 地址/)).toHaveValue('');
+  fireEvent.change(provider, { target: { value: 'deepseek' } });
+  expect(screen.getByLabelText('API Key')).toHaveValue('deepseek-test');
+  fireEvent.change(provider, { target: { value: 'kimi-oauth' } });
+  fireEvent.click(screen.getByRole('button', { name: '保存设置' }));
+  await waitFor(() => expect(screen.queryByRole('button', { name: '关闭 AI 设置' })).toBeNull());
+  fireEvent.click(screen.getByRole('button', { name: 'AI 设置' }));
+  expect(screen.getByLabelText('AI 服务商')).toHaveValue('kimi-oauth');
+  fireEvent.click(screen.getByRole('button', { name: '关闭 AI 设置' }));
+  fireEvent.change(screen.getByPlaceholderText('输入任务描述...'), { target: { value: '你好' } });
+  fireEvent.click(screen.getByRole('button', { name: '发送' }));
+  await waitFor(() => {
+    const request = vi.mocked(fetch).mock.calls.find(([url]) => String(url) === '/api/ai/stream');
+    expect(request).toBeDefined();
+    const body = new TextDecoder().decode(request?.[1]?.body as Uint8Array);
+    expect(JSON.parse(body).profile).toMatchObject({
+      provider: 'kimi-oauth', model: 'kimi-for-coding', apiKey: 'oauth-managed',
+    });
+    expect(body).not.toContain('proxy.example.com');
+  });
+});
+
 describe('AIChat 对话附件', () => {
   it.each(['composer', 'explain-button'])('treats %s clarification as an explanation on the original stream, never a selected repair', async (mode) => {
     let stream!: ReadableStreamDefaultController<Uint8Array>;
@@ -93,7 +123,8 @@ describe('AIChat 对话附件', () => {
       const url = String(input);
       if (url.includes('/api/ai/stream')) return new Response(new ReadableStream({ start(controller) {
         stream = controller;
-        send({ type: 'ask', id: 'q-repair', question: 'Choose a repair method', options: ['CSI', 'Realign'] });
+        send({type:'content',content:'已核实：BAM 已生成，索引格式不支持当前坐标。推荐保留 BAM 并创建 CSI。'});
+        send({ type: 'ask', id: 'q-repair', question: 'Choose a repair method', options: ['CSI', 'Realign'],optionDetails:[{label:'CSI',description:'保留已有 BAM，只重建索引。'}] });
       } }));
       if (url === '/api/ai/question') {
         const payload = JSON.parse(String(init?.body));
@@ -115,6 +146,8 @@ describe('AIChat 对话附件', () => {
     fireEvent.change(screen.getByPlaceholderText('输入任务描述...'), { target: { value: '修复并继续原任务' } });
     fireEvent.click(screen.getByRole('button', { name: '发送' }));
     await screen.findByTestId('ai-question-dialog');
+    expect(screen.getAllByText(/已核实：BAM 已生成/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/保留已有 BAM，只重建索引/).length).toBeGreaterThan(0);
     fireEvent.click(screen.getByRole('button', { name: 'CSI' }));
     if (mode === 'composer') {
       fireEvent.click(screen.getByRole('button', { name: '稍后回答' }));
@@ -122,6 +155,7 @@ describe('AIChat 对话附件', () => {
       fireEvent.click(screen.getByRole('button', { name: '发送' }));
     } else fireEvent.click(screen.getByRole('button', { name: '先解释方案' }));
     await waitFor(() => expect(screen.queryByTestId('ai-question-dialog')).toBeNull());
+    expect(screen.getAllByText(/保留已有 BAM，只重建索引/).length).toBeGreaterThan(0);
     expect(fetch.mock.calls.filter(call => String(call[0]) === '/api/ai/question')).toHaveLength(1);
     expect(fetch.mock.calls.filter(call => String(call[0]) === '/api/ai/stream')).toHaveLength(1);
     expect(fetch.mock.calls.some(call => String(call[0]) === '/api/ai/abort')).toBe(false);
@@ -149,9 +183,50 @@ describe('AIChat 对话附件', () => {
     await waitFor(() => expect(screen.getByText(/DETAIL_END/)).toBeVisible());
   });
 
+  it('keeps the reading position through a background job refresh and follows only after returning to the bottom', async () => {
+    const initial: Array<{ role: 'user' | 'assistant'; content: string }> = Array.from({ length: 8 }, (_, index) => ({ role: 'user' as const, content: 'old message ' + index }));
+    let refreshed = [...initial, { role: 'assistant' as const, content: '后台作业结果' }];
+    let resumed: (payload: { conversationId: string; jobId: string }) => Promise<void>;
+    const socket = {
+      on: vi.fn((event, callback) => { if (event === 'ai:resumed') resumed = callback; }),
+      off: vi.fn(),
+    };
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => Response.json(
+      String(input) === '/api/conversations/scroll-test'
+        ? { success: true, conversation: { messages: refreshed } }
+        : { success: true, running: false, skills: [] },
+    )));
+    function Controlled() {
+      const [history, setHistory] = useState<Array<{ role: 'user' | 'assistant'; content: string }>>(initial);
+      return <LocaleProvider><AIChat isOpen executeCommand={vi.fn()} socket={socket as any} sessionId="qa-only"
+        activeConversationId="scroll-test" conversationContextId="scroll-context"
+        messages={history} onMessagesChange={setHistory} onSkillsChange={() => {}} /></LocaleProvider>;
+    }
+    const { container } = render(<Controlled />);
+    const pane = container.querySelector<HTMLElement>('[data-chat-messages]')!;
+    let height = 1000;
+    Object.defineProperties(pane, { clientHeight: { value: 200 }, scrollHeight: { get: () => height } });
+    pane.scrollTop = 770;
+    fireEvent.scroll(pane);
+    expect(screen.getByRole('button', { name: '回到底部' })).toBeVisible();
+
+    height = 1250;
+    await act(async () => { await resumed({ conversationId: 'scroll-test', jobId: 'test-job' }); });
+    expect(screen.getByText('后台作业结果')).toBeInTheDocument();
+    expect(pane.scrollTop).toBe(770);
+
+    fireEvent.click(screen.getByRole('button', { name: '回到底部' }));
+    expect(pane.scrollTop).toBe(1250);
+    expect(screen.queryByRole('button', { name: '回到底部' })).toBeNull();
+    refreshed = [...refreshed, { role: 'assistant', content: '第二条作业结果' }];
+    height = 1500;
+    await act(async () => { await resumed({ conversationId: 'scroll-test', jobId: 'test-job-2' }); });
+    expect(pane.scrollTop).toBe(1500);
+  });
+
   it('keeps one card per RUN on repeated breakpoint resumes without hiding the user instructions', () => {
     const marker = (runId: string, slash = '') => formatWorkflowExecutionContext({
-      workflowId: 'wf', runId, runDir: '/home/qa/trace_flows/wf/03_workspace/runs/' + runId + slash,
+      workflowId: 'wf', runId, runDir: '/home/qa/trace_lab_flows/wf/03_workspace/runs/' + runId + slash,
     });
     const messages = [
       { role: 'user' as const, content: marker('r1') + '\n开始流程。' },
@@ -165,6 +240,71 @@ describe('AIChat 对话附件', () => {
     expect(screen.getByText('开始流程。')).toBeVisible();
     expect(screen.getByText('从步骤 2 继续。')).toBeVisible();
     expect(screen.queryByText(/TRACE_WORKFLOW_RUN/)).toBeNull();
+  });
+
+  it('collects decisions in chat, retains them after deferral and a failed delivery, and resumes the original stream', async () => {
+    const questions = [
+      { id: 'layout', header: '展示方式', question: '如何展示结果？', options: [
+        { label: '汇总表', description: '便于比较各组', recommended: true }, { label: '逐项展示' },
+      ] },
+      { id: 'files', header: '导出格式', question: '需要哪些格式？', multiSelect: true, options: [{ label: 'PDF' }, { label: 'CSV' }] },
+      { id: 'title', header: '标题', question: '报告叫什么？', options: [{ label: '分析报告' }] },
+    ];
+    const prompt = formatQuestionFields(questions);
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    const emit = (event: object) => stream.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(event) + '\n\n'));
+    const replies: any[] = [];
+    const request = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      if (String(url) === '/api/ai/stream') return new Response(new ReadableStream({ start(controller) {
+        stream = controller;
+        emit({ type: 'ask', id: 'report', question: prompt, questions, options: [] });
+      } }));
+      if (String(url) === '/api/ai/question') {
+        const payload = JSON.parse(String(init?.body));
+        replies.push(payload);
+        if (replies.length === 1) return Response.json({ success: false }, { status: 503 });
+        emit({ type: 'ask_resolved', id: 'report', reason: 'answered', answer: payload.answer });
+        return Response.json({ success: true, reason: 'answered' });
+      }
+      return Response.json({ success: true, skills: [], workflows: [], runs: [] });
+    });
+    vi.stubGlobal('fetch', request);
+    function Chat() {
+      const [history, setHistory] = useState<any[]>([]);
+      return <LocaleProvider><AIChat isOpen executeCommand={vi.fn()} socket={null} sessionId="report-test" activeConversationId="report-test"
+        messages={history} onMessagesChange={setHistory} onSkillsChange={() => {}} /></LocaleProvider>;
+    }
+    render(<Chat />);
+    fireEvent.change(screen.getByPlaceholderText('输入任务描述...'), { target: { value: '生成报告' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    const panel = await screen.findByRole('form', { name: '当前任务待确认的问题' });
+    const choose = within(panel);
+    const submit = choose.getByRole('button', { name: '提交回答' });
+    expect(submit).toBeDisabled();
+    const recommended = choose.getByRole('radio', { name: /汇总表.*推荐.*便于比较各组/ });
+    expect(recommended).not.toBeChecked();
+    fireEvent.click(recommended);
+    fireEvent.click(choose.getByRole('checkbox', { name: 'PDF' }));
+    fireEvent.click(choose.getByRole('checkbox', { name: 'CSV' }));
+    fireEvent.click(within(choose.getByRole('group', { name: /标题/ })).getByRole('radio', { name: '其他答案' }));
+    expect(submit).toBeDisabled();
+    fireEvent.change(choose.getByRole('textbox', { name: '报告叫什么？' }), { target: { value: '周报' } });
+    fireEvent.click(choose.getByRole('button', { name: '稍后回答' }));
+    expect(screen.queryByRole('form', { name: '当前任务待确认的问题' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '回答问题' }));
+    expect(screen.getByRole('textbox', { name: '报告叫什么？' })).toHaveValue('周报');
+    fireEvent.click(screen.getByRole('button', { name: '提交回答' }));
+    await screen.findByRole('alert');
+    expect(screen.getByRole('checkbox', { name: 'PDF' })).toBeChecked();
+    expect(screen.getByRole('textbox', { name: '报告叫什么？' })).toHaveValue('周报');
+    fireEvent.click(screen.getByRole('button', { name: '提交回答' }));
+    await waitFor(() => expect(screen.queryByRole('form', { name: '当前任务待确认的问题' })).toBeNull());
+    expect(replies).toEqual(Array(2).fill({ id: 'report', answer: { selected: [], answers: [
+      { id: 'layout', selected: ['汇总表'] }, { id: 'files', selected: ['PDF', 'CSV'] }, { id: 'title', selected: [], custom: '周报' },
+    ] } }));
+    await act(async () => { emit({ type: 'done', content: '已按所选方式整理周报。' }); stream.close(); });
+    expect(await screen.findByText('已按所选方式整理周报。')).toBeVisible();
+    expect(request.mock.calls.filter(([url]) => String(url) === '/api/ai/stream')).toHaveLength(1);
   });
 
   it('keeps a live ask dialog visible through message updates, preserves drafts after deferral, and answers the original stream', async () => {
@@ -420,7 +560,7 @@ describe('AIChat 对话附件', () => {
     expect(await screen.findByTestId('chat-attachment-error')).toHaveTextContent('附件功能需要桌面端支持');
   });
 
-  it('集群模式：经传输队列上传到 ~/trace_uploads/ 并随消息发出远程路径', async () => {
+  it('集群模式：经传输队列上传到 ~/trace_lab_uploads/ 并随消息发出远程路径', async () => {
     const onMessagesChange = vi.fn();
     renderChat('sess-1', onMessagesChange);
 
@@ -428,11 +568,11 @@ describe('AIChat 对话附件', () => {
     attachFiles([makeFile('reads.fastq', 'E:\\data\\reads.fastq')]);
 
     await waitFor(() => expect(enqueueTransfer).toHaveBeenCalled());
-    expect(mkdirRemote).toHaveBeenCalledWith('sess-1', 'trace_uploads');
+    expect(mkdirRemote).toHaveBeenCalledWith('sess-1', 'trace_lab_uploads');
     expect(enqueueTransfer).toHaveBeenCalledWith('sess-1', expect.objectContaining({
       direction: 'upload',
       localPath: 'E:\\data\\reads.fastq',
-      remotePath: 'trace_uploads/reads.fastq',
+      remotePath: 'trace_lab_uploads/reads.fastq',
     }));
 
     const chips = await screen.findByTestId('chat-attachments');
@@ -441,7 +581,7 @@ describe('AIChat 对话附件', () => {
     fireEvent.click(screen.getByRole('button', { name: '发送' }));
     await waitFor(() => {
       const sent = onMessagesChange.mock.calls.map(call => call[0]).flat().filter((m: any) => m?.role === 'user');
-      expect(sent.some((m: any) => m.content.includes('附件:\n- ~/trace_uploads/reads.fastq'))).toBe(true);
+      expect(sent.some((m: any) => m.content.includes('附件:\n- ~/trace_lab_uploads/reads.fastq'))).toBe(true);
     });
   });
 });
@@ -480,7 +620,7 @@ describe('AIChat 上下文压缩提示', () => {
   });
 
   it('compacted 事件按英文界面渲染英文提示，count 非法时不插入', async () => {
-    localStorage.setItem('trace_language', 'en-US');
+    localStorage.setItem('trace_lab_language', 'en-US');
     let stream!: ReadableStreamDefaultController<Uint8Array>;
     const send = (event: any) => stream.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(event) + '\n\n'));
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {

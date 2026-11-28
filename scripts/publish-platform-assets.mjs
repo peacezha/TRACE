@@ -7,9 +7,11 @@ import { Readable } from 'node:stream';
 const token = process.env.GITHUB_TOKEN;
 if (!token) throw new Error('GITHUB_TOKEN is required');
 const directory = path.resolve(process.argv[2] || 'platform-artifacts');
-const { version } = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+const { version } = pkg;
+const productSlug = (pkg.build?.productName || pkg.productName || 'TRACE').replace(/\s+/g, '-');
 const tag = process.env.TRACE_RELEASE_TAG || 'v' + version;
-const prefix = 'TRACE-' + tag.slice(1) + '-';
+const prefix = productSlug + '-' + tag.slice(1) + '-';
 const repository = 'peacezha/TRACE';
 const headers = { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json',
   'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'trace-platform-release' };

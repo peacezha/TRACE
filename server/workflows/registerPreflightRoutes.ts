@@ -40,7 +40,7 @@ function shq(value: string): string {
 }
 
 /**
- * 校验并展开运行目录：仅允许 home 下 trace_flows / trace_runs 工作区内的路径。
+ * 校验并展开运行目录：仅允许 home 下 trace_lab_flows / trace_runs 工作区内的路径。
  * 合法返回原 dir（供 shell 使用，可能带 ~），非法返回 null。
  */
 export function resolveRunLogDir(home: string, dir: string): string | null {
@@ -48,7 +48,7 @@ export function resolveRunLogDir(home: string, dir: string): string | null {
   if (!trimmed || trimmed.includes('..')) return null;
   const normalizedHome = home.replace(/\/+$/, '');
   const expanded = trimmed.startsWith('~/') ? `${normalizedHome}/${trimmed.slice(2)}` : trimmed;
-  if (expanded.startsWith(`${normalizedHome}/trace_flows/`)) return trimmed;
+  if (expanded.startsWith(`${normalizedHome}/trace_lab_flows/`)) return trimmed;
   if (expanded.startsWith(`${normalizedHome}/trace_runs/`)) return trimmed;
   return null;
 }
@@ -97,7 +97,7 @@ export function registerPreflightRoutes(
       if (!workflow.assets?.length) return sendError(res, 400, '该流程没有内置管线文件');
 
       const slug = workflowSlug(workflow.name);
-      const base = `${s.home}/trace_flows/${slug}/01_software`;
+      const base = `${s.home}/trace_lab_flows/${slug}/01_software`;
       const results: Array<{ remotePath: string; ok: boolean; error?: string }> = [];
       for (const asset of workflow.assets) {
         try {

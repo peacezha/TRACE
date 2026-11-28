@@ -10,7 +10,7 @@ afterEach(() => {
   if (initialKey === undefined) delete process.env.TRACE_ENCRYPTION_KEY; else process.env.TRACE_ENCRYPTION_KEY = initialKey;
   for (const dir of directories.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
-function root() { const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'trace-state-test-')); directories.push(dir); return dir; }
+function root() { const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'trace_lab-state-test-')); directories.push(dir); return dir; }
 function remote() {
   const files = new Map<string, string>();
   const permissions = new Map<string, number>();

@@ -66,7 +66,7 @@ describe('skillIndex 中文检索', () => {
 
 describe('donauSkillDir 技能包接入', () => {
   it('加载 donau_skills 包进索引：source=donau，按系统技能处理', async () => {
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'trace-donau-skills-'));
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'trace_lab-donau-skills-'));
     const skillsDir = path.join(root, 'skills');
     const donauDir = path.join(root, 'donau_skills');
     await fs.mkdir(path.join(donauDir, 'references'), { recursive: true });
@@ -87,5 +87,50 @@ describe('donauSkillDir 技能包接入', () => {
     // 不提供 donauSkillDir 时索引不含 donau 技能
     const without = refreshSkillIndex({ skillsDir, indexPath: path.join(root, '.skill-index.json') });
     expect(without.skills.some(s => s.source === 'donau')).toBe(false);
+  });
+});
+
+it('keeps same-stem scripts independently addressable in the index', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'trace-lab-skill-id-'));
+  try {
+    const pkg = path.join(root, 'examples');
+    await fs.mkdir(pkg);
+    await fs.writeFile(path.join(pkg, 'summary.py'), 'python body');
+    await fs.writeFile(path.join(pkg, 'summary.R'), 'R body');
+    const index = refreshSkillIndex({ skillsDir: root });
+    expect(new Set(index.skills.map(s => s.filename)).size).toBe(2);
+    expect(index.skills.map(s => s.content).sort()).toEqual(['R body', 'python body']);
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+describe('skillIndex 双语生信扩展与主技能加权', () => {
+  it('中文 Bulk RNA-seq 差异表达查询优先命中 rnaseq-to-de 主技能，而不是 small-rna-seq 或辅助脚本', () => {
+    const bioIdx: SkillIndex = {
+      generatedAt: '2026-01-01',
+      skills: [
+        makeSkill({
+          filename: 'bioSkills/small-rna-seq/mirdeep2-analysis',
+          name: 'mirdeep2-analysis',
+          description: 'small RNA-seq miRNA discovery and differential expression',
+          sourcePath: '/skills/bioSkills/small-rna-seq/mirdeep2-analysis/SKILL.md',
+        }),
+        makeSkill({
+          filename: 'bioSkills/workflows/rnaseq-to-de',
+          name: 'rnaseq-to-de',
+          description: 'End-to-end bulk RNA-seq to differential expression workflow using STAR, featureCounts, and DESeq2',
+          sourcePath: '/skills/bioSkills/workflows/rnaseq-to-de/SKILL.md',
+        }),
+        makeSkill({
+          filename: 'bioSkills/workflows/rnaseq-to-de/examples/run_deseq2',
+          name: 'run_deseq2',
+          description: 'DESeq2 helper script for RNA-seq differential expression',
+          sourcePath: '/skills/bioSkills/workflows/rnaseq-to-de/examples/run_deseq2.R',
+        }),
+      ],
+    };
+    const results = searchSkillIndex(bioIdx, '帮我做RNA-seq差异表达分析', 5);
+    expect(results[0]?.filename).toBe('bioSkills/workflows/rnaseq-to-de');
+    expect(results[0]!.score!).toBeGreaterThan(results.find(r => r.filename.includes('mirdeep2'))?.score ?? 0);
+    expect(results[0]!.score!).toBeGreaterThan(results.find(r => r.filename.includes('run_deseq2'))?.score ?? 0);
   });
 });

@@ -10,10 +10,15 @@ export interface ConversationWithMemory {
 }
 
 const PATH_OR_JOB = /(?:[A-Za-z]:\\[^\s"'<>|]{3,}|\/(?:[^\s"'<>|/]+\/)+[^\s"'<>|]*|\b(?:Job\s*<|job(?:\s*id)?\s*[:#=]?|作业(?:号|ID)?\s*[:#=]?)\s*\d+)/i;
-const DECISION = /(?:决定|选择|采用|改用|确认|保持|不要|必须|优先|prefer|choose|decid|use\b|must\b)/i;
+const DECISION = /(?:决定|选择|采用|改用|确认|保持|不要|必须|优先|prefer|choose|decid(?:ed|ing)|let's use|we will use|must\b)/i;
+const NEGATED_ERROR = /(?:无报错|没有报错|无错误|没有错误|零错误|no errors?|0 errors?|without errors?)/i;
 const ERROR = /(?:报错|失败|异常|超时|内存不足|权限|不存在|error|failed|exception|timeout|out of memory|permission denied|not found)/i;
 const RESULT = /(?:完成|成功|通过|产出|结果|提交|已写入|已生成|done|success|passed|created|submitted)/i;
 const METHOD = /(?:参数|命令|流程|方法|模型|队列|线程|内存|版本|工具|软件|parameter|command|pipeline|model|queue|thread|memory|version|tool)/i;
+
+function hasActualError(text: string): boolean {
+  return ERROR.test(text) && !NEGATED_ERROR.test(text);
+}
 
 function clean(value: string): string {
   return value.replace(/\s+/g, ' ').trim();
@@ -56,7 +61,7 @@ function taskFromMessages(messages: AIMessage[]): string {
 function salientMessages(messages: AIMessage[]): AIMessage[] {
   const useful = meaningfulMessages(messages);
   const highSignal = useful.filter(msg => PATH_OR_JOB.test(msg.content) || DECISION.test(msg.content)
-    || ERROR.test(msg.content) || RESULT.test(msg.content));
+    || hasActualError(msg.content) || RESULT.test(msg.content));
   const initialGoal = useful.find(msg => msg.role === 'user');
   return uniqueByText(
     [...(initialGoal ? [initialGoal] : []), ...highSignal.slice(-8), ...useful.slice(-10)],
@@ -87,14 +92,28 @@ function inferFactCategory(text: string): KeyFact['category'] {
 
 export function buildStructuredConversationMemory(messages: AIMessage[] = []): StructuredMemory {
   const useful = meaningfulMessages(messages);
+  const toolSignals = messages
+    .filter(msg => msg.role === 'system'
+      && /^\[(?:AI 执行命令|命令输出|📋|🔧|已保存技能)/.test((msg.content || '').trim())
+      && (PATH_OR_JOB.test(msg.content || '') || hasActualError(msg.content || '')))
+    .slice(-6)
+    .map(msg => ({
+      category: inferFactCategory(msg.content || ''),
+      fact: `工具记录: ${clip(msg.content || '', 240)}`,
+      timestamp: Date.now(),
+    } satisfies KeyFact));
+
   const facts = uniqueByText(
-    salientMessages(messages)
-      .filter(msg => PATH_OR_JOB.test(msg.content) || DECISION.test(msg.content) || ERROR.test(msg.content) || RESULT.test(msg.content))
-      .map(msg => ({
-        category: inferFactCategory(msg.content),
-        fact: `${msg.role === 'user' ? '用户' : '助手'}: ${clip(msg.content, 260)}`,
-        timestamp: Date.now(),
-      } satisfies KeyFact)),
+    [
+      ...salientMessages(messages)
+        .filter(msg => PATH_OR_JOB.test(msg.content) || DECISION.test(msg.content) || hasActualError(msg.content) || RESULT.test(msg.content))
+        .map(msg => ({
+          category: inferFactCategory(msg.content),
+          fact: `${msg.role === 'user' ? '用户' : '助手'}: ${clip(msg.content, 260)}`,
+          timestamp: Date.now(),
+        } satisfies KeyFact)),
+      ...toolSignals,
+    ],
     fact => fact.fact,
     16,
   );
@@ -114,7 +133,7 @@ export function buildStructuredConversationMemory(messages: AIMessage[] = []): S
   const errors = uniqueByText(
     useful
       .map((msg, index) => ({ msg, index }))
-      .filter(({ msg }) => ERROR.test(msg.content))
+      .filter(({ msg }) => hasActualError(msg.content))
       .slice(-5)
       .map(({ msg, index }) => {
         const next = useful.slice(index + 1).find(item => item.role === 'assistant');

@@ -41,7 +41,7 @@ export function slugifySource(value: string): string {
     .filter(Boolean)
     .pop()
     ?.replace(/\.(git|zip|tar|tgz|gz|md|txt)$/i, '') || 'skill';
-  return slug.replace(/[^a-zA-Z0-9_.-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64) || 'skill';
+  return slug.replace(/[^\p{L}\p{N}_.-]+/gu, '-').slice(0, 64).replace(/^[.-]+|[.-]+$/g, '').replace(/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?=\.|$)/i, 'skill-$1') || 'skill';
 }
 
 export function assertSafeArchivePath(entryPath: string): void {
@@ -148,7 +148,7 @@ export async function installSkillFromSource(
   }
   const writableRoot = options.userSkillsDir || options.appSkillsDir || options.skillsDir;
   const importedRoot = path.join(writableRoot, 'imported');
-  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'trace-skill-'));
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'trace_lab-skill-'));
   let installedPath = '';
   let fileCount = 0;
 
@@ -156,7 +156,7 @@ export async function installSkillFromSource(
     if (source.type === 'local' && source.content) {
       const slug = slugifySource(source.filename || 'local-skill');
       installedPath = ensureUniqueDir(importedRoot, slug);
-      const filename = (source.filename || 'SKILL.md').replace(/[^a-zA-Z0-9_.-]/g, '-') || 'SKILL.md';
+      const filename = slugifySource(source.filename || 'SKILL.md') + '.md';
       fs.writeFileSync(path.join(installedPath, filename.endsWith('.md') ? filename : `${filename}.md`), source.content);
       fileCount = 1;
     } else if (source.type === 'local' && source.path) {

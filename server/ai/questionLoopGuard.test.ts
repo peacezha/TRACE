@@ -1,7 +1,20 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { clearQuestionLoopGuards, getQuestionLoopGuard, QuestionLoopGuard } from './questionLoopGuard';
+import { formatUserQuestionMessage } from '../../shared/userQuestionMessage';
 afterEach(clearQuestionLoopGuards);
 describe('question progress guard', () => {
+  it('rejects the reported vague repair prompt even when generic buttons are supplied', () => {
+    const guard = new QuestionLoopGuard();
+    expect(guard.decide('R18、R24 已空转 9–10 小时且零产出，5 个样本因临时文件冲突失败。是否现在处理？', []).allowed).toBe(false);
+    expect(guard.decide('65536 个同名任务覆盖同一 bam，如何处置？', []).feedback).toContain('TRACE_VAGUE_CHOICE_BLOCKED');
+    expect(guard.decide('按上述安全修复方案执行吗？', ['按推荐方案继续','先暂停任务']).allowed).toBe(false);
+    expect(guard.decide('选择恢复方式', ['仅修复 barcode 样本去重，保留全部映射','停下已核实的重复任务后重跑']).allowed).toBe(true);
+  });
+  it('restores answers from the full saved question with its concrete options', () => {
+    const guard = new QuestionLoopGuard();
+    guard.observeHistory([{ role:'assistant',content:formatUserQuestionMessage('选择恢复方式', ['仅修复样本去重','停止异常作业后重跑']) },{role:'user',content:'仅修复样本去重'}]);
+    expect(guard.decide('选择恢复方式',['仅修复样本去重','停止异常作业后重跑']).feedback).toContain('仅修复样本去重');
+  });
   it('does not treat a later unrelated user message as the answer to a closed question', () => {
     const guard = new QuestionLoopGuard();
     guard.observeHistory([{ role: 'assistant', content: '❓ Which reference assembly?' },

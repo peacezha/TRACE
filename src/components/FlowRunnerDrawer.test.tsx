@@ -15,7 +15,7 @@ vi.mock('../features/workflows/api', async () => {
       runId: 'run-test-001',
       workflowId: 'wf-test',
       workflowName: '测试流程',
-      runDir: '/home/u/trace_flows/test/03_workspace/runs/run-test-001',
+      runDir: '/home/u/trace_lab_flows/test/03_workspace/runs/run-test-001',
       status: 'running',
       currentStep: 0,
       totalSteps: 1,
@@ -112,7 +112,7 @@ describe('FlowRunnerDrawer', () => {
     await waitFor(() => expect(fetchWorkflowRuns).toHaveBeenCalled());
   });
   it('only sends the failed-QC override flag after explicit risk confirmation', async () => {
-    const runDir = '/home/u/trace_flows/test/03_workspace/runs/qc-failed';
+    const runDir = '/home/u/trace_lab_flows/test/03_workspace/runs/qc-failed';
     vi.mocked(fetchWorkflowRuns).mockResolvedValueOnce([{
       runId: 'qc-failed', revision: 4, workflowId: 'wf-test', runDir,
       status: 'waiting_user', currentStep: 1, totalSteps: 2,
@@ -330,7 +330,7 @@ describe('FlowRunnerDrawer', () => {
   });
 
   it('运行记录可以打开集群目录并从 revision 断点继续', async () => {
-    const runDir = '/home/u/trace_flows/test/03_workspace/runs/run-failed';
+    const runDir = '/home/u/trace_lab_flows/test/03_workspace/runs/run-failed';
     vi.mocked(fetchWorkflowRuns).mockResolvedValueOnce([{
       runId: 'run-failed', revision: 3, workflowId: 'wf-test', workflowName: '测试流程',
       runDir, status: 'failed', currentStep: 1, totalSteps: 2,

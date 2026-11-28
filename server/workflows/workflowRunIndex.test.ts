@@ -3,7 +3,7 @@ import { appendWorkflowRunIndexCommand, importLegacyWorkflowRunIndex, readIndexe
 
 describe('workflow run index', () => {
   const home = '/public/home/u';
-  const d1 = `${home}/trace_flows/rna/03_workspace/runs/run-1`;
+  const d1 = `${home}/trace_lab_flows/rna/03_workspace/runs/run-1`;
 
   it('正常刷新只读索引列出的 run.json，不使用目录 glob', async () => {
     const commands: string[] = [];

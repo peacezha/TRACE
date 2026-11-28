@@ -1,5 +1,6 @@
 import type { UserQuestionAnswer } from '../../shared/aiQuestions';
 import { clarificationInstruction, normalizeQuestionAnswer } from '../../shared/questionIntent';
+import { readUserQuestionMessage, questionOptionDetails } from '../../shared/userQuestionMessage';
 
 function normalize(value: string): string {
   return value.normalize('NFKC').toLowerCase().replace(/\b\d+(?:\.\d+)?\s*(?:gib|gb|mib|mb)\b/g, '<file-size>')
@@ -45,8 +46,8 @@ export class QuestionLoopGuard {
   observeHistory(messages: Array<{ role: string; content: string }>): void {
     let question = '';
     for (const message of messages.slice(-12)) {
-      if (message.role === 'assistant' && message.content.trim().startsWith('❓')) {
-        question = message.content.trim().replace(/^❓\s*/, '');
+      if (message.role === 'assistant' && readUserQuestionMessage(message.content)) {
+        question = readUserQuestionMessage(message.content)!;
       } else if (message.role === 'assistant') {
         // A later normal response closes the question/reply pair in history.
         question = '';
@@ -72,8 +73,9 @@ export class QuestionLoopGuard {
           + (previous.answer ? 'The human reply was: ' + JSON.stringify(previous.answer) + '. Use that reply; it is NOT permission to bypass command approvals. ' : '')
           + 'Do not repeat the question. Continue safe work already authorized by the user, or explain the exact unresolved input/decision and concrete alternatives. Never invent missing biological parameters or claim task completion.' };
     }
-    const concrete = Array.isArray(options) && options.filter(Boolean).length >= 2;
-    if (!concrete && /请选择.*(?:修复|方案|处理方式)|(?:如何|怎么)修复.*继续|choose.*(?:repair|recovery).*|select.*(?:repair|recovery).*/i.test(question)) {
+    const choices = questionOptionDetails(options);
+    const concrete = choices.length >= 2 && choices.some(o => !/^(?:按推荐方案继续|按建议修复并继续|继续|执行|是[，,]?继续|暂不执行|先暂停任务|我来补充信息|use recommended option|apply suggested fix|continue|pause this task|add details manually)$/i.test(o.label));
+    if (!concrete && /请选择.*(?:修复|方案|处理方式)|(?:如何|怎么|怎样).*(?:修复|处置|处理|恢复)|(?:是否|要不要).*(?:现在处理|修复|恢复|重跑|重试)|(?:上述|上面的?|该|这个|安全)(?:修复)?方案.*(?:执行|继续)|choose.*(?:repair|recovery).*|select.*(?:repair|recovery).*/i.test(question)) {
       return { allowed: false, feedback: '[TRACE_VAGUE_CHOICE_BLOCKED] No concrete repair alternatives were provided. Diagnose with read-only tools and explain the recommended repair and its evidence. Use safe existing task authorization when sufficient; ask only for a genuinely missing input/scientific decision, with concrete choices. Do not create generic "continue" options or assume approval.' };
     }
     this.questions.push({ question, epoch: this.epoch });

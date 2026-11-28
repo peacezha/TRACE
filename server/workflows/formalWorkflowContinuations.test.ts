@@ -25,14 +25,14 @@ afterEach(() => {
 });
 
 function setup() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'trace-continuation-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'trace_lab-continuation-'));
   roots.push(root);
   initFormalWorkflowContinuations(root);
   return { host: 'HPC.EXAMPLE', port: 22, username: 'Lin' };
 }
 
 function setupRoot() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'trace-continuation-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'trace_lab-continuation-'));
   roots.push(root);
   initFormalWorkflowContinuations(root);
   return { root, connection: { host: 'hpc.example', port: 22, username: 'lin' } };
@@ -42,7 +42,7 @@ describe('formal workflow continuations', () => {
   it('restores pending jobs by stable connection identity instead of transient session id', () => {
     const connection = setup();
     const [record] = addFormalWorkflowContinuations(['48217'], {
-      runDir: '/home/lin/trace_flows/rna/RUN-1', workflowId: 'rna', runId: 'RUN-1', connection, sessionId: 'old-session',
+      runDir: '/home/lin/trace_lab_flows/rna/RUN-1', workflowId: 'rna', runId: 'RUN-1', connection, sessionId: 'old-session',
     });
     expect(listPendingFormalWorkflowContinuations({ ...connection, host: 'hpc.example', username: 'lin' })[0].jobId).toBe('48217');
 

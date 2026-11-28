@@ -6,6 +6,7 @@ vi.mock('node:dns/promises', () => ({
 }));
 import {
   assertPublicHttpUrl,
+  createWebReader,
   htmlToReadableText,
   isPrivateNetworkAddress,
   parseBingSearchResults,
@@ -23,12 +24,32 @@ describe('safe web access', () => {
     await expect(assertPublicHttpUrl('file:///etc/passwd')).rejects.toThrow('HTTP');
   });
 
+  it('continues a stable snapshot beyond the preview and keeps the final source', async () => {
+    const target = 'https://example.com/doc';
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: target } }))
+      .mockResolvedValueOnce(new Response('<title>Guide</title><nav>Menu</nav><main>' + 'A'.repeat(1000) + 'Final paragraph.</main>', { headers: { 'content-type': 'text/html' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const read = createWebReader();
+      const first = await read({ url: 'https://example.com/start', maxChars: 1000 });
+      expect(first).toContain('来源：' + target);
+      expect(first).toContain('offset=1000');
+      expect(first).not.toContain('Menu');
+      expect(await read({ url: 'https://example.com/start', offset: 1000 })).toContain('Final paragraph.');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it('removes active HTML and extracts readable text', () => {
     expect(htmlToReadableText('<h1>Title</h1><script>alert(1)</script><p>Hello &amp; world</p>')).toBe('Title\n Hello & world');
   });
 
   it('parses and unwraps search result links', () => {
     const html = '<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa">Example &amp; result</a>';
+    expect(parseWebSearchResults('<a href="https://example.com/a" class="result__a">R</a>')[0].url).toBe('https://example.com/a');
+    const encoded = Buffer.from('https://example.org/official').toString('base64url');
+    expect(parseBingSearchResults(`<h2><a href="https://www.bing.com/ck/a?u=a1${encoded}">Official</a></h2>`)[0].url).toBe('https://example.org/official');
     expect(parseWebSearchResults(html)).toEqual([{ title: 'Example & result', url: 'https://example.com/a' }]);
     expect(parseBingSearchResults('<h2><a href="https://example.org/b">Bing <strong>result</strong></a></h2>'))
       .toEqual([{ title: 'Bing result', url: 'https://example.org/b' }]);

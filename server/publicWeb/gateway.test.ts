@@ -86,7 +86,7 @@ describe('public cluster portal boundaries', () => {
     const prefix = base + '/api/public/report-assets/' + reportAccess + '/';
     const asset = await fetch(prefix + 'data/chart.json');
     expect(asset.status).toBe(200); expect((await asset.json()).url).toContain('/data/chart.json');
-    for (const privatePath of ['.ssh/id_rsa', 'trace_web/state.json', '%2e%2e%2foutside.json']) expect((await fetch(prefix + privatePath)).status).toBe(403);
+    for (const privatePath of ['.ssh/id_rsa', 'trace_lab_web/state.json', '%2e%2e%2foutside.json']) expect((await fetch(prefix + privatePath)).status).toBe(403);
     expect((await fetch(base + '/api/jobs?reportAccess=' + reportAccess)).status).toBe(401);
     await fetch(base + '/api/logout', { method: 'POST', headers: { Cookie: a.cookie } });
     expect((await fetch(prefix + 'data/chart.json')).status).toBe(401);

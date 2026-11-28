@@ -78,6 +78,9 @@ let ensureQueue: Promise<void> = Promise.resolve();
  */
 function resolveBundledDshBin(): string | undefined {
   const candidates: string[] = [];
+  if (path.basename(APP_ROOT) === 'app.asar') {
+    candidates.push(path.join(path.dirname(APP_ROOT), 'trace_lab-dsh', 'lib', 'bin.js'));
+  }
   for (const rel of [path.join('vendor', 'dsh', 'lib', 'bin.js'), path.join('node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')]) {
     const asarPath = path.join(APP_ROOT, rel);
     candidates.push(asarPath.replace(
@@ -385,12 +388,12 @@ function ensurePluginLink(profileDir: string, targetDir: string): { ok: true; er
     }
     const deps = ((pkg as { dependencies?: Record<string, string> }).dependencies ||= {});
     const linkSpec = `link:${targetDir}`;
-    if (deps['trace-dsh-plugin'] !== linkSpec || deps['hpclaw-dsh-plugin']) {
+    if (deps['trace_lab-dsh-plugin'] !== linkSpec || deps['hpclaw-dsh-plugin']) {
       delete deps['hpclaw-dsh-plugin'];
-      deps['trace-dsh-plugin'] = linkSpec;
+      deps['trace_lab-dsh-plugin'] = linkSpec;
       writeFileAtomic0600(pkgFile, JSON.stringify(pkg, null, 2));
     }
-    const linkPath = path.join(profileDir, 'node_modules', 'trace-dsh-plugin');
+    const linkPath = path.join(profileDir, 'node_modules', 'trace_lab-dsh-plugin');
     if (!isPluginInstalledAt(linkPath, targetDir)) {
       ensureDir(path.dirname(linkPath));
       // junction 绝不能用 rmSync(recursive):Windows 下会穿透 junction 删除目标目录
@@ -479,7 +482,7 @@ async function provision(opts: EnsureSidecarOptions): Promise<{ ok: true; reason
 
   mergeCordisPatch(path.join(profileDir, 'cordis.patch.yml'), {
     insert: [
-      { id: 'trace-tools', name: 'trace-dsh-plugin', config: pluginConfig },
+      { id: 'trace_lab-tools', name: 'trace_lab-dsh-plugin', config: pluginConfig },
       // sdk profile 不含 web preset 的 ask_user_question 工具；显式补上，
       // 使模型反问走 dsh-user-questions 瀑布 → 插件 HTTP 应答器 → TRACE 前端。
       { id: 'tool-ask-user', name: '@deepseek-ai/dsh-tool-ask-user' },
@@ -599,7 +602,7 @@ function mergeCordisPatch(patchFile: string, ops: PatchOps): void {
   const root = doc as Array<Record<string, unknown>>;
   // Replace our one legacy plugin row in place; do not load two copies of tools.
   const hasCurrentPlugin = root.some(item => Array.isArray(item?.insert)
-    && (item.insert as PatchInsertEntry[]).some(entry => entry?.id === 'trace-tools'));
+    && (item.insert as PatchInsertEntry[]).some(entry => entry?.id === 'trace_lab-tools'));
   for (const item of root) {
     if (!item || !Array.isArray(item.insert)) continue;
     const entries = item.insert as PatchInsertEntry[];
@@ -607,7 +610,7 @@ function mergeCordisPatch(patchFile: string, ops: PatchOps): void {
       const entry = entries[index];
       if (entry?.id === 'hpclaw-tools' && entry.name === 'hpclaw-dsh-plugin') {
         if (hasCurrentPlugin) entries.splice(index, 1);
-        else { entry.id = 'trace-tools'; entry.name = 'trace-dsh-plugin'; }
+        else { entry.id = 'trace_lab-tools'; entry.name = 'trace_lab-dsh-plugin'; }
       }
     }
   }

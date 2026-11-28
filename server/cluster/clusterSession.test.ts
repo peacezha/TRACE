@@ -16,6 +16,7 @@ class FakeChannel extends EventEmitter {
 }
 
 class FakeSftp extends EventEmitter {
+  ext_openssh_expandPath = vi.fn((_path: string, reply: (error: Error | undefined, home: string) => void) => reply(undefined, '/accounts/lin'));
   readdir = vi.fn();
   end = vi.fn();
 }
@@ -386,6 +387,45 @@ describe('ClusterSession', () => {
     await expect(session.getHomeDirectory()).resolves.toBe('/cluster/home/lin');
     expect(client.exec).toHaveBeenCalledTimes(1);
     expect(client.exec).toHaveBeenCalledWith("printf '%s\\n' \"$HOME\"", expect.any(Function));
+  });
+
+  it('keeps waiting for an authenticated login node past the old five-second deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, session } = await connectTrusted();
+      const resolving = session.getHomeDirectory();
+      await vi.advanceTimersByTimeAsync(6500);
+      client.execStream.emit('data', '/cluster/home/lin\n');
+      client.execStream.emit('close', 0);
+      expect(await resolving).toBe('/cluster/home/lin');
+      expect(client.sftpWrapper.ext_openssh_expandPath).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('can resolve the authenticated home over SFTP if login shell initialization times out', async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, session } = await connectTrusted();
+      const resolving = session.getHomeDirectory();
+      await vi.advanceTimersByTimeAsync(20000);
+      expect(await resolving).toBe('/accounts/lin');
+      expect(client.sftpWrapper.ext_openssh_expandPath).toHaveBeenCalledWith('~', expect.any(Function));
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('bounds a stalled SFTP fallback and clears the failed cached lookup', async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, session } = await connectTrusted();
+      client.sftpWrapper.ext_openssh_expandPath.mockImplementationOnce(() => {});
+      const failure = expect(session.getHomeDirectory()).rejects.toThrow('文件服务未响应');
+      await vi.advanceTimersByTimeAsync(28000);
+      await failure;
+      const retry = session.getHomeDirectory();
+      client.execStream.emit('data', '/real/home');
+      client.execStream.emit('close', 0);
+      expect(await retry).toBe('/real/home');
+    } finally { vi.useRealTimers(); }
   });
 
   it('rejects a non-zero command with collected stderr', async () => {

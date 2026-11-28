@@ -82,22 +82,22 @@ describe('catalogue lifecycle API', () => {
 });
 
 describe('resolveRunLogDir 路径校验', () => {
-  it('允许 home 下 trace_flows / trace_runs 内路径（含 ~ 写法）', () => {
-    expect(resolveRunLogDir(HOME, '~/trace_flows/wf/03_workspace/runs/r1')).toBe('~/trace_flows/wf/03_workspace/runs/r1');
-    expect(resolveRunLogDir(HOME, `${HOME}/trace_flows/wf/03_workspace/runs/r1`)).toBe(`${HOME}/trace_flows/wf/03_workspace/runs/r1`);
+  it('允许 home 下 trace_lab_flows / trace_runs 内路径（含 ~ 写法）', () => {
+    expect(resolveRunLogDir(HOME, '~/trace_lab_flows/wf/03_workspace/runs/r1')).toBe('~/trace_lab_flows/wf/03_workspace/runs/r1');
+    expect(resolveRunLogDir(HOME, `${HOME}/trace_lab_flows/wf/03_workspace/runs/r1`)).toBe(`${HOME}/trace_lab_flows/wf/03_workspace/runs/r1`);
     expect(resolveRunLogDir(HOME, `${HOME}/trace_runs/old-run`)).toBe(`${HOME}/trace_runs/old-run`);
   });
 
   it('拒绝工作区外与穿越路径', () => {
     expect(resolveRunLogDir(HOME, '/etc')).toBeNull();
     expect(resolveRunLogDir(HOME, `${HOME}/other/dir`)).toBeNull();
-    expect(resolveRunLogDir(HOME, '~/trace_flows/../../etc')).toBeNull();
+    expect(resolveRunLogDir(HOME, '~/trace_lab_flows/../../etc')).toBeNull();
     expect(resolveRunLogDir(HOME, '')).toBeNull();
     expect(resolveRunLogDir(HOME, '  ')).toBeNull();
   });
 
   it('home 末尾斜杠不影响判断', () => {
-    expect(resolveRunLogDir(`${HOME}/`, '~/trace_flows/wf/runs/r1')).toBe('~/trace_flows/wf/runs/r1');
+    expect(resolveRunLogDir(`${HOME}/`, '~/trace_lab_flows/wf/runs/r1')).toBe('~/trace_lab_flows/wf/runs/r1');
   });
 });
 

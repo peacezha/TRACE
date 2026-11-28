@@ -21,13 +21,13 @@ describe('cluster skill scanner helpers', () => {
     expect(skill?.filename).toBe('cluster/pipelines/run');
     expect(skill?.source).toBe('cluster');
     expect(skill?.category).toBe('cluster');
-    expect(skill?.sourcePath).toBe('cluster:~/trace_skills/pipelines/run.sh');
+    expect(skill?.sourcePath).toBe('cluster:~/trace_lab_skills/pipelines/run.sh');
   });
 
-  it('builds a scanner command for trace_skills with limits', () => {
+  it('builds a scanner command for trace_lab_skills with limits', () => {
     const command = buildClusterSkillScanCommand();
 
-    expect(command).toContain('trace_skills');
+    expect(command).toContain('trace_lab_skills');
     expect(command).toContain('MAX_FILES');
     expect(command).toContain('MAX_BYTES');
     expect(command).toContain('MAX_TOTAL_BYTES');

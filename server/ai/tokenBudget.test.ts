@@ -53,4 +53,25 @@ describe('TokenBudgetManager', () => {
     const budget = new TokenBudgetManager('unknown-model');
     expect(budget.total()).toBe(65536);
   });
+
+  it('recognizes modern built-in models and prefix families', () => {
+    expect(new TokenBudgetManager('gpt-5.4').total()).toBeGreaterThanOrEqual(200_000);
+    expect(new TokenBudgetManager('gemini-2.5-pro').total()).toBeGreaterThanOrEqual(1_000_000);
+    expect(new TokenBudgetManager('kimi-k3-preview').total()).toBeGreaterThanOrEqual(256_000);
+    expect(new TokenBudgetManager('grok-4-fast').total()).toBeGreaterThanOrEqual(256_000);
+  });
+
+  it('refunds unused reserved tokens back to available() via commit()', () => {
+    const budget = new TokenBudgetManager('deepseek-chat'); // 65536 window
+    const before = budget.available();
+    budget.request('skills', 28_000);
+    budget.request('cluster', 12_000);
+    budget.request('memory', 12_000);
+    expect(budget.available()).toBeLessThan(10_000);
+
+    budget.commit('skills', 1_200);
+    budget.commit('cluster', 300);
+    budget.commit('memory', 500);
+    expect(budget.available()).toBe(before - 2_000);
+  });
 });

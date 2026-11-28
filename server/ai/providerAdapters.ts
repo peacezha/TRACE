@@ -1,37 +1,15 @@
 import type { AIMessage, AIProfile, GatewayRequest, LegacyAIProvider, StreamEvent } from './types';
 
-const DEFAULT_MODELS: Record<AIProfile['provider'], string> = {
-  gemini: 'gemini-3.1-pro-preview',
-  openai: 'gpt-4o-mini',
-  deepseek: 'deepseek-v4-pro',
-  grok: 'grok-2-latest',
-  moonshot: 'moonshot-v1-32k',
-  'custom-openai': 'gpt-4o-mini',
-};
+import { normalizeProvider, normalizeProviderModel, normalizeBaseUrl, normalizeProviderKey, PROVIDER_MODELS, PROVIDER_BASE_URLS, KIMI_CODE_BASE_URL } from '../../shared/aiProviderConfig';
+import { requireKimiAccessToken } from './kimiOAuth';
 
-const DEFAULT_OPENAI_ENDPOINTS: Partial<Record<AIProfile['provider'], string>> = {
-  openai: 'https://api.openai.com/v1/chat/completions',
-  deepseek: 'https://api.deepseek.com/chat/completions',
-  grok: 'https://api.x.ai/v1/chat/completions',
-  moonshot: 'https://api.moonshot.cn/v1/chat/completions',
-};
-
-function normalizeProvider(provider: unknown): AIProfile['provider'] {
-  const raw = String(provider || 'deepseek').toLowerCase() as LegacyAIProvider;
-  if (raw === 'kimi') return 'moonshot';
-  if (raw === 'gemini' || raw === 'openai' || raw === 'deepseek' || raw === 'grok' || raw === 'moonshot' || raw === 'custom-openai') {
-    return raw;
-  }
-  return 'deepseek';
-}
-
-export function normalizeAIProfile(input: Partial<AIProfile> & { provider?: LegacyAIProvider | string } = {}): AIProfile {
+export function normalizeAIProfile(input: Omit<Partial<AIProfile>, 'provider'> & { provider?: LegacyAIProvider | string } = {}): AIProfile {
   const provider = normalizeProvider(input.provider);
   return {
     provider,
-    baseUrl: input.baseUrl?.trim() || undefined,
-    model: input.model?.trim() || DEFAULT_MODELS[provider],
-    apiKey: input.apiKey?.trim() || '',
+    baseUrl: normalizeBaseUrl(provider, input.baseUrl),
+    model: normalizeProviderModel(provider, input.model),
+    apiKey: normalizeProviderKey(provider, input.apiKey),
     name: input.name?.trim() || undefined,
     temperature: typeof input.temperature === 'number' ? input.temperature : 0.1,
   };
@@ -41,18 +19,15 @@ export function resolveOpenAIEndpoint(profile: AIProfile): string {
   if (profile.provider === 'gemini') {
     throw new Error('Gemini does not use an OpenAI-compatible endpoint');
   }
+  const base = profile.provider === 'kimi-oauth'
+    ? KIMI_CODE_BASE_URL
+    : normalizeBaseUrl(profile.provider, profile.baseUrl) || PROVIDER_BASE_URLS[profile.provider];
+  if (!base) throw new Error('请在 AI 设置中填写兼容接口的 API 地址');
+  return base + '/chat/completions';
+}
 
-  const rawBase = profile.provider === 'custom-openai'
-    ? profile.baseUrl
-    : (profile.baseUrl || DEFAULT_OPENAI_ENDPOINTS[profile.provider]);
-
-  if (!rawBase) {
-    throw new Error('Missing baseUrl for OpenAI-compatible provider');
-  }
-
-  const base = rawBase.replace(/\/+$/, '');
-  if (/\/chat\/completions$/i.test(base)) return base;
-  return `${base}/chat/completions`;
+async function resolveOpenAIKey(profile: AIProfile): Promise<string> {
+  return profile.provider === 'kimi-oauth' ? requireKimiAccessToken() : profile.apiKey;
 }
 
 function normalizeOpenAIMessages(messages: AIMessage[]): AIMessage[] {
@@ -94,7 +69,7 @@ function buildOpenAIBody(request: GatewayRequest, stream: boolean) {
   if (request.isFastMode && request.profile.provider === 'deepseek' && (body.model === 'deepseek-reasoner' || body.model === 'deepseek-v4-pro')) {
     body.model = 'deepseek-flash';
   }
-  if (body.model === 'deepseek-reasoner' || body.model === 'deepseek-v4-pro') delete body.temperature;
+  if (request.profile.provider === 'kimi-oauth' || body.model === 'deepseek-reasoner' || body.model === 'deepseek-v4-pro') delete body.temperature;
   if (!stream) delete body.stream;
   return body;
 }
@@ -113,7 +88,7 @@ export async function completeAI(request: GatewayRequest): Promise<any> {
     if (request.isFastMode) config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
 
     const response = await ai.models.generateContent({
-      model: request.profile.model || DEFAULT_MODELS.gemini,
+      model: request.profile.model || PROVIDER_MODELS.gemini[0],
       contents,
       config,
     });
@@ -125,7 +100,7 @@ export async function completeAI(request: GatewayRequest): Promise<any> {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${request.profile.apiKey}`,
+      Authorization: `Bearer ${await resolveOpenAIKey(request.profile)}`,
     },
     body: JSON.stringify(buildOpenAIBody(request, false)),
     signal: request.signal,
@@ -156,7 +131,7 @@ export async function streamAICompletion(
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${request.profile.apiKey}`,
+      Authorization: `Bearer ${await resolveOpenAIKey(request.profile)}`,
     },
     body: JSON.stringify(buildOpenAIBody(request, true)),
     signal: request.signal,

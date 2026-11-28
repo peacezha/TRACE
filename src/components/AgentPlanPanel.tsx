@@ -4,6 +4,7 @@ import { Check, ChevronDown, ChevronUp, Circle, Clock, Loader2, Minus, X } from 
 export interface AgentPlanPanelStep {
   id: string;
   title: string;
+  verification?: string;
   status: 'pending' | 'running' | 'waiting' | 'done' | 'failed' | 'skipped';
   summary?: string;
 }
@@ -38,8 +39,10 @@ function StepStatusIcon({ status }: { status: AgentPlanPanelStep['status'] }) {
  * 对话区顶部的可折叠任务清单：数据来自 set_plan/update_plan_step 事件维护的
  * 权威计划（AIChat 的 agentPlan），无计划时整条隐藏。
  */
-export default function AgentPlanPanel({ plan, english }: { plan: AgentPlanPanelPlan | null; english: boolean }) {
-  const [open, setOpen] = useState(false);
+export default function AgentPlanPanel({ plan, english, initiallyOpen = false }: {
+  plan: AgentPlanPanelPlan | null; english: boolean; initiallyOpen?: boolean;
+}) {
+  const [open, setOpen] = useState(initiallyOpen);
   if (!plan || !Array.isArray(plan.steps) || plan.steps.length === 0) return null;
   const finished = plan.steps.filter(step => step.status === 'done' || step.status === 'skipped').length;
   const total = plan.steps.length;
@@ -70,10 +73,14 @@ export default function AgentPlanPanel({ plan, english }: { plan: AgentPlanPanel
           {plan.steps.map(step => (
             <li key={step.id} className="flex items-start gap-2" data-step-status={step.status}>
               <span className="mt-0.5"><StepStatusIcon status={step.status} /></span>
-              <span className={`min-w-0 flex-1 break-words ${step.status === 'done' || step.status === 'skipped' ? 'text-scholar-500' : step.status === 'running' ? 'text-scholar-100' : step.status === 'failed' ? 'text-red-400' : 'text-scholar-300'}`}>
-                {step.id}. {step.title}
-                {step.summary && <span className="block text-[10px] text-scholar-500">{step.summary}</span>}
-              </span>
+              <div className={`min-w-0 flex-1 break-words ${step.status === 'done' || step.status === 'skipped' ? 'text-scholar-500' : step.status === 'running' ? 'text-scholar-100' : step.status === 'failed' ? 'text-red-400' : 'text-scholar-300'}`}>
+                {step.verification ? <details className="lab-todo-step">
+                  <summary>{step.id}. {step.title}</summary>
+                  <p>{step.verification}</p>
+                  {step.summary && <p>{step.summary}</p>}
+                </details> : <>{step.id}. {step.title}
+                  {step.summary && <span className="block text-[10px] text-scholar-500">{step.summary}</span>}</>}
+              </div>
               <span className="shrink-0 text-[10px] text-scholar-500">{STEP_STATUS_LABEL[step.status]?.[english ? 'en' : 'zh'] || step.status}</span>
             </li>
           ))}

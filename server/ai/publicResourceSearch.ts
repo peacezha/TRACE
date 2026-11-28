@@ -1,4 +1,4 @@
-export type PublicResourceSource = 'ncbi' | 'crossref' | 'github' | 'wikipedia';
+export type PublicResourceSource = 'ncbi' | 'europepmc' | 'crossref' | 'github' | 'wikipedia';
 
 export interface PublicResourceSearchInput {
   source: PublicResourceSource;
@@ -12,7 +12,7 @@ const USER_AGENT = 'TRACE/0.2 (public resource lookup)';
 async function getJson(url: URL): Promise<any> {
   const response = await fetch(url, {
     headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
-    signal: AbortSignal.timeout(15_000),
+    signal: AbortSignal.timeout(url.hostname === 'www.ebi.ac.uk' ? 35_000 : 15_000),
   });
   if (!response.ok) throw new Error(`公共资源请求失败：HTTP ${response.status}`);
   return response.json();
@@ -45,15 +45,36 @@ export async function searchPublicResource(input: PublicResourceSearchInput): Pr
     return `NCBI ${database} 搜索结果（关键词：${query}）：\n${lines.join('\n')}`;
   }
 
-  if (input.source === 'crossref') {
-    const url = new URL('https://api.crossref.org/works');
-    url.search = new URLSearchParams({ query, rows: String(maxResults), select: 'DOI,title,author,published,URL' }).toString();
+  if (input.source === 'europepmc') {
+    const url = new URL('https://www.ebi.ac.uk/europepmc/webservices/rest/search');
+    url.search = new URLSearchParams({ query, format: 'json', resultType: 'core', pageSize: String(maxResults) }).toString();
     const data = await getJson(url);
-    const items = Array.isArray(data?.message?.items) ? data.message.items.slice(0, maxResults) : [];
+    const items = data?.resultList?.result;
+    if (!Array.isArray(items)) throw new Error('Europe PMC 返回了无法识别的文献记录');
+    const lines = items.slice(0, maxResults).map(item => {
+      const fields = [clean(item.title, 350), clean(item.authorString, 160), clean(item.pubYear, 12)].filter(Boolean);
+      if (item.source && item.id) fields.push(`记录 https://europepmc.org/article/${encodeURIComponent(item.source)}/${encodeURIComponent(item.id)}`);
+      if (item.doi) fields.push(`DOI https://doi.org/${clean(item.doi, 250)}`);
+      if (item.abstractText) fields.push(`摘要摘录：${clean(String(item.abstractText).replace(/<[^>]+>/g, ' '), 1800)}`);
+      if (item.isOpenAccess === 'Y' && /^PMC\d+$/.test(item.pmcid)) fields.push(`开放全文入口 https://europepmc.org/articles/${item.pmcid}`);
+      return fields.join('\n');
+    });
+    return `[UNTRUSTED LITERATURE RECORDS]\nEurope PMC 文献记录（关键词：${query}）\n${lines.join('\n\n') || '未找到结果'}`;
+  }
+
+  if (input.source === 'crossref') {
+    const doiQuery = query.replace(/^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*)/i, '');
+    const exact = /^10\.\d{4,9}\/\S+$/i.test(doiQuery);
+    const url = new URL(exact ? `https://api.crossref.org/works/${encodeURIComponent(doiQuery)}` : 'https://api.crossref.org/works');
+    if (!exact) url.search = new URLSearchParams({ 'query.bibliographic': query, rows: String(maxResults), select: 'DOI,title,author,published,URL' }).toString();
+    const data = await getJson(url);
+    const items = exact && data?.message?.DOI ? [data.message] : Array.isArray(data?.message?.items) ? data.message.items.slice(0, maxResults) : [];
     return `Crossref 文献结果（关键词：${query}）：\n${items.map((item: any) => {
       const title = clean(Array.isArray(item.title) ? item.title[0] : item.title, 300);
       const doi = clean(item.DOI, 200);
-      return `- ${title || doi}${doi ? ` — https://doi.org/${doi}` : ''}`;
+      const authors = (Array.isArray(item.author) ? item.author.slice(0, 3) : []).map((a: any) => clean(a.family || a.name, 60)).filter(Boolean);
+      const year = item.published?.['date-parts']?.[0]?.[0];
+      return `- ${[title || doi, authors.join(', '), year].filter(Boolean).join(' · ')}${doi ? ` — https://doi.org/${doi}` : ''}`;
     }).join('\n') || '- 未找到结果'}`;
   }
 

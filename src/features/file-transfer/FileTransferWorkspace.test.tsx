@@ -1,20 +1,33 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import type { Socket } from 'socket.io-client';
+import type { FileEntry } from '@/shared/fileTransfer';
 import FileTransferWorkspace from './FileTransferWorkspace';
-import { pauseTransfer } from './api';
-import { createTransferTask } from './testFixtures';
+import { enqueueTransfersBatch, listTransfers, pauseTransfer } from './api';
+import { createFileEntry, createTransferTask } from './testFixtures';
 
 vi.mock('./api', () => ({
   enqueueTransfer: vi.fn(), enqueueTransfersBatch: vi.fn(), pauseTransfer: vi.fn(),
   resumeTransfer: vi.fn(), cancelTransfer: vi.fn(), retryTransfer: vi.fn(),
+  removeTransfer: vi.fn(), listTransfers: vi.fn().mockResolvedValue([]),
   clearCompletedTransfers: vi.fn(), copyRemote: vi.fn(), renameRemote: vi.fn(),
   mkdirRemote: vi.fn(), statRemote: vi.fn(), walkRemote: vi.fn(), preflightRemoteCopy: vi.fn(),
 }));
 vi.mock('./FileTransferDrawer', () => ({ default: ({ children }: { children: React.ReactNode }) => <div>{children}</div> }));
-vi.mock('./LocalFilePane', () => ({ default: () => <div data-testid="local-file-pane" /> }));
-vi.mock('./RemoteFilePane', () => ({ default: () => <div data-testid="remote-file-pane" /> }));
+type PaneProps = { onNavigate: (path: string, entries: FileEntry[]) => void };
+vi.mock('./LocalFilePane', () => ({ default: ({ onNavigate }: PaneProps) => <div data-testid="local-file-pane">
+  <button onClick={() => onNavigate('C:\\lab', [
+    createFileEntry({ name: 'report.tsv', path: 'C:\\lab\\report.tsv' }),
+    createFileEntry({ name: 'existing.tsv', path: 'C:\\lab\\existing.tsv' }),
+    createFileEntry({ name: 'draft.tsv', path: 'C:\\lab\\draft.tsv' }),
+  ])}>打开本地测试目录</button>
+</div> }));
+vi.mock('./RemoteFilePane', () => ({ default: ({ onNavigate }: PaneProps) => <div data-testid="remote-file-pane">
+  <button onClick={() => onNavigate('/home/u/results', [
+    createFileEntry({ name: 'existing.tsv', path: '/home/u/results/existing.tsv' }),
+  ])}>打开集群测试目录</button>
+</div> }));
 vi.mock('./HostManager', () => ({ default: () => <div data-testid="host-manager" /> }));
 vi.mock('./TransferQueue', () => ({
   default: ({ tasks, onPause }: { tasks: Array<{ id: string; state: string }>; onPause: (id: string) => void }) => (
@@ -26,7 +39,6 @@ vi.mock('./TransferQueue', () => ({
 }));
 vi.mock('./ConflictDialog', () => ({ default: () => null }));
 vi.mock('./SearchPanel', () => ({ default: () => null }));
-vi.mock('./SyncPlannerDialog', () => ({ default: () => null }));
 vi.mock('./FilePreview', () => ({ default: () => null }));
 vi.mock('./PickConfirmBar', () => ({ default: () => null }));
 
@@ -45,6 +57,33 @@ function workspaceProps(socket?: Socket) {
 }
 
 describe('FileTransferWorkspace UX', () => {
+  it('enqueues only the selected missing files and protects the final name', async () => {
+    vi.stubGlobal('traceDesktop', { localFiles: {
+      stat: vi.fn(async () => createFileEntry({ name: 'report.tsv', path: 'C:\\lab\\report.tsv' })),
+    } });
+    vi.mocked(enqueueTransfersBatch).mockResolvedValueOnce([createTransferTask({ sessionId: 's1', state: 'running' })]);
+    render(<FileTransferWorkspace {...workspaceProps()} />);
+    fireEvent.click(screen.getByRole('button', { name: '打开本地测试目录' }));
+    fireEvent.click(screen.getByRole('button', { name: '打开集群测试目录' }));
+    fireEvent.click(screen.getByRole('button', { name: '比较目录' }));
+    const dialog = within(screen.getByRole('dialog', { name: '比较目录' }));
+    expect(dialog.getByTestId('sync-summary')).toHaveTextContent('目标已有 1');
+    fireEvent.click(dialog.getByRole('checkbox', { name: 'draft.tsv' }));
+    fireEvent.click(dialog.getByRole('button', { name: '加入队列（1）' }));
+
+    expect(await screen.findByRole('status')).toHaveTextContent('已加入队列 1 项');
+    expect(enqueueTransfersBatch).toHaveBeenCalledWith('s1', [expect.objectContaining({
+      direction: 'upload', localPath: 'C:\\lab\\report.tsv', remotePath: '/home/u/results/report.tsv', protectExisting: true,
+    })], expect.any(Function));
+  });
+
+  it('shows running storage transfers while task compute is local', async () => {
+    vi.mocked(listTransfers).mockResolvedValueOnce([createTransferTask({ sessionId: 's1', state: 'running' })]);
+    render(<FileTransferWorkspace {...workspaceProps()} sessionId={null} connectionState="disconnected" />);
+    expect(await screen.findByTestId('workspace-task-state')).toHaveTextContent('running');
+    expect(listTransfers).toHaveBeenCalledWith('s1');
+  });
+
   it('无 SSH 的本地工作台直接显示本地文件窗格', () => {
     render(<FileTransferWorkspace {...workspaceProps()} sessionId={null} connectionState="disconnected" />);
     expect(screen.getAllByTestId('local-file-pane').length).toBeGreaterThan(0);
@@ -81,5 +120,49 @@ describe('FileTransferWorkspace UX', () => {
     render(<FileTransferWorkspace {...workspaceProps(socket)} onTransferIndicatorsChange={onTransferIndicatorsChange} />);
     act(() => update?.(createTransferTask({ state: 'failed' })));
     expect(onTransferIndicatorsChange).toHaveBeenLastCalledWith({ active: 0, failed: 1 });
+  });
+
+  it('Xftp 风格分离标签栏：默认左本地、右集群绝不重复，支持跨侧拖放与一键互换', () => {
+    render(
+      <FileTransferWorkspace
+        {...workspaceProps()}
+        endpoints={[
+          { id: 'local', label: '本地' },
+          { id: 's1', label: '集群A', home: '/home/a' },
+          { id: 's2', label: '集群B', home: '/home/b' },
+        ]}
+      />,
+    );
+    const leftBar = screen.getByTestId('xftp-tab-bar-left');
+    const rightBar = screen.getByTestId('xftp-tab-bar-right');
+
+    // 默认左侧只有「本地」，右侧只有「集群A / 集群B」，绝无重复且无禁用灰态
+    expect(within(leftBar).getAllByRole('button').map(b => b.textContent)).toEqual(['本地']);
+    expect(within(rightBar).getAllByRole('button').map(b => b.textContent)).toEqual(['集群A', '集群B']);
+    expect(within(leftBar).getByRole('button', { name: '本地' })).toHaveAttribute('aria-pressed', 'true');
+    expect(within(rightBar).getByRole('button', { name: '集群A' })).toHaveAttribute('aria-pressed', 'true');
+
+    // 跨侧拖动：将右侧「集群A」拖到左侧标签栏 -> 左侧变为 [本地, 集群A]（激活集群A），右侧仅剩 [集群B]
+    const clusterATab = within(rightBar).getByRole('button', { name: '集群A' });
+    const dt = {
+      effectAllowed: 'move',
+      dropEffect: 'move',
+      data: {} as Record<string, string>,
+      setData(k: string, v: string) { this.data[k] = v; },
+      getData(k: string) { return this.data[k] || ''; },
+    };
+    fireEvent.dragStart(clusterATab, { dataTransfer: dt });
+    fireEvent.dragOver(leftBar, { dataTransfer: dt });
+    fireEvent.drop(leftBar, { dataTransfer: dt });
+
+    expect(within(leftBar).getAllByRole('button').map(b => b.textContent)).toEqual(['本地', '集群A']);
+    expect(within(leftBar).getByRole('button', { name: '集群A' })).toHaveAttribute('aria-pressed', 'true');
+    expect(within(rightBar).getAllByRole('button').map(b => b.textContent)).toEqual(['集群B']);
+    expect(within(rightBar).getByRole('button', { name: '集群B' })).toHaveAttribute('aria-pressed', 'true');
+
+    // 点击互换左右按钮，整组标签即时左右对调
+    fireEvent.click(screen.getByTestId('toolbar-swap-btn'));
+    expect(within(leftBar).getAllByRole('button').map(b => b.textContent)).toEqual(['集群B']);
+    expect(within(rightBar).getAllByRole('button').map(b => b.textContent)).toEqual(['本地', '集群A']);
   });
 });

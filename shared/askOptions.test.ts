@@ -2,6 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { ensureUserChoiceOptions, isManualInputChoice, isPathPickerChoice } from './askOptions';
 
 describe('ask option fallback', () => {
+  it('does not turn diagnostic sample counts and barcode paths into resource choices', () => {
+    expect(ensureUserChoiceOptions('R24 空转 9.5h，barcodes/<sample>.barcode.tsv 含 65536 个同名样本，如何处置？', []))
+      .toEqual(['先说明具体修复方案和推荐理由','先暂停任务']);
+  });
   it('keeps two or more model-provided choices unchanged', () => {
     expect(ensureUserChoiceOptions('选择队列', ['normal', 'smp'])).toEqual(['normal', 'smp']);
   });
@@ -69,12 +73,12 @@ describe('ask option fallback', () => {
 
   it('keeps failure, confirmation and default fallbacks', () => {
     expect(ensureUserChoiceOptions('The command failed. What next?', [], 'en-US'))
-      .toEqual(['Apply suggested fix', 'Add details manually', 'Pause this task']);
+      .toEqual(['Explain the repair options and recommendation first', 'Pause this task']);
     expect(ensureUserChoiceOptions('命令执行失败，报错提示超时，怎么办？', []))
-      .toEqual(['按建议修复并继续', '我来补充信息', '先暂停任务']);
+      .toEqual(['先说明具体修复方案和推荐理由', '先暂停任务']);
     expect(ensureUserChoiceOptions('请确认提交参数', []))
       .toEqual(['按推荐方案继续', '暂不执行', '先暂停任务']);
     expect(ensureUserChoiceOptions('接下来你想怎么处理这个结果？', []))
-      .toEqual(['按推荐方案继续', '我来补充信息', '先暂停任务']);
+      .toEqual(['先说明具体修复方案和推荐理由', '先暂停任务']);
   });
 });

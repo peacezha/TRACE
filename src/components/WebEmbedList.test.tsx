@@ -91,7 +91,7 @@ describe('WebEmbedList', () => {
     const webview = document.querySelector('webview');
     expect(webview).not.toBeNull();
     expect(webview!.getAttribute('src')).toBe('https://example.com/x');
-    expect(webview!.getAttribute('partition')).toBe('trace-webpanel');
+    expect(webview!.getAttribute('partition')).toBe('trace_lab-webpanel');
     expect(document.querySelector('iframe')).toBeNull();
   });
 });

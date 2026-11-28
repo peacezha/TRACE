@@ -138,7 +138,7 @@ export function resolveWorkflowRunDir(home: string, runDir: string): string | nu
   const trimmed = String(runDir || '').trim();
   if (!trimmed || trimmed.includes('..') || /[\r\n\0]/.test(trimmed)) return null;
   const expanded = trimmed.startsWith('~/') ? `${normalizedHome}/${trimmed.slice(2)}` : trimmed;
-  if (![`${normalizedHome}/trace_flows/`, `${normalizedHome}/hpclaw_flows/`].some(root => expanded.startsWith(root))) return null;
+  if (![`${normalizedHome}/trace_lab_flows/`].some(root => expanded.startsWith(root))) return null;
   if (!expanded.includes('/03_workspace/runs/')) return null;
   return expanded.replace(/\/+$/, '');
 }
@@ -203,6 +203,15 @@ export function buildWorkflowStepScript(
   const renderedBody = renderedLines.filter(line => !/^\s*#(?:BSUB|SBATCH|DSUB|PBS)\b/.test(line)).join('\n').trim();
   const unresolved = [...rendered.matchAll(/\{\{\s*([\w.-]+)\s*\}\}/g)].map(match => match[1]);
   const uniqueUnresolved = [...new Set(unresolved)];
+  // 防假成功：报告/决策步骤（Agent 直接生成）与纯注释/中文说明式命令都不是可运行脚本，
+  // 必须显式失败并标记待审核，避免 bash 直接运行产生"假完成"或 command not found。
+  const firstMeaningfulLine = renderedBody.split('\n').find(line => line.trim() && !line.trim().startsWith('#'))?.trim() || '';
+  const looksLikeProse = firstMeaningfulLine.length > 0 && /^[一-鿿]/.test(firstMeaningfulLine);
+  const needsReview = step.agent?.kind === 'report' || step.agent?.kind === 'decision'
+    || firstMeaningfulLine.length === 0 || looksLikeProse;
+  const reviewGuard = language === 'en'
+    ? '# TRACE_REVIEW_REQUIRED: this step is agent-generated content (report/code), not a runnable script. Rewrite it as real shell commands before executing.\nexit 2'
+    : '# TRACE_REVIEW_REQUIRED：本步骤由 Agent 直接生成报告/代码，不是可直接运行的脚本。请先重写为真实 shell 命令再执行。\nexit 2';
   return [
     '#!/usr/bin/env bash',
     ...schedulerDirectives,
@@ -218,7 +227,7 @@ export function buildWorkflowStepScript(
       : []),
     '',
     `export TRACE_REPORT_LANGUAGE=${language}`,
-    renderedBody || (language === 'en' ? '# No executable command is defined; add it here.' : '# 当前步骤没有可直接执行的命令，请在此处补充。'),
+    needsReview ? reviewGuard : (renderedBody || (language === 'en' ? '# No executable command is defined; add it here.' : '# 当前步骤没有可直接执行的命令，请在此处补充。')),
     '',
   ].join('\n');
 }
@@ -381,7 +390,7 @@ export async function createWorkflowRun(
   const now = Date.now();
   const slug = workflowSlug(workflow.name);
   const runId = `${slug}-${formatRunStamp(now)}-${crypto.randomBytes(2).toString('hex')}`;
-  const runDir = `${home.replace(/\/+$/, '')}/trace_flows/${slug}/03_workspace/runs/${runId}`;
+  const runDir = `${home.replace(/\/+$/, '')}/trace_lab_flows/${slug}/03_workspace/runs/${runId}`;
   const codeDir = `${runDir}/code`;
   const config = sanitizeRunConfig(rawConfig);
   config.reportLanguage = normalizeReportLanguage(config.reportLanguage, workflow.id.endsWith('-en') ? 'en' : 'zh');
@@ -440,8 +449,8 @@ export async function createWorkflowRun(
     }),
     atomicJsonCommand(`${safeDir}/workflow.snapshot.json`, workflow),
     atomicJsonCommand(`${safeDir}/run.json`, run),
-    `mkdir -p ${shq(`${home.replace(/\/+$/, '')}/trace_flows/.trace`)}`,
-    `printf '%s\\n' ${shq(safeDir)} >> ${shq(`${home.replace(/\/+$/, '')}/trace_flows/.trace/run-index.txt`)}`,
+    `mkdir -p ${shq(`${home.replace(/\/+$/, '')}/trace_lab_flows/.trace`)}`,
+    `printf '%s\\n' ${shq(safeDir)} >> ${shq(`${home.replace(/\/+$/, '')}/trace_lab_flows/.trace/run-index.txt`)}`,
   ];
   await exec(commands.join('\n'), 30_000);
 

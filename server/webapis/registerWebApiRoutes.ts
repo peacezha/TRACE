@@ -6,6 +6,7 @@ import type { Express, NextFunction, Request, Response } from 'express';
 import { getWebApiService, WEB_API_CATEGORY_LABELS, WEB_API_SERVICES, type WebApiCategory } from './registry';
 import { invokeWebApi, summarizeWebApiService } from './invoke';
 import { getCachedProbeAll, probeAllWebApis, probeWebApi, type WebApiProbeResult } from './health';
+import { FEDERATED_BIO_TOOLS, runFederatedBioSearch, type FederatedBioToolId } from './federatedSearch';
 
 function isLoopbackRequest(req: Request): boolean {
   const address = req.socket.remoteAddress || '';
@@ -62,6 +63,25 @@ export function registerWebApiRoutes(app: Express): void {
         probe: probeByService.get(service.id) || null,
       })),
     });
+  });
+
+  // 联邦生信可视化检索：仿照 askWheat，单次检索并发聚合多库并返回分面与结构化记录。
+  app.get('/api/webapis/tools', loopbackOnly, (_req, res) => {
+    res.json({ tools: FEDERATED_BIO_TOOLS });
+  });
+
+  app.post('/api/webapis/federated', loopbackOnly, async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body as Record<string, unknown> : {};
+    const query = readString(body, 'query').trim();
+    if (!query) {
+      res.status(400).json({ ok: false, error: { code: 'invalid_request', message: '请输入检索关键词或 ID' } });
+      return;
+    }
+    const rawTool = readString(body, 'tool').trim() as FederatedBioToolId;
+    const validTools = new Set<string>(FEDERATED_BIO_TOOLS.map(t => t.id));
+    const tool: FederatedBioToolId = validTools.has(rawTool) ? rawTool : 'all';
+    const result = await runFederatedBioSearch(query, tool);
+    res.json({ ok: true, ...result });
   });
 
   // 单服务详情：含端点参数说明与探针定义。

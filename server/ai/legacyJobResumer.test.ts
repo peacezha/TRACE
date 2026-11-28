@@ -141,15 +141,20 @@ describe('maybeResumeLegacyAgent', () => {
   it('surfaces the pending question when the agent stops to ask the user', async () => {
     const deps = makeDeps({
       runAgent: vi.fn<RunAgentMock>(async (_ctx, cb) => {
-        cb.onAsk('输出目录选哪个？');
+        cb.onText('已验证上一步产物；需要确认最终输出位置。');
+        cb.onAsk('输出目录选哪个？', ['沿用本次 RUN/results','改用指定输出目录']);
         cb.onDone('__ASK__');
       }),
     });
     await maybeResumeLegacyAgent({ sessionId: 'ssh-1', jobId: '424242', status: 'DONE' }, deps);
     expect(deps.appendConversation).toHaveBeenCalledWith('conv-1', [
       { role: 'user', content: '【系统】作业 424242 已结束（DONE），已自动继续处理。' },
-      { role: 'assistant', content: '需要用户确认后继续：输出目录选哪个？' },
+      { role: 'assistant', content: expect.stringContaining('需要你确认') },
     ], 'ssh-1');
+    const answer = vi.mocked(deps.appendConversation!).mock.calls[0][1][1].content;
+    expect(answer).toContain('已验证上一步产物');
+    expect(answer).toContain('1. 沿用本次 RUN/results');
+    expect(answer).toContain('2. 改用指定输出目录');
     expect(deps.markResumed).toHaveBeenCalledTimes(1);
   });
 

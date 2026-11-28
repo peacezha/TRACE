@@ -19,11 +19,13 @@ export function createAiCompactionSummarizer(profile: AIProfile): CompactionSumm
   return async ({ messages }) => {
     try {
       const request = compressor.buildCompressionRequest(messages, profile.model, COMPACTION_MAX_SOURCE_MESSAGES);
+      const omitTemperature = profile.provider === 'kimi-oauth'
+        || /reasoner|v4-pro|^o[134](?:-|$)|^gpt-5/i.test(profile.model || '');
       const result = await generateText({
         model: buildModel(profile),
         system: String(request.messages[0]?.content || ''),
         prompt: String(request.messages[1]?.content || ''),
-        temperature: request.temperature,
+        ...(omitTemperature ? {} : { temperature: request.temperature }),
         maxOutputTokens: request.maxTokens,
         abortSignal: AbortSignal.timeout(COMPACTION_MODEL_TIMEOUT_MS),
       });

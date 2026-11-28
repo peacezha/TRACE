@@ -23,7 +23,6 @@ function parseCSV(text: string, delimiter: ',' | '\t'): string[][] {
 }
 
 export default function TableCard({ content }: CardProps) {
-  const [page, setPage] = useState(0);
   const [expanded, setExpanded] = useState(false);
 
   const delimiter = content.fileName.endsWith('.tsv') || content.fileName.endsWith('.tab') ? '\t' : ',';
@@ -46,14 +45,14 @@ export default function TableCard({ content }: CardProps) {
   const displayRows = expanded ? rows : rows.slice(0, PAGE_SIZE);
 
   return (
-    <div className="rich-card bg-zinc-900 border border-zinc-800 rounded-lg overflow-hidden">
-      <div className="flex items-center justify-between px-3 py-2 bg-zinc-800/50 border-b border-zinc-800">
-        <span className="text-xs text-zinc-300 flex items-center gap-1.5">
-          <Table2 className="w-3.5 h-3.5 text-blue-400" />
+    <div className="rich-card bg-scholar-900 border border-scholar-700 rounded-lg overflow-hidden">
+      <div className="flex items-center justify-between px-3 py-2 bg-scholar-800 border-b border-scholar-700">
+        <span className="text-xs text-scholar-50 flex items-center gap-1.5">
+          <Table2 className="w-3.5 h-3.5 text-accent" />
           {content.fileName}
         </span>
         <div className="flex items-center gap-2">
-          <span className="text-[10px] text-zinc-400">{totalRows} rows × {headers.length} cols</span>
+          <span className="text-[10px] text-scholar-50">{totalRows} 行 × {headers.length} 列</span>
           <button
             onClick={() => {
               const a = document.createElement('a');
@@ -64,20 +63,20 @@ export default function TableCard({ content }: CardProps) {
               a.download = content.fileName;
               a.click();
             }}
-            className="p-1 text-zinc-400 hover:text-zinc-200"
+            className="p-1 text-scholar-50 hover:text-accent"
             aria-label="下载表格"
           >
             <Download className="w-3 h-3" />
           </button>
         </div>
       </div>
-      <div className="overflow-auto max-h-80">
-        <table className="w-full text-xs border-collapse">
-          <thead className="bg-zinc-800 sticky top-0">
+      <div className="trace-table-scroll max-h-80">
+        <table className="trace-data-table">
+          <thead className="sticky top-0">
             <tr>
-              <th className="px-2 py-1.5 text-left text-zinc-200 font-semibold border-b border-zinc-600 w-8">#</th>
+              <th scope="col">#</th>
               {headers.map((h, i) => (
-                <th key={i} className="px-3 py-1.5 text-left text-zinc-100 font-semibold border-b border-zinc-600 whitespace-nowrap">
+                <th key={i} scope="col">
                   {h}
                 </th>
               ))}
@@ -85,10 +84,10 @@ export default function TableCard({ content }: CardProps) {
           </thead>
           <tbody>
             {displayRows.map((row, ri) => (
-              <tr key={ri} className="hover:bg-zinc-800/60">
-                <td className="px-2 py-1 text-zinc-200 border-b border-zinc-800/50">{page * PAGE_SIZE + ri + 1}</td>
+              <tr key={ri}>
+                <td className="tabular-nums">{ri + 1}</td>
                 {row.map((cell, ci) => (
-                  <td key={ci} className="px-3 py-1 text-zinc-100 border-b border-zinc-800/50 whitespace-nowrap max-w-64 truncate">
+                  <td key={ci} title={cell}>
                     {cell}
                   </td>
                 ))}
@@ -100,7 +99,7 @@ export default function TableCard({ content }: CardProps) {
       {rows.length > PAGE_SIZE && !expanded && (
         <button
           onClick={() => setExpanded(true)}
-          className="w-full py-2 text-center text-xs text-zinc-400 bg-zinc-800/30 hover:bg-zinc-800/50 flex items-center justify-center gap-1"
+          className="w-full py-2 text-center text-xs text-scholar-50 bg-scholar-800 hover:bg-scholar-700 flex items-center justify-center gap-1"
         >
           <ChevronDown className="w-3 h-3" />
           显示全部 {totalRows} 行

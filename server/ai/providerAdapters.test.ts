@@ -26,3 +26,20 @@ describe('provider adapter profile resolution', () => {
     expect(profile.model).toBe('my/custom-model');
   });
 });
+
+it('preserves Kimi Code and uses its fixed endpoint even with a legacy key and address', () => {
+  const profile = normalizeAIProfile({
+    provider: 'kimi-oauth', model: 'kimi-k3.1-pro', apiKey: 'old-key', baseUrl: 'https://wrong.example.com/v1',
+  });
+  expect(profile).toMatchObject({ provider: 'kimi-oauth', model: 'k3.1-pro', apiKey: 'oauth-managed' });
+  expect(profile.baseUrl).toBeUndefined();
+  expect(resolveOpenAIEndpoint(profile)).toBe('https://api.kimi.com/coding/v1/chat/completions');
+});
+
+it('accepts a full completion URL and removes its suffix from the stored API address', () => {
+  const profile = normalizeAIProfile({
+    provider: 'custom-openai', baseUrl: 'https://example.com/compat/v1/chat/completions/', model: 'custom', apiKey: 'key',
+  });
+  expect(profile.baseUrl).toBe('https://example.com/compat/v1');
+  expect(resolveOpenAIEndpoint(profile)).toBe('https://example.com/compat/v1/chat/completions');
+});

@@ -90,6 +90,58 @@ function mockFetch() {
         truncated: false,
       });
     }
+    if (url === '/api/webapis/federated' && init?.method === 'POST') {
+      return respond({
+        ok: true,
+        query: 'TP53',
+        tool: 'all',
+        durationMs: 142,
+        totalHits: 2,
+        sources: [
+          { sourceId: 'mygene', sourceName: 'MyGene.info', ok: true, hitCount: 1, durationMs: 65 },
+          { sourceId: 'uniprot', sourceName: 'UniProtKB', ok: true, hitCount: 1, durationMs: 77 },
+        ],
+        facets: {
+          databases: [
+            { key: 'MyGene.info', count: 1 },
+            { key: 'UniProtKB', count: 1 },
+          ],
+          dataTypes: [
+            { key: '基因', count: 1 },
+            { key: '蛋白', count: 1 },
+          ],
+          species: [{ key: 'Homo sapiens', count: 2 }],
+        },
+        hits: [
+          {
+            id: 'mygene:7157',
+            title: 'TP53',
+            subtitle: 'NCBI Gene 7157',
+            description: 'tumor protein p53',
+            url: 'https://www.ncbi.nlm.nih.gov/gene/7157',
+            sourceId: 'mygene',
+            sourceName: 'MyGene.info',
+            dataType: '基因',
+            species: 'Homo sapiens',
+            tags: ['protein-coding'],
+            raw: { symbol: 'TP53', entrezgene: 7157 },
+          },
+          {
+            id: 'uniprot:P04637',
+            title: 'Cellular tumor antigen p53',
+            subtitle: 'P04637',
+            description: 'Acts as a tumor suppressor in many tumor types.',
+            url: 'https://www.uniprot.org/uniprotkb/P04637/entry',
+            sourceId: 'uniprot',
+            sourceName: 'UniProtKB',
+            dataType: '蛋白',
+            species: 'Homo sapiens',
+            tags: ['P04637'],
+            raw: { primaryAccession: 'P04637' },
+          },
+        ],
+      });
+    }
     if (url === '/api/webapis/probe' && init?.method === 'POST') {
       return respond({
         ok: true,
@@ -233,5 +285,54 @@ describe('WebApisPanel 全部测试', () => {
     // 最新结果合并进状态灯：uniprot 由红转绿
     expect(screen.getByTestId('webapi-status-uniprot')).toHaveAttribute('data-state', 'ok');
     expect(screen.getByTestId('webapi-status-ncbi-eutils')).toHaveAttribute('data-state', 'ok');
+  });
+});
+
+describe('WebApisPanel 仿 askWheat 联邦可视化中心与自定义参数调试', () => {
+  it('联邦检索展示跨库结果分布图、分面筛选侧栏，勾选数据库分面可精确过滤命中条目', async () => {
+    const impl = mockFetch();
+    render(<WebApisPanel />);
+    await screen.findByTestId('webapi-card-ncbi-eutils');
+
+    const hub = screen.getByTestId('bio-federated-hub');
+    const searchInput = within(hub).getByLabelText('生信全库联邦检索');
+    fireEvent.change(searchInput, { target: { value: 'TP53' } });
+    fireEvent.click(within(hub).getByTestId('federated-search-submit'));
+
+    const results = await within(hub).findByTestId('federated-results');
+    expect(results.textContent).toContain('各数据库命中分布');
+    expect(results.textContent).toContain('tumor protein p53');
+    expect(results.textContent).toContain('Cellular tumor antigen p53');
+
+    const federatedCall = impl.mock.calls.find(call => String(call[0]) === '/api/webapis/federated');
+    expect(federatedCall).toBeTruthy();
+    expect(JSON.parse(String(federatedCall![1]?.body))).toEqual({ query: 'TP53', tool: 'all' });
+
+    // 勾选 UniProtKB 分面后仅保留蛋白条目
+    const uniprotCheckbox = within(results).getByLabelText(/UniProtKB/);
+    fireEvent.click(uniprotCheckbox);
+    expect(results.textContent).toContain('Cellular tumor antigen p53');
+    expect(results.textContent).not.toContain('tumor protein p53');
+  });
+
+  it('卡片端点参数表单支持自定义输入并透传到 /api/webapis/invoke', async () => {
+    const impl = mockFetch();
+    render(<WebApisPanel />);
+    const card = await screen.findByTestId('webapi-card-ncbi-eutils');
+
+    fireEvent.click(within(card).getByRole('button', { name: /端点（1）/ }));
+    const termInput = await within(card).findByPlaceholderText(/^term\*/);
+    fireEvent.change(termInput, { target: { value: 'TP53' } });
+    fireEvent.click(within(card).getByRole('button', { name: '试一下' }));
+
+    await waitFor(() => {
+      const invokeCall = impl.mock.calls.find(call => String(call[0]) === '/api/webapis/invoke');
+      expect(invokeCall).toBeTruthy();
+      expect(JSON.parse(String(invokeCall![1]?.body))).toEqual({
+        service: 'ncbi-eutils',
+        endpoint: 'esearch',
+        params: { db: 'pubmed', term: 'TP53', retmode: 'json' },
+      });
+    });
   });
 });

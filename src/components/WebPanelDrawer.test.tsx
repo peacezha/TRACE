@@ -39,7 +39,7 @@ describe('WebPanelDrawer', () => {
   });
 
   it('uses the classic 600px opaque panel even if the redesigned width was saved', () => {
-    window.localStorage.setItem('trace_web_panel_width', '760');
+    window.localStorage.setItem('trace_lab_web_panel_width', '760');
     renderDrawer([{ url: 'https://example.com' }]);
     const drawer = screen.getByTestId('web-panel-drawer');
     expect(drawer.style.width).toBe('600px');
@@ -64,7 +64,7 @@ describe('WebPanelDrawer', () => {
     const webview = document.querySelector('webview');
     expect(webview).not.toBeNull();
     expect(webview!.getAttribute('src')).toBe('https://example.com/doc');
-    expect(webview!.getAttribute('partition')).toBe('trace-webpanel');
+    expect(webview!.getAttribute('partition')).toBe('trace_lab-webpanel');
 
     const external = screen.getByRole('link', { name: '在浏览器中打开' });
     expect(external).toHaveAttribute('href', 'https://example.com/doc');

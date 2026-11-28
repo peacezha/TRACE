@@ -30,6 +30,16 @@ describe('isDangerousCommand', () => {
     expect(classifyCommandRisk('djob -ll 123 | head -40')).toBe('read');
   });
 
+  it('classifies Slurm/PBS/system diagnostic commands as read and sbatch/qsub as job', () => {
+    expect(classifyCommandRisk('squeue -u alice')).toBe('read');
+    expect(classifyCommandRisk('sinfo -s')).toBe('read');
+    expect(classifyCommandRisk('qstat -a')).toBe('read');
+    expect(classifyCommandRisk('nvidia-smi')).toBe('read');
+    expect(classifyCommandRisk('free -h && nproc')).toBe('read');
+    expect(classifyCommandRisk('sbatch align.slurm')).toBe('job');
+    expect(classifyCommandRisk('qsub align.pbs')).toBe('job');
+  });
+
   it('flags destructive disk and permission operations', () => {
     expect(isDangerousCommand('mkfs.ext4 /dev/sda')).toBe(true);
     expect(isDangerousCommand('dd if=/dev/zero of=/dev/sda')).toBe(true);

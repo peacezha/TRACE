@@ -90,4 +90,22 @@ describe('chat flow helpers', () => {
     expect(prepareMessagesForAiTransport(messages).some(message => message.content.includes('TRACE_AGENT_PLAN'))).toBe(false);
     expect(upsertAgentPlanCheckpoint(messages, null)).toEqual([{ role: 'user', content: '开始分析' }]);
   });
+
+  it('filters noisy step/plan system messages BEFORE slicing so early conversation turns survive', () => {
+    const messages = [
+      { role: 'user' as const, content: '早期核心目标：分析小麦 RNA-seq 样本' },
+      { role: 'assistant' as const, content: '明白，开始分析小麦 RNA-seq。' },
+      ...Array.from({ length: 110 }, (_, idx) => ({
+        role: 'system' as const,
+        content: `[Agent step ${idx + 1}]`,
+      })),
+      { role: 'user' as const, content: '继续下一步' },
+    ];
+
+    const prepared = prepareMessagesForAiTransport(messages);
+
+    expect(prepared.some(m => m.content.includes('早期核心目标'))).toBe(true);
+    expect(prepared.some(m => m.content.includes('[Agent step'))).toBe(false);
+    expect(prepared.at(-1)?.content).toBe('继续下一步');
+  });
 });

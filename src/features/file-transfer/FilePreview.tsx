@@ -8,6 +8,7 @@ import {
 } from '@/shared/filePreview';
 import { previewRemote, writeRemote } from './api';
 import HtmlReportFrame from '../../components/rich-content/HtmlReportFrame';
+import { loadAgentWorkspaces } from '../../services/agentWorkspace';
 import {
   decodeBase64,
   DocxPreview,
@@ -88,7 +89,27 @@ export default function FilePreview({
         : Promise.reject(new Error('远程预览需要活动的 SSH 会话'))
       : window.traceDesktop?.localFiles.preview
         ? window.traceDesktop.localFiles.preview(file.path, readDescriptor)
-        : Promise.reject(new Error('本地预览仅在桌面应用中可用'));
+        : fetch('/api/local/files/read', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              path: file.path,
+              workspace: loadAgentWorkspaces()[0],
+              workspaces: loadAgentWorkspaces(),
+            }),
+            signal,
+          }).then(async res => {
+            const body = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(body?.error?.message || `HTTP ${res.status}`);
+            return {
+              path: file.path,
+              content: String(body.content ?? ''),
+              encoding: readDescriptor.mode === 'binary' ? 'base64' : 'utf8',
+              bytesRead: Number(body.metadata?.size ?? file.size ?? 0),
+              totalSize: Number(body.metadata?.size ?? file.size ?? 0),
+              truncated: false,
+            } as FilePreviewPayload;
+          });
     return request.then(payload => {
       if (!signal.aborted) setState({ status: 'ready', payload });
     }).catch(cause => {

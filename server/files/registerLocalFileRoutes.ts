@@ -43,17 +43,41 @@ class HttpLocalFileError extends Error {
   }
 }
 
-/** 允许根集合 = [DATA_ROOT, normalizeWorkspace(workspace)]，realpath 化并去重 */
-function allowedRoots(dataRoot: string, workspace: unknown): string[] {
+/** 解析多个工作区入参：支持字符串、字符串数组或 JSON 数组串 */
+function extractWorkspaceCandidates(workspace: unknown, workspaces?: unknown): unknown[] {
+  const list: unknown[] = [];
+  if (workspace !== undefined) list.push(workspace);
+  if (Array.isArray(workspaces)) {
+    list.push(...workspaces);
+  } else if (typeof workspaces === 'string' && workspaces.trim()) {
+    const trimmed = workspaces.trim();
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) list.push(...parsed);
+      } catch {
+        list.push(trimmed);
+      }
+    } else {
+      list.push(...trimmed.split(';').map(s => s.trim()).filter(Boolean));
+    }
+  }
+  return list;
+}
+
+/** 允许根集合 = [DATA_ROOT, ...normalizeWorkspace(workspaces)]，realpath 化并去重 */
+function allowedRoots(dataRoot: string, workspace: unknown, workspaces?: unknown): string[] {
   const roots: string[] = [];
   try {
     roots.push(fs.realpathSync(dataRoot));
   } catch {
     roots.push(dataRoot);
   }
-  const normalizedWorkspace = normalizeWorkspace(workspace);
-  if (normalizedWorkspace && !roots.some(root => root.toLowerCase() === normalizedWorkspace.toLowerCase())) {
-    roots.push(normalizedWorkspace);
+  for (const candidate of extractWorkspaceCandidates(workspace, workspaces)) {
+    const normalizedWorkspace = normalizeWorkspace(candidate);
+    if (normalizedWorkspace && !roots.some(root => root.toLowerCase() === normalizedWorkspace.toLowerCase())) {
+      roots.push(normalizedWorkspace);
+    }
   }
   return roots;
 }
@@ -157,7 +181,7 @@ export function registerLocalFileRoutes(app: Express, options: LocalFileRouteOpt
   app.post('/api/local/files/read', (req, res) => {
     try {
       const input = requiredPath(req.body?.path);
-      const roots = allowedRoots(dataRoot, req.body?.workspace);
+      const roots = allowedRoots(dataRoot, req.body?.workspace, req.body?.workspaces);
       res.json(readLocalFileContent(roots, input, LOCAL_FILE_READ_MAX_BYTES));
     } catch (error) {
       sendRouteError(res, error);
@@ -167,7 +191,7 @@ export function registerLocalFileRoutes(app: Express, options: LocalFileRouteOpt
   app.post('/api/local/files/html/read', (req, res) => {
     try {
       const input = requiredPath(req.body?.path);
-      const roots = allowedRoots(dataRoot, req.body?.workspace);
+      const roots = allowedRoots(dataRoot, req.body?.workspace, req.body?.workspaces);
       const result = readLocalFileContent(roots, input, LOCAL_HTML_REPORT_MAX_BYTES);
       if (!/^text\/html\b/i.test(result.metadata.mime)) {
         throw new HttpLocalFileError(415, 'LOCAL_HTML_REQUIRED', 'path is not an HTML document');
@@ -185,7 +209,7 @@ export function registerLocalFileRoutes(app: Express, options: LocalFileRouteOpt
         || !paths.every(value => typeof value === 'string' && value.trim())) {
         throw new HttpLocalFileError(400, 'LOCAL_FILE_REQUIRED', `paths must be an array of 1-${LOCAL_FILE_READ_BATCH_MAX} non-empty strings`);
       }
-      const roots = allowedRoots(dataRoot, req.body?.workspace);
+      const roots = allowedRoots(dataRoot, req.body?.workspace, req.body?.workspaces);
       // 单文件失败（不存在/越界/超限/格式不支持）不拖垮整批：跳过，与远程 batch 语义一致
       const contents: LocalFileContent[] = [];
       for (const input of paths) {
@@ -199,10 +223,40 @@ export function registerLocalFileRoutes(app: Express, options: LocalFileRouteOpt
     }
   });
 
+  app.get('/api/local/files/info', (req, res) => {
+    try {
+      const input = requiredPath(req.query.path);
+      const roots = allowedRoots(dataRoot, req.query.workspace, req.query.workspaces);
+      const filePath = resolveLocalChatFilePath(input, roots);
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile()) throw new HttpLocalFileError(400, 'LOCAL_FILE_IS_DIRECTORY', 'path is not a regular file');
+      res.json({ entry: { name: path.basename(filePath), path: filePath, kind: 'file', size: stat.size, modifiedAt: stat.mtimeMs } });
+    } catch (error) {
+      sendRouteError(res, error);
+    }
+  });
+
+  app.get('/api/local/files/download', async (req, res) => {
+    try {
+      const input = requiredPath(req.query.path);
+      const roots = allowedRoots(dataRoot, req.query.workspace, req.query.workspaces);
+      const filePath = resolveLocalChatFilePath(input, roots);
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile()) throw new HttpLocalFileError(400, 'LOCAL_FILE_IS_DIRECTORY', 'path is not a regular file');
+      res.attachment(path.basename(filePath));
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Content-Length', String(stat.size));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      await pipeline(fs.createReadStream(filePath), res);
+    } catch (error) {
+      if (!res.headersSent && !res.destroyed) sendRouteError(res, error);
+    }
+  });
+
   app.get('/api/local/files/view', (req, res) => {
     try {
       const input = requiredPath(req.query.path);
-      const roots = allowedRoots(dataRoot, req.query.workspace);
+      const roots = allowedRoots(dataRoot, req.query.workspace, req.query.workspaces);
       const { filePath, descriptor } = resolveReadableLocalFile(roots, input, LOCAL_FILE_VIEW_MAX_BYTES);
       const buffer = fs.readFileSync(filePath);
       const isText = descriptor.mode !== 'binary';

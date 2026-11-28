@@ -201,7 +201,11 @@ async function runResume(evt: ResumeJobEvent, binding: JobAgentBinding, deps: Re
     if (!apiKey) {
       try {
         const { loadServerAiProfile } = await import('../ai/serverAiProfile');
-        apiKey = loadServerAiProfile()?.apiKey;
+        const saved = loadServerAiProfile();
+        if (saved?.provider === 'deepseek'
+            && normalizeDeepSeekBaseUrl(saved.baseUrl) === normalizeDeepSeekBaseUrl(binding.profile.baseUrl)) {
+          apiKey = saved.apiKey;
+        }
       } catch { /* 无可用 key 时交给 dsh 自身凭据 */ }
     }
     if (apiKey) extraEnv.DEEPSEEK_API_KEY = apiKey;

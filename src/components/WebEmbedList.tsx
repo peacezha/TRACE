@@ -69,14 +69,19 @@ function EmbedWebview({ url }: { url: string }) {
   const [state, setState] = useState<LoadState>('loading');
 
   useEffect(() => {
-    const view = webviewRef.current as (HTMLElement & { addEventListener?: (t: string, l: () => void) => void; removeEventListener?: (t: string, l: () => void) => void }) | null;
+    const view = webviewRef.current as (HTMLElement & { addEventListener?: (t: string, l: (e: any) => void) => void; removeEventListener?: (t: string, l: (e: any) => void) => void }) | null;
     if (!view || typeof view.addEventListener !== 'function') return undefined;
     const onReady = () => setState('ready');
-    const onFail = () => setState('error');
+    const onFail = (event?: { isMainFrame?: boolean; errorCode?: number }) => {
+      if (event?.isMainFrame === false || event?.errorCode === -3) return;
+      setState('error');
+    };
     view.addEventListener('dom-ready', onReady);
+    view.addEventListener('did-stop-loading', onReady);
     view.addEventListener('did-fail-load', onFail);
     return () => {
       view.removeEventListener?.('dom-ready', onReady);
+      view.removeEventListener?.('did-stop-loading', onReady);
       view.removeEventListener?.('did-fail-load', onFail);
     };
   }, [url]);
@@ -106,8 +111,8 @@ function EmbedWebview({ url }: { url: string }) {
       <webview
         ref={webviewRef}
         src={url}
-        partition="trace-webpanel"
-        // 与 WebPanelDrawer 相同：属性存在即允许弹窗（主进程再转系统浏览器）
+        partition="trace_lab-webpanel"
+        // 与 WebPanelDrawer 相同：属性存在即允许弹窗
         {...{ allowpopups: 'true' as unknown as boolean }}
         className={`h-full w-full border-0 ${state === 'error' ? 'invisible' : ''}`}
         data-testid="web-embed-webview"

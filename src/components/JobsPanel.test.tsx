@@ -47,6 +47,7 @@ describe('JobsPanel 完成事件输出摘要', () => {
   it('点击事件展开 excerpt（等宽 pre），再次点击收起', async () => {
     mockFetch({ events: [makeEvent({ excerpt: 'line1\nline2' })] });
     render(<JobsPanel isOpen onClose={() => undefined} sessionId={null} />);
+    fireEvent.click(screen.getByRole('button', { name: /完成记录/ }));
 
     const row = await screen.findByRole('button', { name: /blastx/ });
     expect(row).toHaveAttribute('aria-expanded', 'false');
@@ -65,6 +66,7 @@ describe('JobsPanel 完成事件输出摘要', () => {
   it('无 excerpt 的事件展开后显示“无输出摘要”', async () => {
     mockFetch({ events: [makeEvent()] });
     render(<JobsPanel isOpen onClose={() => undefined} sessionId={null} />);
+    fireEvent.click(screen.getByRole('button', { name: /完成记录/ }));
 
     fireEvent.click(await screen.findByRole('button', { name: /blastx/ }));
     expect(await screen.findByText('无输出摘要')).toBeInTheDocument();
@@ -78,6 +80,7 @@ describe('JobsPanel 完成事件输出摘要', () => {
       ],
     });
     render(<JobsPanel isOpen onClose={() => undefined} sessionId={null} />);
+    fireEvent.click(screen.getByRole('button', { name: /完成记录/ }));
 
     fireEvent.click(await screen.findByRole('button', { name: /job-a/ }));
     expect(screen.getByText('out-a')).toBeInTheDocument();
@@ -89,6 +92,7 @@ describe('JobsPanel 通知渠道提示', () => {
   it('未启用通知时提示可配置飞书/邮件，点击展开通知设置', async () => {
     mockFetch({ config: { enabled: false, channel: 'feishu' }, events: [makeEvent()] });
     render(<JobsPanel isOpen onClose={() => undefined} sessionId={null} />);
+    fireEvent.click(screen.getByRole('button', { name: /完成记录/ }));
 
     const hint = await screen.findByText('可在通知设置里配置飞书/邮件推送作业完成消息');
     expect(screen.queryByText('通知渠道')).not.toBeInTheDocument();
@@ -99,6 +103,7 @@ describe('JobsPanel 通知渠道提示', () => {
   it('开关打开但渠道必填项缺失时同样提示', async () => {
     mockFetch({ config: { enabled: true, channel: 'feishu' }, events: [] });
     render(<JobsPanel isOpen onClose={() => undefined} sessionId={null} />);
+    fireEvent.click(screen.getByRole('button', { name: /完成记录/ }));
     expect(await screen.findByText('可在通知设置里配置飞书/邮件推送作业完成消息')).toBeInTheDocument();
   });
 
@@ -108,8 +113,24 @@ describe('JobsPanel 通知渠道提示', () => {
       events: [],
     });
     render(<JobsPanel isOpen onClose={() => undefined} sessionId={null} />);
-    await screen.findByText(/完成事件/);
+    fireEvent.click(screen.getByRole('button', { name: /完成记录/ }));
+    await screen.findByText('暂无完成的作业');
     expect(screen.queryByText('可在通知设置里配置飞书/邮件推送作业完成消息')).not.toBeInTheDocument();
+  });
+
+  it('opens directly on live jobs and keeps each list independently reachable', async () => {
+    mockFetch({ jobs: [{ jobId: '101', name: 'run-analysis', status: 'RUN', queue: 'normal' }],
+      processes: [{ pid: '42', stat: 'S', command: 'report-helper', etime: '0:10', cpu: '2', mem: '1' }],
+      events: [makeEvent()] });
+    render(<JobsPanel isOpen onClose={() => undefined} sessionId="ssh-1" />);
+    await screen.findByText('run-analysis');
+    expect(screen.queryByText('report-helper')).not.toBeInTheDocument();
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'missing' } });
+    expect(screen.getByText('没有匹配的作业')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /我的进程/ }));
+    expect(screen.getByText('report-helper')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /完成记录/ }));
+    expect(screen.getByRole('button', { name: /blastx/ })).toBeInTheDocument();
   });
 
   it('调度器未知时明确展示，不回退为 LSF', async () => {

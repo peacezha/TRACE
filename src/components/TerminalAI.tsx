@@ -15,7 +15,7 @@ import '../features/file-transfer/fileTransfer.css';
 import { writeClipboardText, readClipboardText } from '../services/clipboard';
 
 /** AI 辅助开关的持久化键（划词即弹出辅助小窗） */
-const ASSIST_STORAGE_KEY = 'trace_terminal_assist';
+const ASSIST_STORAGE_KEY = 'trace_lab_terminal_assist';
 
 interface TerminalAIProps {
   isSidebarOpen: boolean;

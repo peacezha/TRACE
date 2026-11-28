@@ -487,14 +487,7 @@ export class ClusterSession extends EventEmitter {
 
   getHomeDirectory(): Promise<string> {
     if (!this.homeDirectory) {
-      const resolvingHome = this.exec("printf '%s\\n' \"$HOME\"", 5_000)
-        .then(output => {
-          const home = output.trim();
-          if (!home || !home.startsWith('/') || home.includes('\0') || /[\r\n]/.test(home)) {
-            throw new Error('Remote home directory is invalid');
-          }
-          return home;
-        });
+      const resolvingHome = this.resolveHomeDirectory();
       const cachedHome = resolvingHome.catch(error => {
         if (this.homeDirectory === cachedHome) this.homeDirectory = undefined;
         throw error;
@@ -502,6 +495,35 @@ export class ClusterSession extends EventEmitter {
       this.homeDirectory = cachedHome;
     }
     return this.homeDirectory;
+  }
+
+  private async resolveHomeDirectory(): Promise<string> {
+    const sftp = this.sftp;
+    const client = this.client;
+    const validHome = (value: string): string => {
+      const home = value.trim();
+      if (!home.startsWith('/') || /[\0\r\n]/.test(home)) throw new Error('集群返回了无效的主目录');
+      return home;
+    };
+    try {
+      return validHome(await this.exec("printf '%s\\n' \"$HOME\"", 20_000));
+    } catch (shellError) {
+      if (!sftp || this.client !== client || this.state !== 'connected') throw shellError;
+      // Expand the authenticated user's home, even if the server starts SFTP in a different directory.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const home = await new Promise<string>((resolve, reject) => {
+          timer = setTimeout(() => reject(new Error('文件服务未响应')), 8_000);
+          sftp.ext_openssh_expandPath('~', (error, absolute) => error ? reject(error) : resolve(absolute));
+        });
+        if (this.client !== client || this.state !== 'connected') throw new Error('SSH 连接已关闭');
+        return validHome(home);
+      } catch (sftpError) {
+        throw new Error(`${toError(shellError).message}；SFTP: ${toError(sftpError).message}`);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
   }
 
   exec(command: string, timeoutMs = 30_000): Promise<string> {

@@ -2,24 +2,27 @@ import './services/legacyBrandStorage';
 import {StrictMode} from 'react';
 import {createRoot} from 'react-dom/client';
 import App from './App.tsx';
+import { LabProvider } from './lab/store';
 import AppErrorBoundary from './components/AppErrorBoundary';
 import { hydrateDesktopLocale, LocaleProvider } from './i18n';
 import { hydrateAIProfile } from './services/aiProfile';
 import { hydrateTotpStorage } from './services/totpStorage';
 import './index.css';
+import './lab/lab.css';
 import { initializePublicWeb } from './services/publicWeb';
 import { installEditingFocusRouting } from './services/editingShortcuts';
 
 // 启动时先应用保存的主题，避免闪烁
-document.documentElement.dataset.theme = localStorage.getItem('trace_theme') === 'light' ? '' : 'dark';
+document.documentElement.dataset.theme = localStorage.getItem('trace_lab_theme') === 'dark' ? 'dark' : '';
 
+document.documentElement.dataset.labLayout = localStorage.getItem('trace_lab_layout') || 'all';
 function renderApp() {
   installEditingFocusRouting();
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
       <AppErrorBoundary>
         <LocaleProvider>
-          <App />
+          <LabProvider><App /></LabProvider>
         </LocaleProvider>
       </AppErrorBoundary>
     </StrictMode>,

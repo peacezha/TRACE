@@ -30,7 +30,9 @@ export interface SchedulerTag {
 /** 探测逻辑版本:探测命令/判定规则变化时 +1,旧版本缓存标签自动失效重探。
  *  v2:新增 Donau(dsub/djob)探测。
  *  v3:unknown 不再缓存为 none，旧版误标全部失效重探。 */
-export const SCHEDULER_PROBE_VERSION = 3;
+// v4：多瑙 CLI 探测前增加环境脚本/module 初始化（旧版在非交互 SSH 下找不到 djob/dsub，
+// 缓存的 lsf/none 标签随版本号失效后自动重探）。
+export const SCHEDULER_PROBE_VERSION = 4;
 
 const TAGS_PATH = () => dataPath('scheduler-tags.json');
 
@@ -73,13 +75,17 @@ export async function saveSchedulerTag(key: string, tag: Omit<SchedulerTag, 'det
 // 探测命令：一次 SSH 调用完成。调度器优先级 LSF > Slurm > PBS > Donau（同一登录节点多套
 // 命令共存极少见；真共存时以 LSF 为准——它通常是主调度）。同时探测 module 系统
 //（含 profile.d 初始化兜底）与直装包管理器。
+// 多瑙 CLI 常由环境脚本或 module 注入：非交互 SSH 下 PATH 里默认没有 djob/dsub，
+// 探测前先做轻量初始化，否则 command -v 永远落空，探测结果永远是 LSF/NONE（用户实测"一直显示 lsf"）。
 export const SCHEDULER_PROBE_COMMAND = [
+  'if ! command -v djob >/dev/null 2>&1 || ! command -v dsub >/dev/null 2>&1; then for f in /etc/profile.d/donau.sh /etc/profile.d/Donau.sh /etc/profile.d/*donau*.sh; do [ -r "$f" ] && . "$f" >/dev/null 2>&1 || true; done; fi',
+  'if ! type module >/dev/null 2>&1; then for f in /etc/profile.d/modules.sh /etc/profile.d/lmod.sh /usr/share/Modules/init/bash /usr/share/lmod/lmod/init/bash; do [ -r "$f" ] && . "$f" >/dev/null 2>&1 && type module >/dev/null 2>&1 && break || true; done; fi',
+  'if { ! command -v djob >/dev/null 2>&1 || ! command -v dsub >/dev/null 2>&1; } && type module >/dev/null 2>&1; then module load donau >/dev/null 2>&1 || true; fi',
   'if command -v bjobs >/dev/null 2>&1 && command -v bsub >/dev/null 2>&1; then echo SCHED:LSF',
   'elif command -v squeue >/dev/null 2>&1 && command -v sbatch >/dev/null 2>&1; then echo SCHED:SLURM',
   'elif command -v qstat >/dev/null 2>&1 && command -v qsub >/dev/null 2>&1; then echo SCHED:PBS',
   'elif command -v djob >/dev/null 2>&1 && command -v dsub >/dev/null 2>&1; then echo SCHED:DONAU',
   'else echo SCHED:NONE; fi',
-  'if ! type module >/dev/null 2>&1; then for f in /etc/profile.d/modules.sh /etc/profile.d/lmod.sh /usr/share/Modules/init/bash /usr/share/lmod/lmod/init/bash; do [ -r "$f" ] && . "$f" >/dev/null 2>&1 && type module >/dev/null 2>&1 && break || true; done; fi',
   'if type module >/dev/null 2>&1; then echo MODULE:YES; else echo MODULE:NO; fi',
   'for c in mamba conda uv pip3; do command -v $c >/dev/null 2>&1 && echo "PKG:$c"; done',
   'true',

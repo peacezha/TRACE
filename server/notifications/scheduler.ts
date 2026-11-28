@@ -45,8 +45,10 @@ const JOBS_COMMANDS: Record<SchedulerType, string> = {
   slurm: `timeout ${REMOTE_POLL_TIMEOUT_S} squeue -u "$(whoami)" -o "%i|%j|%T|%P|%M" --noheader 2>/dev/null`,
   // PBS/Torque 默认定宽表：JobID Name User TimeUse State Queue
   pbs: `timeout ${REMOTE_POLL_TIMEOUT_S} qstat -u "$(whoami)" 2>/dev/null`,
-  // Donau（多瑙）：djob 无参数时列出当前用户全部作业
-  donau: `timeout ${REMOTE_POLL_TIMEOUT_S} djob 2>/dev/null`,
+  // Donau（多瑙）：djob 无参数时列出当前用户全部作业。
+  // 合并 stderr：鉴权/配置失败（如未 dconfig 取 token）必须让解析层看到原文并抛给界面，
+  // 不能吞成空列表（用户实测"切换多瑙后什么任务都不显示"的根因之一）。
+  donau: `timeout ${REMOTE_POLL_TIMEOUT_S} djob 2>&1`,
   // 无调度器：只能按当前用户进程近似
   none: 'true',
   // 探测未知时禁止退回 LSF 或把空列表当作真实作业状态。

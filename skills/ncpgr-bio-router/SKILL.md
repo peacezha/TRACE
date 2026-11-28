@@ -14,14 +14,15 @@ trigger: 当用户描述一个完整的生信分析需求（如"帮我做RNA-seq
 2. `ncpgr-software`：将工作流适配到 NCPGR 的 module、Singularity 镜像、公共数据库、本地软件可用性和资源指导。
 3. `ncpgr-lsf`：将计算步骤转化为简洁的 LSF 脚本、提交策略、监控命令和故障排查步骤。
 
-## bioSkills 路径解析
+## bioSkills 路径解析（TRACE Lab 工具调用规范）
 
-bioSkills 在磁盘上的存储路径为：
-`/public/home/software/.claude/skills/bioSkills/`
+在 TRACE Lab 技能库中，所有 `bioSkills` 均已内置索引（`source="system"`）：
 
-当 `workflow-map.md` 引用形如 `read-qc/quality-filtering` 的 skill 时，完整路径为：`/public/home/software/.claude/skills/bioSkills/read-qc/quality-filtering/SKILL.md`
+当 `workflow-map.md` 引用形如 `read-qc/quality-filtering` 的 skill 时，请直接调用 TRACE Lab 工具读取：
+- `read_skill(source="system", filename="bioSkills/read-qc/quality-filtering")`
+- 或先用 `search_skills(query="...")` 查找准确的 `source` 与 `filename`，再调用 `read_skill` 读取正文。
 
-在生成分析指导之前，始终使用 Read 工具加载对应的 bioSkill SKILL.md —— 不要仅依赖训练知识。
+在生成分析指导或 LSF 脚本之前，始终先用 `read_skill` 加载对应的 bioSkill SKILL.md（并与 `get_workflow` 中的已保存正式流程对齐）—— 不要仅依赖训练知识。
 
 
 ## 执行顺序
@@ -47,7 +48,7 @@ bioSkills 在磁盘上的存储路径为：
 每个流程步骤在执行前必须通过以下门控：
 
 ```
-1. 读取该步骤对应的 bioSkill SKILL.md（使用 Read 工具加载文件）
+1. 读取该步骤对应的 bioSkill SKILL.md（使用 `read_skill(source="system", filename="bioSkills/...")` 加载）
 2. 从 SKILL.md 中提取推荐的参数、方法和工具用法
 3. 在跟踪日志中记录加载信息：bioSkill 路径、步骤名称、"已加载"、使用的关键参数
 4. 然后才能编写该步骤的 LSF/R 脚本

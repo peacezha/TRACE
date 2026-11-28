@@ -42,13 +42,13 @@ function SpecTable({ item }: { item: Record<string, unknown> }) {
   });
 
   return (
-    <div className="overflow-auto max-h-80 border border-zinc-700 rounded">
-      <table className="w-full text-xs border-collapse">
+    <div className="trace-table-scroll max-h-80">
+      <table className="trace-data-table">
         {columns.length > 0 && (
-          <thead className="bg-zinc-800 sticky top-0">
+          <thead className="sticky top-0">
             <tr>
               {columns.map((col, i) => (
-                <th key={i} className="px-3 py-1.5 text-left text-zinc-100 font-semibold border-b border-zinc-600 whitespace-nowrap">
+                <th key={i} scope="col">
                   {col.label}
                 </th>
               ))}
@@ -57,9 +57,9 @@ function SpecTable({ item }: { item: Record<string, unknown> }) {
         )}
         <tbody>
           {rows.map((row, ri) => (
-            <tr key={ri} className="hover:bg-zinc-800/60">
+            <tr key={ri}>
               {row.map((cell, ci) => (
-                <td key={ci} className="px-3 py-1 text-zinc-300 border-b border-zinc-800/50 whitespace-nowrap max-w-64 truncate">
+                <td key={ci} title={cell}>
                   {cell}
                 </td>
               ))}
@@ -129,11 +129,11 @@ export default function DshUiSpecCard({ spec, sessionId, local, workspace }: Dsh
   // image 条目点击后全屏放大
   const [lightbox, setLightbox] = useState<{ src: string; title?: string } | null>(null);
   return (
-    <div className="rich-card mt-2 bg-zinc-900 border border-zinc-800 rounded-lg overflow-hidden" data-dsh-ui-spec="true">
+    <div className="rich-card mt-2 bg-scholar-900 border border-scholar-700 rounded-lg overflow-hidden" data-dsh-ui-spec="true">
       {spec.title && (
-        <div className="flex items-center gap-1.5 px-3 py-2 bg-zinc-800/50 border-b border-zinc-800">
+        <div className="flex items-center gap-1.5 px-3 py-2 bg-scholar-800 border-b border-scholar-700">
           <LayoutGrid className="w-3.5 h-3.5 text-accent" />
-          <span className="text-xs text-zinc-200">{spec.title}</span>
+          <span className="text-xs text-scholar-50">{spec.title}</span>
         </div>
       )}
       <div className="p-3 flex flex-col" style={{ gap }}>
@@ -144,7 +144,7 @@ export default function DshUiSpecCard({ spec, sessionId, local, workspace }: Dsh
           if (type === 'link') return <SpecLink key={i} item={item} />;
           // text 与未标注类型但带文本的项：按段落渲染
           const text = asText(item.text ?? item.content);
-          if (text) return <div key={i} className="text-xs text-zinc-300 whitespace-pre-wrap break-words">{text}</div>;
+          if (text) return <div key={i} className="text-xs text-scholar-50 whitespace-pre-wrap break-words">{text}</div>;
           return null;
         })}
       </div>

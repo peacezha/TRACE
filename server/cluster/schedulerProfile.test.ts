@@ -12,7 +12,7 @@ vi.mock('../paths', () => ({
 }));
 
 async function freshModule(): Promise<typeof import('./schedulerProfile')> {
-  state.tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'trace-sched-'));
+  state.tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'trace_lab-sched-'));
   vi.resetModules();
   return import('./schedulerProfile');
 }
@@ -186,5 +186,16 @@ describe('Donau（多瑙）探测与 prompt 注入', () => {
     expect(en).toContain('dkill');
     expect(en).toContain('dqueue');
     expect(en).toContain('search_skills');
+  });
+});
+
+describe('scheduler probe v4（多瑙环境初始化）', () => {
+  it('探测命令在 command -v 之前对 djob/dsub 做环境脚本与 module 初始化', async () => {
+    const mod = await import('./schedulerProfile');
+    const probe = mod.SCHEDULER_PROBE_COMMAND;
+    // 初始化必须出现在探测 if 链之前，否则 djob 在非交互 PATH 下永远落空
+    expect(probe.indexOf('profile.d/donau.sh')).toBeLessThan(probe.indexOf('echo SCHED:LSF'));
+    expect(probe).toContain('module load donau');
+    expect(mod.SCHEDULER_PROBE_VERSION).toBe(4);
   });
 });

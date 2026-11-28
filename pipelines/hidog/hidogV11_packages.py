@@ -285,6 +285,7 @@ def choose_parallelism(total_threads, preferred_task_threads=2):
 def load_barcodes(barcode_file):
     barcode_map = {}
     sample_names = []
+    seen_samples = set()
 
     with open(barcode_file, "r", encoding="utf-8") as f:
         for line_no, line in enumerate(f, start=1):
@@ -305,7 +306,11 @@ def load_barcodes(barcode_file):
                 raise ValueError(f"Duplicated barcode pair at line {line_no}: {bc1} {bc2}")
 
             barcode_map[key] = sample_name
-            sample_names.append(sample_name)
+            # Multiple barcode pairs may legitimately belong to one sample.
+            # Schedule and summarize that sample once, retaining every mapping.
+            if sample_name not in seen_samples:
+                seen_samples.add(sample_name)
+                sample_names.append(sample_name)
 
     return barcode_map, sample_names
 

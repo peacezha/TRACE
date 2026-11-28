@@ -1,3 +1,4 @@
+import { AGENT_PLAN_CHECKPOINT, findLatestAgentPlanCheckpoint, requestsLargeTask, upsertAgentPlanCheckpoint, serializeAgentPlanCheckpoint } from './shared/chatPlan';
 import './server/legacyBrandEnvironment';
 import express, { type Request, type Response } from 'express';
 import session from 'express-session';
@@ -32,6 +33,7 @@ import { formatLoginFailure } from './server/loginDiagnostics';
 import { verifySSHCredentials } from './server/sshAuthenticator';
 import { runAgent, type AgentCtx } from './server/ai/agentRunner';
 import { CommandApprovals } from './server/ai/commandApprovals';
+import { formatQuestionFields } from './shared/userQuestionMessage';
 import { UserQuestions } from './server/ai/userQuestions';
 import { PlanReviews, createPlanReviewId } from './server/ai/planReviews';
 import { SteerQueue } from './server/ai/steerQueue';
@@ -67,6 +69,7 @@ import { saveServerAiProfile, loadServerAiProfile } from './server/ai/serverAiPr
 import {
   loadOrRefreshSkillIndex,
   searchSkillIndex,
+  readSkillPage,
 } from './server/ai/skillIndex';
 import {
   getCachedClusterSkills,
@@ -112,8 +115,11 @@ import { getTransferCredentials, setTransferCredentials, totpNow } from './serve
 import { decryptSecret, encryptSecret } from './server/secretBox';
 import { selectDshEngine } from './server/dsh/engineRouter';
 import { runDshAgent } from './server/dsh/dshAgentRunner';
+import { runLangGraphAgent } from './server/ai/langgraphRunner';
+import { startKimiDeviceAuthorization, pollKimiToken, saveKimiOAuth, clearKimiOAuth, getValidKimiAccessToken } from './server/ai/kimiOAuth';
 import { registerBridgeRoutes } from './server/dsh/bridgeRoutes';
 import { registerWebApiRoutes } from './server/webapis/registerWebApiRoutes';
+import { registerMcpRoutes } from './server/mcp/registerMcpRoutes';
 import {
   initBridgeState,
   getBridgeToken,
@@ -140,7 +146,7 @@ import { installPublicFetch } from './server/publicWeb/egress';
 
 // ── Environment & constants ─────────────────────────────────────────
 
-const PORT = Number(process.env.PORT || 3003);
+const PORT = Number(process.env.PORT || 3017);
 const NODE_ENV = process.env.NODE_ENV || 'development';
 const DESKTOP_TOKEN = process.env.TRACE_DESKTOP_TOKEN;
 const SESSION_SECRET = process.env.SESSION_SECRET || 'trace-dev-secret-change-in-production';
@@ -486,7 +492,12 @@ const appendJobResumeConversation = async (
     }
     const record = await store.get(conversationId);
     if (!record) return false;
-    (record.messages as AIMessage[]).push(...(messages as AIMessage[]));
+    for (const message of messages as AIMessage[]) {
+      if (message.role === 'system' && message.content.startsWith(AGENT_PLAN_CHECKPOINT + ' ')) {
+        const plan = findLatestAgentPlanCheckpoint([message]);
+        if (plan) record.messages = upsertAgentPlanCheckpoint(record.messages as AIMessage[], plan);
+      } else (record.messages as AIMessage[]).push(message);
+    }
     await store.save(enrichConversation(record as ConversationRecord));
     return true;
   } catch (err) {
@@ -529,7 +540,7 @@ jobWatcher.configure({
         {
           dataRoot: DATA_ROOT,
           pluginSourceDir: appPath('vendor', 'dsh-plugin'),
-          skillDirs: [APP_SKILLS_DIR, USER_SKILLS_DIR, LSF_SKILLS_DIR, DONAU_SKILLS_DIR, path.join(APP_SKILLS_DIR, 'bio'), path.join(APP_SKILLS_DIR, 'hpc')],
+          skillDirs: [APP_SKILLS_DIR, USER_SKILLS_DIR, LSF_SKILLS_DIR, DONAU_SKILLS_DIR, path.join(APP_SKILLS_DIR, 'bio'), path.join(APP_SKILLS_DIR, 'hpc'), path.join(APP_SKILLS_DIR, 'scientific-agent-skills')],
           getBinding,
           markResumed,
           exec: (sid, cmd, timeout) => {
@@ -650,6 +661,16 @@ async function createSession(
     };
   }
 
+  let home: string;
+  try {
+    home = await cluster.getHomeDirectory();
+  } catch (error) {
+    cluster.close();
+    console.warn('[SSH] home lookup failed after authentication:', error instanceof Error ? error.message : 'unknown error');
+    return { success: false, code: 'REMOTE_HOME_UNAVAILABLE', error:
+      'SSH 认证已通过，但未能读取集群主目录。请稍后重试；如持续出现，请检查登录节点及主目录存储是否响应。' };
+  }
+
   // 多集群标签页：会话共存，仅在上限时淘汰最旧的会话。
   // 有活跃/暂停传输的会话不淘汰（jobWatcher 也同步不停）：淘汰会连 SSH 一起杀掉
   // 几个小时的大文件传输。全部会话都有传输时暂时突破上限，也不杀传输。
@@ -662,7 +683,6 @@ async function createSession(
     jobWatcher.stop(evictId);
   }
 
-  const home = await cluster.getHomeDirectory();
   const sessionId = createSessionId();
   sessions.set(sessionId, {
     id: sessionId,
@@ -810,7 +830,7 @@ async function handleLogin(
   if (result.success === false) {
     const status = result.code === 'HOST_FINGERPRINT_REQUIRED' ? 428
       : result.code === 'HOST_FINGERPRINT_MISMATCH' ? 409
-      : 401;
+      : result.code === 'REMOTE_HOME_UNAVAILABLE' ? 503 : 401;
     res.status(status).json(result);
     return;
   }
@@ -861,7 +881,7 @@ async function handleLogin(
   });
 }
 
-app.post('/api/login', async (req, res) => {
+app.post('/api/login', async (req, res, next) => {
   const { host, port, username, password, verificationCode, expectedFingerprint } = req.body || {};
   if (!host || !port || !username || !password) {
     res.status(400).json({ success: false, error: '缺少登录信息' });
@@ -878,10 +898,10 @@ app.post('/api/login', async (req, res) => {
     password,
     verificationCode: verificationCode || '',
     expectedFingerprint,
-  });
+  }).catch(next);
 });
 
-app.post('/api/desktop/connect', requireDesktopToken, async (req, res) => {
+app.post('/api/desktop/connect', requireDesktopToken, async (req, res, next) => {
   const { host, port, username, password, verificationCode, expectedFingerprint } = req.body || {};
   if (!host || !port || !username || !password) {
     res.status(400).json({ success: false, error: '缺少连接信息' });
@@ -894,7 +914,7 @@ app.post('/api/desktop/connect', requireDesktopToken, async (req, res) => {
     password,
     verificationCode: verificationCode || '',
     expectedFingerprint,
-  });
+  }).catch(next);
 });
 
 /** 手动重探调度器：集群后装了调度系统时用。清标签 → 重新探测 → 同步监控会话。 */
@@ -938,7 +958,12 @@ async function reconnectKnownSession(sessionId: string, active: ActiveSession): 
       const credentials = buildReconnectCredentials(active.credentials, inMemory, totpNow);
       await active.cluster.connect(credentials, async () => false);
       active.credentials = credentials;
-      active.home = await active.cluster.getHomeDirectory();
+      try {
+        active.home = await active.cluster.getHomeDirectory();
+      } catch (error) {
+        active.cluster.close();
+        throw new Error('SSH 已重新认证，但无法读取集群主目录。' + (error instanceof Error ? error.message : ''));
+      }
       // 调度器标签随会话恢复：命中磁盘缓存即可，不再发起 SSH 探测
       if (!active.cluster.scheduler) {
         try {
@@ -1116,6 +1141,7 @@ registerNotificationRoutes(app, (sessionId) => {
 // ── 公共生信数据资源（webapis）：目录 / 调用 / 健康检测，仅 loopback ──
 
 registerWebApiRoutes(app);
+registerMcpRoutes(app);
 
 // ── dsh 引擎桥接路由（dsh 插件经此回调集群执行能力，token 守卫）─────────
 
@@ -1208,12 +1234,21 @@ app.get('/api/skills/content', (req, res) => {
       indexPath: path.join(USER_SKILLS_DIR, '.skill-index.json'),
       clusterSkills,
     });
-    const skill = index.skills.find(item => item.filename === filename);
+    const skill = index.skills.find(item => item.filename === filename && (!req.query.source || item.source === req.query.source));
     if (!skill) {
       res.status(404).json({ success: false, error: '技能不存在或远程技能缓存尚未就绪' });
       return;
     }
-    res.json({ success: true, filename: skill.filename, content: skill.content });
+    if (req.query.offset !== undefined) {
+      const offset = Number(req.query.offset);
+      if (!Number.isSafeInteger(offset) || offset < 0 || offset > skill.content.length) {
+        res.status(400).json({ success: false, error: '技能阅读位置超出范围' });
+        return;
+      }
+      res.json({ success: true, ...readSkillPage(index, skill.source, skill.filename, offset) });
+      return;
+    }
+    res.json({ success: true, source: skill.source, filename: skill.filename, content: skill.content });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || String(err) });
   }
@@ -1226,11 +1261,11 @@ app.post('/api/skills', async (req, res) => {
       res.status(400).json({ success: false, error: '缺少 filename 或 content' });
       return;
     }
-    const ok = await installSkillFromSource(
+    await installSkillFromSource(
       { type: 'local', filename, content },
       { skillsDir: APP_SKILLS_DIR, lsfSkillDir: LSF_SKILLS_DIR, donauSkillDir: DONAU_SKILLS_DIR, userSkillsDir: USER_SKILLS_DIR },
     );
-    res.json({ success: ok });
+    res.json({ success: true });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || String(err) });
   }
@@ -1240,7 +1275,7 @@ app.get('/api/skills/search', async (req, res) => {
   try {
     const q = String(req.query.q || '');
     if (!q) {
-      res.json({ success: true, results: [] });
+      res.json({ success: true, results: [], skills: [] });
       return;
     }
     const index = await loadSkillIndexForRequest(req);
@@ -1249,7 +1284,8 @@ app.get('/api/skills/search', async (req, res) => {
       const excerpt = (m.excerpt || m.content || '').slice(0, 1500);
       return `- **${m.name || m.filename}**: ${m.description || ''}\n  \`\`\`\n${excerpt}\n  \`\`\``;
     });
-    res.json({ success: true, results });
+    const skills = matches.map(({ name, description, filename, source, category, size }) => ({ name, description, filename, source, category, size }));
+    res.json({ success: true, results, skills });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || String(err) });
   }
@@ -1326,6 +1362,7 @@ function enrichConversation(record: ConversationRecord): ConversationRecord {
     summary: enriched.summary,
     memory: enriched.memory,
     skillHints: enriched.skillHints,
+    structuredMemory: enriched.structuredMemory,
     updatedAt: Date.now(),
   };
 }
@@ -1585,7 +1622,9 @@ function getClusterSnapshotForAi(sessionId: string) {
 // 前端保存 AI 设置时同步到服务端共享配置（QQ 机器人等复用）
 app.post('/api/ai-profile', (req, res) => {
   try {
-    saveServerAiProfile(profileFromBody(req.body || {}));
+    if (!req.body?.initialize || !loadServerAiProfile()) {
+      saveServerAiProfile(profileFromBody(req.body || {}));
+    }
     res.json({ success: true });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || String(err) });
@@ -1670,8 +1709,6 @@ app.post('/api/ai/stream', async (req, res) => {
     res.status(400).json({ error: 'Missing API Key' });
     return;
   }
-  // 同步到服务端共享配置（QQ 机器人等复用同一份 AI 设置）
-  saveServerAiProfile(profile);
   // 长对话自动压缩的执行器：复用本次请求的供应商配置，仅在实际触发压缩时调用。
   const compactionSummarizer = createAiCompactionSummarizer(profile);
 
@@ -1819,15 +1856,38 @@ app.post('/api/ai/stream', async (req, res) => {
       const requestedConversationId = typeof req.body?.conversationId === 'string'
         ? req.body.conversationId
         : undefined;
+      let fullConversationMessages: AIMessage[] = rawMessages;
       let persistedConversationMemory = mergeConversationMemory({
         messages: rawMessages,
       } as ConversationWithMemory);
       if (requestedConversationId) {
-        const persisted = await (PUBLIC_WORKER ? conversationStoreFor(req)?.get(requestedConversationId) : localConversationStore.get(requestedConversationId));
+        const persistedStore = conversationStoreFor(req) ?? (PUBLIC_WORKER ? null : localConversationStore);
+        const persisted = persistedStore ? await persistedStore.get(requestedConversationId).catch(() => null) : null;
         if (persisted) {
+          const persistedMessages = messagesFromBody(persisted);
+          // Reconstruct complete history when the client sent a transport-window slice:
+          // align the first rawMessage inside persistedMessages so compaction sees a stable prefix
+          // while preserving any unsaved newest turns from rawMessages.
+          if (persistedMessages.length > 0 && rawMessages.length > 0) {
+            const head = rawMessages[0];
+            const anchorIndex = persistedMessages.findIndex(
+              m => m.role === head.role && (m.content === head.content || m.content.startsWith(head.content.slice(0, 120))),
+            );
+            if (anchorIndex > 0) {
+              fullConversationMessages = [...persistedMessages.slice(0, anchorIndex), ...rawMessages];
+            } else if (persistedMessages.length > rawMessages.length) {
+              const lastPersisted = persistedMessages[persistedMessages.length - 1];
+              const matchInRaw = rawMessages.findIndex(
+                m => m.role === lastPersisted.role && (m.content === lastPersisted.content || lastPersisted.content.startsWith(m.content.slice(0, 120))),
+              );
+              if (matchInRaw >= 0 && matchInRaw < rawMessages.length - 1) {
+                fullConversationMessages = [...persistedMessages, ...rawMessages.slice(matchInRaw + 1)];
+              }
+            }
+          }
           persistedConversationMemory = mergeConversationMemory({
             ...persisted,
-            messages: messagesFromBody(persisted),
+            messages: fullConversationMessages,
           } as ConversationWithMemory);
         }
       }
@@ -1873,7 +1933,7 @@ app.post('/api/ai/stream', async (req, res) => {
       }
       const contextMessages = workflowStartIndex >= 0
         ? rawMessages.slice(workflowStartIndex).slice(-16)
-        : rawMessages;
+        : fullConversationMessages;
     console.log(
       '[AI:%s] input messages=%d chars=%d',
       aiRequestId,
@@ -1886,7 +1946,12 @@ app.post('/api/ai/stream', async (req, res) => {
     // 事件经翻译层发出与内置引擎完全相同的 SSE 形状，前端无感知。
     // 引擎不可用（dsh 未安装/启动失败）时返回 'fallback'，落回内置引擎。
     let handledByDsh = false;
+    const previousAssistant = rawMessages.slice(0, -1).filter(m => m.role === 'assistant').at(-1);
+    const answeringQuestion = /^(?:【需要你确认】|\[Decision needed\])/.test(previousAssistant?.content.trim() || '');
+    const largeTask = requestsLargeTask(query) || (answeringQuestion && requestsLargeTask(rawMessages.filter(m => m.role === 'user').at(-2)?.content || ''));
     const dshDecision = selectDshEngine({
+      needsStructuredPlan: largeTask || Boolean(req.body?.resumePlan?.brief && req.body.resumePlan.status !== 'cancelled'
+        && Array.isArray(req.body.resumePlan.steps) && req.body.resumePlan.steps.some((step: any) => !['done', 'skipped'].includes(step?.status))),
       envEngine: IS_COMPETITION_EDITION || PUBLIC_WORKER ? 'legacy' : process.env.TRACE_AI_ENGINE,
       mode,
       hasWorkflowRunContext: Boolean(workflowRunContext),
@@ -1902,6 +1967,7 @@ app.post('/api/ai/stream', async (req, res) => {
       });
     }
     if (dshDecision.engine === 'dsh') {
+      activeRun.engine = 'dsh';
       console.log('[AI:%s] engine=dsh reason=%s', aiRequestId, dshDecision.reason);
       send({ type: 'status', phase: 'preparing', message: requestLocale === 'en-US' ? 'Connecting to the DSH engine…' : '正在接入 dsh 引擎…', requestId: aiRequestId });
       const dshConfirmIds = new Set<string>();
@@ -1912,6 +1978,30 @@ app.post('/api/ai/stream', async (req, res) => {
         console.warn('[AI:%s] workspace 无效已忽略: %s', aiRequestId, String(req.body.workspace).slice(0, 200));
       }
       try {
+        let dshRoutingGuide = '';
+        try {
+          const { buildSkillAndDataRoutingBlock } = await import('./server/ai/skillRouter');
+          const { loadWorkflows } = await import('./server/workflows/workflowStore');
+          const { buildMcpPromptSummary } = await import('./server/mcp/mcpRegistry');
+          const dshSkillIndex = loadOrRefreshSkillIndex({
+            skillsDir: APP_SKILLS_DIR,
+            lsfSkillDir: LSF_SKILLS_DIR,
+            donauSkillDir: DONAU_SKILLS_DIR,
+            userSkillsDir: USER_SKILLS_DIR,
+            indexPath: path.join(USER_SKILLS_DIR, '.skill-index.json'),
+            clusterSkills: sessionId ? getCachedClusterSkills(sessionId) : undefined,
+          });
+          const dshWorkflows = await loadWorkflows().catch(() => []);
+          const dshMcpSummary = (() => { try { return buildMcpPromptSummary(); } catch { return ''; } })();
+          dshRoutingGuide = buildSkillAndDataRoutingBlock({
+            query,
+            skillIndex: dshSkillIndex,
+            workflows: dshWorkflows,
+            masterRouterSkill: dshSkillIndex.skills.find(item => item.filename === 'trace-master-router'),
+            mcpSummary: dshMcpSummary,
+            locale: requestLocale,
+          });
+        } catch { /* 路由卡构建失败不阻塞 dsh 主流程 */ }
         const outcome = await runDshAgent({
           send: (evt: any) => {
             if (evt?.type === 'done' || evt?.type === 'error') terminalEvent = evt.type;
@@ -1926,6 +2016,7 @@ app.post('/api/ai/stream', async (req, res) => {
             baseUrl: profile.baseUrl,
           },
           userText: query,
+          routingGuide: dshRoutingGuide || undefined,
           summary: effectiveConversationSummary,
           recentMessages: rawMessages.slice(-12),
           locale: requestLocale,
@@ -1944,7 +2035,7 @@ app.post('/api/ai/stream', async (req, res) => {
           confirmationPolicy: req.body?.agentConfig?.confirmationPolicy,
           dataRoot: dataPath(''),
           pluginSourceDir: appPath('vendor', 'dsh-plugin'),
-          skillDirs: [APP_SKILLS_DIR, USER_SKILLS_DIR, LSF_SKILLS_DIR, DONAU_SKILLS_DIR, path.join(APP_SKILLS_DIR, 'bio'), path.join(APP_SKILLS_DIR, 'hpc')],
+          skillDirs: [APP_SKILLS_DIR, USER_SKILLS_DIR, LSF_SKILLS_DIR, DONAU_SKILLS_DIR, path.join(APP_SKILLS_DIR, 'bio'), path.join(APP_SKILLS_DIR, 'hpc'), path.join(APP_SKILLS_DIR, 'scientific-agent-skills')],
           onJobsSubmitted: jobIds => {
             if (sessionId) jobWatcher.trackJobs(sessionId, jobIds);
           },
@@ -1955,29 +2046,25 @@ app.post('/api/ai/stream', async (req, res) => {
               signal: requestAbort.signal, title: requestLocale === 'en-US' ? 'Agent requests permission to run a command' : 'Agent 请求执行命令' });
           },
           onQuestion: async ({ questions }) => {
-            const answers: Array<{ id: string; selected: string[]; custom?: string; intent?: 'clarification' }> = [];
-            for (const question of questions) {
-              const id = `question-${createSessionId()}`;
-              dshQuestionIds.add(id);
-              const labels = Array.isArray(question.options)
-                ? question.options.map(option => String(option?.label || '').trim()).filter(Boolean)
-                : [];
-              const prompt = [question.header, question.question, question.detail]
-                .map(value => typeof value === 'string' ? value.trim() : '')
-                .filter(Boolean)
-                .join('\n');
-              const answer = await pendingAiQuestions.request({ id, signal: requestAbort.signal, send, requestId: aiRequestId,
-                question: prompt || (requestLocale === 'en-US' ? 'Please provide the information required for this task.' : '请补充本次任务所需信息。'),
-                options: labels.map(label => ({ label, description: question.options?.find(option => option.label === label)?.description })),
-                multiSelect: question.multiSelect === true });
-              dshQuestionIds.delete(id);
-              if (answer === null) return null;
-              answers.push({
-                id: String(question.id || ''),
-                ...answer,
+            const id = `question-${createSessionId()}`;
+            dshQuestionIds.add(id);
+            const fields = questions.map((q, index) => ({
+              id: String(index + 1), header: q.header, question: q.question, detail: q.detail,
+              options: q.options || [], multiSelect: q.multiSelect === true,
+            }));
+            try {
+              const answer = await pendingAiQuestions.request({
+                id, signal: requestAbort.signal, send, requestId: aiRequestId,
+                question: formatQuestionFields(fields), options: [], questions: fields,
               });
+              if (!answer) return null;
+              return { answers: fields.map((field, index) => {
+                const choice = answer.answers?.find(item => item.id === field.id) ?? answer;
+                return { id: questions[index].id, selected: choice.selected, custom: choice.custom, intent: choice.intent };
+              }) };
+            } finally {
+              dshQuestionIds.delete(id);
             }
-            return { answers };
           },
         });
         handledByDsh = outcome === 'completed';
@@ -2131,7 +2218,7 @@ app.post('/api/ai/stream', async (req, res) => {
           requestPlanReviewIds.add(id);
           return pendingPlanReviews.request({
             id,
-            goal: plan.goal,
+            goal: plan.goal, brief: plan.brief, createdAt: plan.createdAt,
             steps: plan.steps.map(step => ({ title: step.title, verification: step.verification })),
             send,
             signal: requestAbort.signal,
@@ -2149,6 +2236,7 @@ app.post('/api/ai/stream', async (req, res) => {
         workspaces: agentWorkspaces,
         runtimeConfig: req.body.agentConfig,
         resumePlan: req.body.resumePlan,
+        largeTask,
         workflowRun: workflowRunContext,
         scheduler: s.cluster.scheduler,
         moduleAvailable: s.cluster.moduleAvailable,
@@ -2193,13 +2281,27 @@ app.post('/api/ai/stream', async (req, res) => {
 
       try {
         let providerResponded = false;
-        await runAgent(ctx, {
+        // LangGraph.js 引擎：仅普通对话的集群路径启用（正式流程/本地模式仍走原生引擎）。
+        const useLangGraph = req.body?.agentConfig?.engine === 'langgraph' && !workflowRunContext
+          && profile.provider !== 'kimi-oauth' && profile.provider !== 'gemini';
+        if (!useLangGraph && !workflowRunContext && req.body?.agentConfig?.engine === 'langgraph') {
+          send({ type: 'status', phase: 'preparing', message: requestLocale === 'en-US'
+            ? 'Using the built-in agent with the selected AI provider.'
+            : '当前 AI 服务商使用 TRACE 原生智能体。', requestId: aiRequestId });
+        }
+        if (useLangGraph) {
+          console.log('[AI:%s] engine=langgraph', aiRequestId);
+          send({ type: 'status', phase: 'preparing', message: requestLocale === 'en-US' ? 'Connecting to the LangGraph engine…' : '正在接入 LangGraph 引擎…', requestId: aiRequestId });
+        }
+        activeRun.engine = useLangGraph ? 'langgraph' : 'native';
+        const agentRunnerFn = useLangGraph ? runLangGraphAgent : runAgent;
+        await agentRunnerFn(ctx, {
           onText: (text) => send({ type: 'content', content: text }),
           onReason: (text) => send({ type: 'reasoning', content: text }),
           onToolCall: (name, args) => send({ type: 'tool_call', name, args }),
           onToolResult: (name, result) => send({ type: 'tool_result', name, result }),
           onStep: (step) => send({ type: 'step', step }),
-          onAsk: (question, options) => send({ type: 'ask', question, options }),
+          onAsk: (question, options, questions) => send({ type: 'ask', question, options, questions }),
           onPlan: (plan) => send({ type: 'plan', plan }),
           onPlanUpdate: (plan, stepId) => send({ type: 'plan_update', plan, stepId }),
           onSteer: (texts) => send({ type: 'steer_applied', texts, requestId: aiRequestId }),
@@ -2224,7 +2326,7 @@ app.post('/api/ai/stream', async (req, res) => {
           onDone: (text) => {
             drainSteers();
             terminalEvent = 'done';
-            send({ type: 'done', content: text, requestId: aiRequestId });
+            send({ type: 'done', content: text, requestId: aiRequestId, authoritative: true });
           },
           onErr: (error) => {
             drainSteers();
@@ -2256,7 +2358,7 @@ app.post('/api/ai/stream', async (req, res) => {
         console.warn('[AI:%s] workspace 无效已忽略: %s', aiRequestId, String(req.body.workspace).slice(0, 200));
       }
       const smartMessages = await buildSmartContext({
-        messages: [languageInstruction, ...rawMessages],
+        messages: [languageInstruction, ...fullConversationMessages],
         mode,
         userQuery: query,
         model: profile.model,
@@ -2290,7 +2392,7 @@ app.post('/api/ai/stream', async (req, res) => {
           localPlanReviewIds.add(id);
           return pendingPlanReviews.request({
             id,
-            goal: plan.goal,
+            goal: plan.goal, brief: plan.brief, createdAt: plan.createdAt,
             steps: plan.steps.map(step => ({ title: step.title, verification: step.verification })),
             send,
             signal: requestAbort.signal,
@@ -2304,6 +2406,7 @@ app.post('/api/ai/stream', async (req, res) => {
         userSkillsDir: USER_SKILLS_DIR,
         runtimeConfig: req.body.agentConfig,
         resumePlan: req.body.resumePlan,
+        largeTask,
         localOnly: true,
         workspace: localWorkspace,
         workspaces: localWorkspaces,
@@ -2318,7 +2421,7 @@ app.post('/api/ai/stream', async (req, res) => {
           onToolCall: (name, args) => send({ type: 'tool_call', name, args }),
           onToolResult: (name, result) => send({ type: 'tool_result', name, result }),
           onStep: (step) => send({ type: 'step', step }),
-          onAsk: (question, options) => send({ type: 'ask', question, options }),
+          onAsk: (question, options, questions) => send({ type: 'ask', question, options, questions }),
           onPlan: (plan) => send({ type: 'plan', plan }),
           onPlanUpdate: (plan, stepId) => send({ type: 'plan_update', plan, stepId }),
           onSteer: (texts) => send({ type: 'steer_applied', texts, requestId: aiRequestId }),
@@ -2331,7 +2434,7 @@ app.post('/api/ai/stream', async (req, res) => {
           onDone: (text) => {
             drainSteers();
             terminalEvent = 'done';
-            send({ type: 'done', content: text, requestId: aiRequestId });
+            send({ type: 'done', content: text, requestId: aiRequestId, authoritative: true });
           },
           onErr: (error) => {
             drainSteers();
@@ -2372,17 +2475,24 @@ app.post('/api/ai/stream', async (req, res) => {
       const text = activeRun.text.trim();
       const failure = [...activeRun.events].reverse().find(event => event.type === 'error');
       const failureText = String(failure?.error || (requestLocale === 'en-US' ? 'The background task was interrupted. Check existing jobs and outputs before resuming.' : '后台任务中断，请先检查现有作业与产物后再恢复。'));
+      const askQuestion = typeof activeRun.latestAsk?.question === 'string' ? activeRun.latestAsk.question.trim() : '';
       const content = terminalKind === 'done'
-        ? (text || (requestLocale === 'en-US' ? '(The background turn ended without text.)' : '(后台任务已结束，未产生文本)'))
+        ? (text || (askQuestion
+          ? (requestLocale === 'en-US' ? `[Decision needed]\n${askQuestion}` : `【需要你确认】\n${askQuestion}`)
+          : (requestLocale === 'en-US' ? '(The background turn ended without text.)' : '(后台任务已结束，未产生文本)')))
         : `${text ? `${text}\n\n` : ''}${failureText}`;
-      // 轮末未消费的插话按用户消息存档，排在最终答复之前，下一轮模型能看到它们。
-      void appendJobResumeConversation(runConversationId, [
+      // Await persistence BEFORE emitting ai:resumed so returning clients never fetch stale history.
+      await appendJobResumeConversation(runConversationId, [
+        ...(activeRun.latestPlan ? [{ role: 'system', content: serializeAgentPlanCheckpoint(activeRun.latestPlan.plan) }] : []),
         ...unconsumedSteers.map(steerText => ({ role: 'user', content: steerText })),
         { role: 'assistant', content },
-      ], activeRun.sessionId);
+      ], activeRun.sessionId).catch(err => {
+        console.warn('[AI:%s] failed to persist detached run: %s', aiRequestId, err instanceof Error ? err.message : String(err));
+      });
       const sid = activeRun.sessionId || 'local-workbench';
       io.to(workflowRunRoom(sid)).emit('ai:resumed', {
         type: 'ai:resumed',
+        eventId: aiRequestId,
         conversationId: runConversationId,
         preview: content.slice(0, 200),
       });
@@ -2466,6 +2576,64 @@ app.get('/api/ai/stream/attach', (req, res) => {
   }, 500);
 });
 
+// The desktop service owns one Kimi login. Return its status without exposing credentials.
+let kimiOAuthFlow: { deviceCode: string; expiresAt: number; polling: boolean } | undefined;
+let kimiOAuthGeneration = 0;
+
+app.post('/api/ai/kimi-oauth/start', async (_req, res) => {
+  const generation = ++kimiOAuthGeneration;
+  kimiOAuthFlow = undefined;
+  try {
+    const auth = await startKimiDeviceAuthorization();
+    if (generation !== kimiOAuthGeneration) {
+      return res.status(409).json({ success: false, error: '授权已取消，请重新登录' });
+    }
+    kimiOAuthFlow = { deviceCode: auth.deviceCode, expiresAt: Date.now() + auth.expiresInSeconds * 1000, polling: false };
+    res.json({ success: true, ...auth });
+  } catch (err: any) {
+    res.status(502).json({ success: false, error: err?.message || '无法发起 Kimi 登录' });
+  }
+});
+
+app.get('/api/ai/kimi-oauth/status', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const deviceCode = String(req.query.deviceCode || '');
+  if (!deviceCode) {
+    return res.json({ success: true, status: await getValidKimiAccessToken() ? 'authorized' : 'signed_out' });
+  }
+  const flow = kimiOAuthFlow;
+  if (!flow || flow.deviceCode !== deviceCode || flow.expiresAt <= Date.now()) {
+    return res.status(404).json({ success: false, status: 'unknown_flow', error: '授权会话不存在或已过期，请重新登录' });
+  }
+  if (flow.polling) return res.json({ success: true, status: 'pending' });
+  flow.polling = true;
+  try {
+    const result = await pollKimiToken(deviceCode);
+    if (kimiOAuthFlow !== flow) return res.status(409).json({ status: 'error', error: '授权已取消，请重新登录' });
+    if ('pending' in result) return res.json({ success: true, status: 'pending', retryAfterSeconds: result.retryAfterSeconds });
+    await saveKimiOAuth(result);
+    if (kimiOAuthFlow !== flow) return res.status(409).json({ status: 'error', error: '授权已取消，请重新登录' });
+    kimiOAuthFlow = undefined;
+    return res.json({ success: true, status: 'authorized' });
+  } catch (err: any) {
+    if (kimiOAuthFlow === flow) kimiOAuthFlow = undefined;
+    return res.json({ success: false, status: 'error', error: err?.message || 'Kimi 授权失败' });
+  } finally {
+    flow.polling = false;
+  }
+});
+
+app.post('/api/ai/kimi-oauth/logout', async (_req, res) => {
+  kimiOAuthGeneration++;
+  kimiOAuthFlow = undefined;
+  try {
+    await clearKimiOAuth();
+    res.json({ success: true });
+  } catch {
+    res.status(500).json({ success: false, error: '无法清除本地 Kimi 登录，请重试' });
+  }
+});
+
 app.post('/api/ai/confirm', (req, res) => {
   const id = String(req.body?.id || '');
   if (!id || typeof req.body?.approved !== 'boolean') {
@@ -2495,8 +2663,8 @@ app.post('/api/ai/plan-review', (req, res) => {
     res.status(400).json({ success: false, error: 'invalid_plan_review_response' });
     return;
   }
-  const receipt = pendingPlanReviews.respond(id, { action, steps: req.body?.steps });
-  res.status(receipt.success ? 200 : receipt.error === 'invalid_plan_review_steps' ? 400 : 409).json(receipt);
+  const receipt = pendingPlanReviews.respond(id, { action, steps: req.body?.steps, brief: req.body?.brief });
+  res.status(receipt.success ? 200 : (receipt.error === 'invalid_plan_review_steps' || receipt.error === 'invalid_plan_brief') ? 400 : 409).json(receipt);
 });
 
 // 中途插话：AI 运行中用户发来的新指令。挂起的反问优先把插话当回答消化；
@@ -2516,6 +2684,15 @@ app.post('/api/ai/steer', (req, res) => {
   const questionReceipt = pendingAiQuestions.respondForRequest(requestId, text);
   if (questionReceipt.success) {
     res.json({ success: true, delivered: 'question' });
+    return;
+  }
+  // Reject steering cleanly when the active engine doesn't consume steerQueue (dsh/langgraph)
+  // or when waiting on a plan review/confirmation modal, so the client can fall back instead of dropping text.
+  const hasBlockingInteraction = [...run.pendingInteractions.values()].some(
+    evt => evt.type === 'plan_review' || evt.type === 'confirm',
+  );
+  if (run.engine === 'dsh' || run.engine === 'langgraph' || hasBlockingInteraction) {
+    res.status(409).json({ success: false, error: '当前阶段暂不支持中途插话' });
     return;
   }
   const position = steerQueue.enqueue(requestId, text);
@@ -2903,6 +3080,25 @@ function launchQQBot(): boolean {
   qqBotInstance.start().catch(err => console.error('[QQBot] 启动失败:', err?.message || err));
   return true;
 }
+
+// 防御 undici 在远端异常关闭 TLS/HTTP 连接时于 Parser.finish 抛出非致命 AssertionError，
+// 避免单个外部生信 API 断连拖垮整个本地桌面后端服务。
+process.on('uncaughtException', err => {
+  const stack = err?.stack || '';
+  const code = (err as NodeJS.ErrnoException)?.code || '';
+  const isUndiciSocketFinishBug =
+    code === 'ERR_ASSERTION'
+    && (stack.includes('Parser.finish') || stack.includes('onHttpSocketEnd'));
+  const isTransientSocketErr =
+    (code === 'ECONNRESET' || code === 'EPIPE' || code === 'ETIMEDOUT')
+    && (stack.includes('TLSSocket') || stack.includes('Socket'));
+  if (isUndiciSocketFinishBug || isTransientSocketErr) {
+    console.warn(`[TRACE] Ignored non-fatal upstream HTTP socket error (${code}): ${err.message}`);
+    return;
+  }
+  console.error('[TRACE] Fatal uncaughtException:', err);
+  process.exit(1);
+});
 
 httpServer.listen(PORT, webAccessConfig.host, () => {
   console.log(`[TRACE] Server listening on http://${webAccessConfig.host}:${PORT}`);

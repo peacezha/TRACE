@@ -1,9 +1,9 @@
 // 侧边网页栏：AI 答复里的 http(s) 链接用 <webview> 内嵌；集群远程 HTML
 // （report.html 等）经专用流式接口取回后用沙箱 iframe 渲染。
 // 支持多标签：新页面追加为标签，内容常驻（切换不重载），全部关闭后面板隐藏。
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { ExternalLink, FileCode2, Globe, GripVertical, Loader2, Maximize2, Minimize2, PanelRightClose, RefreshCw, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, ExternalLink, FileCode2, Globe, GripVertical, Loader2, Maximize2, Minimize2, PanelRightClose, RefreshCw, X } from 'lucide-react';
 import { webPanelTabKey } from '../services/webPanelTabs';
 import HtmlReportFrame from './rich-content/HtmlReportFrame';
 
@@ -58,11 +58,11 @@ export default function WebPanelDrawer({ panels, activeIndex, onSelectTab, onClo
   }, []);
   const [panelWidth, setPanelWidth] = useState(() => {
     // Classic layout starts at v0.4.39's 600px; do not inherit the redesigned width.
-    const stored = Number(window.localStorage.getItem('trace_web_panel_width_classic'));
+    const stored = Number(window.localStorage.getItem('trace_lab_web_panel_width_classic'));
     return Number.isFinite(stored) && stored >= 440 ? stored : 600;
   });
   useEffect(() => {
-    window.localStorage.setItem('trace_web_panel_width_classic', String(Math.round(panelWidth)));
+    window.localStorage.setItem('trace_lab_web_panel_width_classic', String(Math.round(panelWidth)));
   }, [panelWidth]);
 
   const beginResize = (event: ReactPointerEvent<HTMLButtonElement>) => {
@@ -239,60 +239,202 @@ function WebViewContent({ url }: { url: string }) {
 /** Browsers have no Electron webview. Some sites forbid frames; keep an explicit external-open fallback. */
 function BrowserWebContent({ url }: { url: string }) {
   const [revision, setRevision] = useState(0);
+  const [currentUrl, setCurrentUrl] = useState(url);
+  const [addressInput, setAddressInput] = useState(url);
+
+  useEffect(() => {
+    setCurrentUrl(url);
+    setAddressInput(url);
+  }, [url]);
+
+  const navigate = (e: FormEvent) => {
+    e.preventDefault();
+    const raw = addressInput.trim();
+    if (!raw) return;
+    const normalized = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+    setCurrentUrl(normalized);
+    setAddressInput(normalized);
+    setRevision(v => v + 1);
+  };
+
   return <div className="flex-1 min-h-0 flex flex-col bg-white">
+    <form onSubmit={navigate} className="flex items-center gap-1.5 px-2.5 py-1.5 bg-scholar-950 border-b border-scholar-700 text-[11px] text-scholar-300">
+      <button type="button" className="btn-icon !w-6 !h-6" title="重新加载" onClick={() => setRevision(value => value + 1)}>
+        <RefreshCw className="w-3 h-3" />
+      </button>
+      <input
+        value={addressInput}
+        onChange={e => setAddressInput(e.target.value)}
+        aria-label="网址"
+        className="flex-1 min-w-0 rounded border border-scholar-700 bg-scholar-900 px-2 py-0.5 font-mono text-[11px] text-scholar-100 focus:outline-none focus:ring-1 focus:ring-accent/50"
+      />
+      <a href={currentUrl} target="_blank" rel="noopener noreferrer" className="shrink-0 text-[11px] text-accent hover:underline">新标签页打开</a>
+    </form>
     <div className="flex items-center justify-between gap-2 px-3 py-1 bg-scholar-900 text-[10px] text-scholar-500">
-      <span>部分网站禁止内嵌显示；空白时请在新标签页打开。</span>
-      <div className="flex gap-3 shrink-0">
-        <button type="button" className="text-accent hover:underline" onClick={() => setRevision(value => value + 1)}>重新加载</button>
-        <a href={url} target="_blank" rel="noopener noreferrer" className="text-accent hover:underline">新标签页打开</a>
-      </div>
+      <span>部分网站禁止内嵌显示；空白时请在新标签页打开，或使用桌面端内置浏览器。</span>
+      <button type="button" className="text-accent hover:underline shrink-0" onClick={() => setRevision(value => value + 1)}>重新加载</button>
     </div>
-    <iframe key={revision} title="网页浏览" src={url} sandbox="allow-scripts allow-forms allow-popups" referrerPolicy="no-referrer" className="flex-1 min-h-0 w-full border-0" data-testid="webpanel-browser-iframe" />
+    <iframe
+      key={`${currentUrl}-${revision}`}
+      title="网页浏览"
+      src={currentUrl}
+      sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads"
+      referrerPolicy="no-referrer"
+      className="flex-1 min-h-0 w-full border-0"
+      data-testid="webpanel-browser-iframe"
+    />
   </div>;
+}
+
+interface ElectronWebviewElement extends HTMLElement {
+  addEventListener: (type: string, listener: (event: any) => void) => void;
+  removeEventListener: (type: string, listener: (event: any) => void) => void;
+  reload?: () => void;
+  goBack?: () => void;
+  goForward?: () => void;
+  canGoBack?: () => boolean;
+  canGoForward?: () => boolean;
+  loadURL?: (url: string) => void;
+  getURL?: () => string;
 }
 
 function DesktopWebViewContent({ url }: { url: string }) {
   const webviewRef = useRef<HTMLElement | null>(null);
   const [state, setState] = useState<LoadState>('loading');
+  const [errorDetail, setErrorDetail] = useState('');
+  const [addressInput, setAddressInput] = useState(url);
+  const [canBack, setCanBack] = useState(false);
+  const [canForward, setCanForward] = useState(false);
 
   useEffect(() => {
-    const view = webviewRef.current as (HTMLElement & { addEventListener?: (t: string, l: () => void) => void; removeEventListener?: (t: string, l: () => void) => void }) | null;
+    setAddressInput(url);
+    setState('loading');
+    setErrorDetail('');
+  }, [url]);
+
+  useEffect(() => {
+    const view = webviewRef.current as ElectronWebviewElement | null;
     if (!view || typeof view.addEventListener !== 'function') return undefined;
-    const onReady = () => setState('ready');
-    const onFail = () => setState('error');
+    const syncNav = () => {
+      try {
+        setCanBack(Boolean(view.canGoBack?.()));
+        setCanForward(Boolean(view.canGoForward?.()));
+        const current = view.getURL?.();
+        if (current) setAddressInput(current);
+      } catch { /* ignore */ }
+    };
+    const onStartLoading = () => {
+      setState('loading');
+      setErrorDetail('');
+    };
+    const onReady = () => {
+      setState('ready');
+      syncNav();
+    };
+    const onNavigate = (event: { url?: string }) => {
+      if (event?.url) setAddressInput(event.url);
+      syncNav();
+    };
+    // 关键修复：只对主框架错误置 error；忽略子资源/广告/追踪脚本失败以及正常跳转触发的 ERR_ABORTED (-3)
+    const onFail = (event: { isMainFrame?: boolean; errorCode?: number; errorDescription?: string; validatedURL?: string }) => {
+      if (event?.isMainFrame === false) return;
+      if (event?.errorCode === -3) return;
+      setErrorDetail(event?.errorDescription ? `${event.errorDescription} (${event.errorCode ?? ''})` : '');
+      setState('error');
+    };
+    view.addEventListener('did-start-loading', onStartLoading);
     view.addEventListener('dom-ready', onReady);
+    view.addEventListener('did-stop-loading', onReady);
+    view.addEventListener('did-navigate', onNavigate);
+    view.addEventListener('did-navigate-in-page', onNavigate);
     view.addEventListener('did-fail-load', onFail);
     return () => {
+      view.removeEventListener?.('did-start-loading', onStartLoading);
       view.removeEventListener?.('dom-ready', onReady);
+      view.removeEventListener?.('did-stop-loading', onReady);
+      view.removeEventListener?.('did-navigate', onNavigate);
+      view.removeEventListener?.('did-navigate-in-page', onNavigate);
       view.removeEventListener?.('did-fail-load', onFail);
     };
   }, [url]);
 
   const handleRetry = () => {
     setState('loading');
-    const view = webviewRef.current as (HTMLElement & { reload?: () => void }) | null;
+    setErrorDetail('');
+    const view = webviewRef.current as ElectronWebviewElement | null;
     if (view?.reload) view.reload();
     else setState('ready');
   };
 
+  const handleNavigateSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const raw = addressInput.trim();
+    if (!raw) return;
+    const normalized = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+    setAddressInput(normalized);
+    setState('loading');
+    const view = webviewRef.current as ElectronWebviewElement | null;
+    if (view?.loadURL) view.loadURL(normalized);
+  };
+
   return (
-    <div className="flex-1 min-h-0 relative bg-white">
-      {state === 'loading' && (
-        <div className="absolute inset-0 z-10 flex items-center justify-center bg-scholar-900 text-scholar-400">
-          <Loader2 className="w-5 h-5 animate-spin" />
-        </div>
-      )}
-      {state === 'error' && <LoadError onRetry={handleRetry} />}
-      <webview
-        ref={webviewRef}
-        src={url}
-        partition="trace-webpanel"
-        // Electron 只需属性存在即允许弹窗（弹窗再由主进程转系统浏览器）；
-        // 写字符串形式避免 React 对非布尔属性传 true 的开发告警
-        {...{ allowpopups: 'true' as unknown as boolean }}
-        className={`h-full w-full border-0 ${state === 'error' ? 'invisible' : ''}`}
-        data-testid="webpanel-webview"
-      />
+    <div className="flex-1 min-h-0 flex flex-col bg-white">
+      <form
+        onSubmit={handleNavigateSubmit}
+        className="flex items-center gap-1 px-2 py-1.5 bg-scholar-950 border-b border-scholar-700 shrink-0"
+      >
+        <button
+          type="button"
+          disabled={!canBack}
+          onClick={() => (webviewRef.current as ElectronWebviewElement | null)?.goBack?.()}
+          className="btn-icon !w-6 !h-6 disabled:opacity-35"
+          title="后退"
+          aria-label="后退"
+        >
+          <ArrowLeft className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          disabled={!canForward}
+          onClick={() => (webviewRef.current as ElectronWebviewElement | null)?.goForward?.()}
+          className="btn-icon !w-6 !h-6 disabled:opacity-35"
+          title="前进"
+          aria-label="前进"
+        >
+          <ArrowRight className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={handleRetry}
+          className="btn-icon !w-6 !h-6"
+          title="刷新网页"
+          aria-label="刷新网页"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${state === 'loading' ? 'animate-spin text-accent' : ''}`} />
+        </button>
+        <input
+          value={addressInput}
+          onChange={e => setAddressInput(e.target.value)}
+          aria-label="网页地址栏"
+          className="flex-1 min-w-0 rounded border border-scholar-700 bg-scholar-900 px-2 py-0.5 font-mono text-[11px] text-scholar-100 focus:outline-none focus:ring-1 focus:ring-accent/50"
+        />
+      </form>
+      <div className="flex-1 min-h-0 relative bg-white">
+        {state === 'loading' && (
+          <div className="pointer-events-none absolute right-3 top-3 z-10 flex items-center gap-1.5 rounded-full border border-scholar-700 bg-scholar-900/90 px-2.5 py-1 text-[11px] text-scholar-300 shadow">
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-accent" /> 加载中…
+          </div>
+        )}
+        {state === 'error' && <LoadError detail={errorDetail} onRetry={handleRetry} />}
+        <webview
+          ref={webviewRef}
+          src={url}
+          partition="trace_lab-webpanel"
+          {...{ allowpopups: 'true' as unknown as boolean }}
+          className={`h-full w-full border-0 ${state === 'error' ? 'invisible' : ''}`}
+          data-testid="webpanel-webview"
+        />
+      </div>
     </div>
   );
 }

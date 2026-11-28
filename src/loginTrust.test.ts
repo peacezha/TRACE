@@ -4,6 +4,7 @@ import {
   getStoredFingerprint,
   loginWithFingerprintConfirmation,
   storeTrustedFingerprint,
+  requestClusterLogin,
   type LoginCredentials,
 } from './loginTrust';
 
@@ -57,5 +58,19 @@ describe('loginWithFingerprintConfirmation', () => {
 
     expect(getStoredFingerprint(keyCredentials)).toBe('SHA256:new-host');
     expect(getStoredFingerprint({ ...keyCredentials, username: 'other' })).toBe('');
+  });
+});
+
+describe('login diagnostics', () => {
+  it('keeps the cluster initialization error separate from an unreachable Lab service', async () => {
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ success: false, code: 'REMOTE_HOME_UNAVAILABLE', error: '集群主目录无响应' }), { status: 503 }))
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(new Response('<html>Bad gateway</html>', { status: 502 })));
+    try {
+      expect((await requestClusterLogin(credentials)).data.code).toBe('REMOTE_HOME_UNAVAILABLE');
+      await expect(requestClusterLogin(credentials)).rejects.toThrow('无法联系 TRACE Lab 后台');
+      await expect(requestClusterLogin(credentials)).rejects.toThrow('HTTP 502');
+    } finally { vi.unstubAllGlobals(); }
   });
 });

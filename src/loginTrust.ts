@@ -23,12 +23,31 @@ export interface LoginResponse {
   trustedFingerprint?: string;
 }
 
+export async function requestClusterLogin(credentials: LoginCredentials): Promise<LoginResponse> {
+  let response: Response;
+  try {
+    response = await fetch('/api/login', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(credentials),
+    });
+  } catch {
+    throw new Error('无法联系 TRACE Lab 后台。桌面版请重新打开应用后再连接，网页版请检查服务是否在线。');
+  }
+  let data: LoginResponse['data'];
+  try {
+    data = await response.json();
+    if (!data || typeof data.success !== 'boolean' || (data.success && !data.sessionId)) throw new Error();
+  } catch {
+    throw new Error(`TRACE Lab 后台返回了无法识别的登录响应（HTTP ${response.status}）。请检查后台服务状态。`);
+  }
+  return { ok: response.ok, data };
+}
+
 interface LoginTrustOptions {
   request: (credentials: LoginCredentials) => Promise<LoginResponse>;
   confirmFingerprint: (fingerprint: string) => boolean | Promise<boolean>;
 }
 
-const TRUSTED_FINGERPRINT_PREFIX = 'trace_trusted_host_fingerprint:';
+const TRUSTED_FINGERPRINT_PREFIX = 'trace_lab_trusted_host_fingerprint:';
 
 function fingerprintStorageKey(credentials: Pick<LoginCredentials, 'host' | 'port' | 'username'>): string {
   return TRUSTED_FINGERPRINT_PREFIX + [

@@ -8,6 +8,7 @@ export function publicRouteAllowed(url: string): boolean {
   try { pathname = decodeURIComponent(new URL(url, 'http://localhost').pathname).toLowerCase(); }
   catch { return false; }
   return !/^\/api\/(?:local(?:\/|$)|local-files(?:\/|$)|desktop(?:\/|$)|bridge(?:\/|$)|qqbot(?:\/|$)|transfers(?:\/|$)|transfer-credentials(?:\/|$))/.test(pathname)
+    && !/^\/api\/ai\/kimi-oauth(?:\/|$)/.test(pathname)
     && !/\/conversations\/[^/]+\/(?:import|sync)$/.test(pathname);
 }
 

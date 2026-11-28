@@ -133,7 +133,7 @@ export interface WorkflowPaperImport {
 }
 
 export interface WorkflowProvenance {
-  provider?: 'bioskills' | 'encode-dcc' | 'encode-partner' | 'trace' | 'trace-native';
+  provider?: 'bioskills' | 'encode-dcc' | 'encode-partner' | 'trace' | 'trace_lab-native';
   sourcePath?: string;
   sourceName?: string;
   sourceDigest?: string;

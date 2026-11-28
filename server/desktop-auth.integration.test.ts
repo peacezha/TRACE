@@ -30,7 +30,7 @@ async function reservePort(): Promise<number> {
 }
 
 beforeAll(async () => {
-  dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'trace-desktop-auth-'));
+  dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'trace_lab-desktop-auth-'));
   base = `http://127.0.0.1:${await reservePort()}`;
   child = spawn(process.execPath, [path.join(appRoot, 'node_modules', 'tsx', 'dist', 'cli.mjs'), 'server.ts'], {
     cwd: appRoot,

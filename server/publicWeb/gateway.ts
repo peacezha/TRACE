@@ -21,7 +21,7 @@ export interface GatewayOptions {
 
 export async function spawnPrivateWorker(root: string, identity: string, host: string, address: string): Promise<PrivateWorker> {
   const temporaryBase = process.env.TRACE_RUNTIME_TMPDIR || (process.platform === 'linux' && fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir());
-  const directory = fs.mkdtempSync(path.join(temporaryBase, 'trace-public-'));
+  const directory = fs.mkdtempSync(path.join(temporaryBase, 'trace_lab-public-'));
   fs.chmodSync(directory, 0o700);
   const token = crypto.randomBytes(32).toString('hex');
   const child = fork(path.join(root, 'dist-electron/server.cjs'), [], {
@@ -81,7 +81,7 @@ export function createPublicGateway(options: GatewayOptions) {
   const app = express();
   if (process.env.TRACE_TRUST_PROXY === '1') app.set('trust proxy', 1);
   const server = http.createServer(app);
-  const cookieName = origin.protocol === 'https:' ? '__Host-trace-public' : 'trace-public';
+  const cookieName = origin.protocol === 'https:' ? '__Host-trace-public' : 'trace_lab-public';
   const originAllowed = (header?: string) => !header || header === origin.origin;
   const cookies = (req: http.IncomingMessage) => req.headers.cookie?.split(';').map(s => s.trim()).find(s => s.startsWith(cookieName + '='))?.slice(cookieName.length + 1);
   const visitorFor = (req: http.IncomingMessage) => {
@@ -226,7 +226,7 @@ export function createPublicGateway(options: GatewayOptions) {
     if (!access || access.expires < Date.now() || access.visitor.workers.get(access.worker.sessionId!) !== access.worker) return res.sendStatus(401);
     const relative = String(req.params[0] || '');
     const segments = relative.replace(/\\/g, '/').split('/');
-    if (segments.some(part => part.startsWith('.') || ['trace_web', 'trace_conversations', 'trace_skills'].includes(part))) return res.sendStatus(403);
+    if (segments.some(part => part.startsWith('.') || ['trace_lab_web', 'trace_lab_conversations', 'trace_lab_skills'].includes(part))) return res.sendStatus(403);
     req.originalUrl = `/api/files/html-assets/${access.worker.sessionId}/${access.rootToken}/${relative.split('/').map(encodeURIComponent).join('/')}`;
     proxy(req, res, access.worker);
   });

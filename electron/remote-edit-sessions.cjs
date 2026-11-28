@@ -213,8 +213,9 @@ function createRemoteEditSessionManager({
     if (!Array.isArray(restored)) throw new Error('remote edit session state must be an array');
     for (const candidate of restored) {
       if (!candidate?.id || !candidate?.profileId || !candidate?.remotePath || !candidate?.localPath) continue;
-      // 已同步且无未上传修改的会话无需恢复——避免历史会话无限堆积
-      if (candidate.state === 'synced' && !candidate.dirty) continue;
+      // 已同步且无未上传修改的会话无需恢复；下载中/打开中且无本地修改的会话也直接清理，
+      // 避免重启后弹出莫名其妙的“打开失败 / 正在打开”红色误报横幅
+      if ((candidate.state === 'synced' || candidate.state === 'downloading' || candidate.state === 'opening') && !candidate.dirty) continue;
       const resolvedLocalPath = path.resolve(candidate.localPath);
       const relative = path.relative(sessionsRoot, resolvedLocalPath);
       if (relative.startsWith('..') || path.isAbsolute(relative)) continue;

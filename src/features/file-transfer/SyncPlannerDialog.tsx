@@ -1,285 +1,110 @@
-import { useState, useCallback } from 'react';
-import {
-  X,
-  Loader2,
-  ArrowUp,
-  ArrowDown,
-  Trash2,
-  SkipForward,
-  AlertTriangle,
-  GitCompareArrows,
-} from 'lucide-react';
-import type { FileEntry, FileSide } from '@/shared/fileTransfer';
-import { buildSyncPlan, type SyncAction, type SyncPlan } from './syncPlanUtils';
+import { useMemo, useState } from 'react';
+import { GitCompareArrows, X } from 'lucide-react';
+import type { FileEntry } from '@/shared/fileTransfer';
+import { buildMissingFilePlan } from './syncPlanUtils';
 
-export interface SyncPlannerDialogProps {
+interface SyncPlannerDialogProps {
   open: boolean;
   onClose: () => void;
-  onApply: (actions: SyncAction[]) => void;
-  sourceEntries: FileEntry[];
-  targetEntries: FileEntry[];
-  sourceLabel?: string;
-  targetLabel?: string;
-  sourceSide?: FileSide;
+  onApply: (paths: string[], reverse: boolean) => Promise<void>;
+  leftEntries: FileEntry[];
+  rightEntries: FileEntry[];
+  leftLabel: string;
+  rightLabel: string;
+  leftIsLocal: boolean;
+  rightIsLocal: boolean;
 }
 
-const ACTION_LABELS: Record<string, { label: string; icon: React.ReactNode; color: string }> = {
-  upload: { label: '上传', icon: <ArrowUp size={14} />, color: 'text-yellow-600' },
-  download: { label: '下载', icon: <ArrowDown size={14} />, color: 'text-blue-600' },
-  delete: { label: '删除', icon: <Trash2 size={14} />, color: 'text-red-600' },
-  conflict: { label: '冲突', icon: <AlertTriangle size={14} />, color: 'text-orange-600' },
-  skip: { label: '跳过', icon: <SkipForward size={14} />, color: 'text-scholar-500' },
-};
-
-const ACTION_COLORS: Record<string, string> = {
-  upload: 'var(--color-status-ok, #4ade80)',
-  download: 'var(--color-status-info, #60a5fa)',
-  delete: 'var(--color-status-error, #f87171)',
-  conflict: 'var(--color-status-warn, #fbbf24)',
-  skip: 'var(--color-scholar-500, #6b7894)',
-};
-
 export default function SyncPlannerDialog({
-  open,
-  onClose,
-  onApply,
-  sourceEntries,
-  targetEntries,
-  sourceLabel = '源目录',
-  targetLabel = '目标目录',
+  open, onClose, onApply, leftEntries, rightEntries, leftLabel, rightLabel, leftIsLocal, rightIsLocal,
 }: SyncPlannerDialogProps) {
-  const [plan, setPlan] = useState<SyncPlan | null>(null);
-  const [deleteExtraneous, setDeleteExtraneous] = useState(false);
-  const [comparing, setComparing] = useState(false);
-  const [showConfirm, setShowConfirm] = useState(false);
+  const [reverse, setReverse] = useState(false);
+  const [excluded, setExcluded] = useState<Set<string>>(new Set());
+  const [applying, setApplying] = useState(false);
+  const [error, setError] = useState('');
+  const plan = useMemo(() => buildMissingFilePlan(
+    reverse ? rightEntries : leftEntries,
+    reverse ? leftEntries : rightEntries,
+    reverse ? leftIsLocal : rightIsLocal,
+  ), [leftEntries, rightEntries, reverse, leftIsLocal, rightIsLocal]);
+  const selected = plan.files.filter(file => !excluded.has(file.path));
 
-  const handleCompare = useCallback(() => {
-    setComparing(true);
-    setTimeout(() => {
-      const result = buildSyncPlan(sourceEntries, targetEntries, { deleteExtraneous });
-      setPlan(result);
-      setComparing(false);
-    }, 0);
-  }, [sourceEntries, targetEntries, deleteExtraneous]);
-
-  const handleApply = useCallback(() => {
-    if (!plan) return;
-
-    if (plan.summary.delete > 0) {
-      setShowConfirm(true);
-    } else {
-      onApply(plan.actions);
+  const apply = async () => {
+    if (applying || selected.length === 0) return;
+    setApplying(true);
+    setError('');
+    try {
+      await onApply(selected.map(file => file.path), reverse);
       onClose();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '添加到队列失败');
+    } finally {
+      setApplying(false);
     }
-  }, [plan, onApply, onClose]);
-
-  const handleConfirmApply = useCallback(() => {
-    if (!plan) return;
-    onApply(plan.actions);
-    setShowConfirm(false);
-    onClose();
-  }, [plan, onApply, onClose]);
-
-  const handleCloseConfirm = useCallback(() => {
-    setShowConfirm(false);
-  }, []);
+  };
+  const close = () => { if (!applying) onClose(); };
 
   if (!open) return null;
-
   return (
-    <>
-      <div className="file-transfer-dialog-overlay" onClick={onClose}>
-        <div
-          className="file-transfer-dialog file-transfer-sync"
-          onClick={(e) => e.stopPropagation()}
-          data-testid="sync-planner"
-        >
-          {/* Header */}
-          <div className="dialog-title flex items-center gap-2">
-            <GitCompareArrows size={16} />
-            <span className="flex-1">同步规划器</span>
-            <button className="queue-action-btn" onClick={onClose}>
-              <X size={14} />
-            </button>
+    <div className="file-transfer-dialog-overlay" onClick={close}>
+      <div className="file-transfer-dialog file-transfer-sync" role="dialog" aria-modal="true"
+        aria-label="比较目录" data-testid="sync-planner" onClick={event => event.stopPropagation()}
+        onKeyDown={event => {
+          if (event.key === 'Escape') {
+            event.stopPropagation();
+            close();
+          }
+        }}>
+        <div className="dialog-title flex items-center gap-2">
+          <GitCompareArrows size={16} /><span className="flex-1">比较目录</span>
+          <button type="button" className="queue-action-btn" aria-label="关闭比较目录" disabled={applying} onClick={close}><X size={14} /></button>
+        </div>
+        <div className="dialog-body file-transfer-sync-body">
+          <label>复制方向
+            <select autoFocus value={reverse ? 'left' : 'right'} disabled={applying}
+              onChange={event => { setReverse(event.target.value === 'left'); setExcluded(new Set()); }}>
+              <option value="right">左侧 → 右侧</option>
+              <option value="left">右侧 → 左侧</option>
+            </select>
+          </label>
+          <dl>
+            <dt>来源</dt><dd>{reverse ? rightLabel : leftLabel}</dd>
+            <dt>目标</dt><dd>{reverse ? leftLabel : rightLabel}</dd>
+          </dl>
+          <p>补传目标中缺少的普通文件。目标已有文件会保留，子目录和链接跳过。</p>
+          <div className="sync-counts" data-testid="sync-summary">
+            <span>可补传 {plan.files.length}</span><span>目标已有 {plan.existing}</span><span>跳过 {plan.skipped}</span>
           </div>
-
-          {/* Directory paths */}
-          <div className="dialog-body">
-            <div className="conflict-info">
-              <div className="conflict-info-row">
-                <span className="conflict-label">{sourceLabel}</span>
-                <span className="conflict-value text-xs">
-                  {sourceEntries.length > 0
-                    ? `${sourceEntries.length} 个条目`
-                    : '（空）'}
-                </span>
-              </div>
-              <div className="conflict-info-row">
-                <span className="conflict-label">{targetLabel}</span>
-                <span className="conflict-value text-xs">
-                  {targetEntries.length > 0
-                    ? `${targetEntries.length} 个条目`
-                    : '（空）'}
-                </span>
-              </div>
-            </div>
-          </div>
-
-          {/* Delete checkbox */}
-          <div className="px-4 pb-2">
-            <label className="flex items-center gap-2 text-xs text-scholar-400 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={deleteExtraneous}
-                onChange={(e) => setDeleteExtraneous(e.target.checked)}
-                className="accent-[#3b82f6]"
-              />
-              删除目标目录中多余的文件
+          {plan.files.length > 0 && <>
+            <label className="sync-file-check">
+              <input type="checkbox" checked={selected.length === plan.files.length} disabled={applying}
+                onChange={event => setExcluded(event.target.checked ? new Set() : new Set(plan.files.map(file => file.path)))} />全选
             </label>
-          </div>
-
-          {/* Compare button */}
-          <div className="px-4 pb-3">
-            <button
-              className="file-transfer-btn-primary w-full"
-              onClick={handleCompare}
-              disabled={comparing}
-              data-testid="sync-compare-btn"
-            >
-              {comparing ? (
-                <span className="flex items-center justify-center gap-2">
-                  <Loader2 size={14} className="search-spinner" />
-                  比较中...
-                </span>
-              ) : (
-                '比较目录'
-              )}
-            </button>
-          </div>
-
-          {/* Summary counts */}
-          {plan && (
-            <div className="px-4 pb-3">
-              <div className="flex flex-wrap gap-3 text-xs" data-testid="sync-summary">
-                {plan.summary.upload > 0 && (
-                  <span className="sync-summary-item" style={{ color: ACTION_COLORS.upload }}>
-                    <ArrowUp size={12} /> 上传 {plan.summary.upload}
-                  </span>
-                )}
-                {plan.summary.download > 0 && (
-                  <span className="sync-summary-item" style={{ color: ACTION_COLORS.download }}>
-                    <ArrowDown size={12} /> 下载 {plan.summary.download}
-                  </span>
-                )}
-                {plan.summary.conflict > 0 && (
-                  <span className="sync-summary-item" style={{ color: ACTION_COLORS.conflict }}>
-                    <AlertTriangle size={12} /> 冲突 {plan.summary.conflict}
-                  </span>
-                )}
-                {plan.summary.skip > 0 && (
-                  <span className="sync-summary-item" style={{ color: ACTION_COLORS.skip }}>
-                    <SkipForward size={12} /> 跳过 {plan.summary.skip}
-                  </span>
-                )}
-                {plan.summary.delete > 0 && (
-                  <span className="sync-summary-item" style={{ color: ACTION_COLORS.delete }}>
-                    <Trash2 size={12} /> 删除 {plan.summary.delete}
-                  </span>
-                )}
-              </div>
+            <div className="sync-file-list" data-testid="sync-action-list">
+              {plan.files.map(file => <label key={file.path} className="sync-file-check" title={file.path}>
+                <input type="checkbox" checked={!excluded.has(file.path)} disabled={applying} onChange={event => {
+                  const checked = event.target.checked;
+                  setExcluded(previous => {
+                    const next = new Set(previous);
+                    if (checked) next.delete(file.path);
+                    else next.add(file.path);
+                    return next;
+                  });
+                }} /><span>{file.name}</span>
+              </label>)}
             </div>
-          )}
-
-          {/* Action list */}
-          {plan && plan.actions.length > 0 && (
-            <div className="px-4 pb-3 max-h-48 overflow-y-auto" data-testid="sync-action-list">
-              <div className="text-xs text-scholar-500 mb-1">操作列表：</div>
-              {plan.actions.map((action, idx) => {
-                const meta = ACTION_LABELS[action.kind];
-                return (
-                  <div
-                    key={`${action.name}-${idx}`}
-                    className="sync-action-row"
-                    data-testid={`sync-action-${idx}`}
-                  >
-                    <span className={`${meta?.color || ''}`}>{meta?.icon}</span>
-                    <span className="sync-action-name">{action.name}</span>
-                    <span className="sync-action-size text-scholar-500">
-                      {action.size >= 1024 * 1024
-                        ? `${(action.size / (1024 * 1024)).toFixed(1)} MB`
-                        : action.size >= 1024
-                          ? `${(action.size / 1024).toFixed(0)} KB`
-                          : `${action.size} B`}
-                    </span>
-                    <span className={`sync-action-kind ${meta?.color || ''}`}>
-                      {meta?.label || action.kind}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          {/* Apply button */}
-          {plan && plan.actions.length > 0 && (
-            <div className="flex gap-2 justify-end px-4 pb-4">
-              <button className="file-transfer-btn-cancel" onClick={onClose}>
-                取消
-              </button>
-              <button
-                className="file-transfer-btn-primary"
-                onClick={handleApply}
-                data-testid="sync-apply-btn"
-              >
-                应用同步
-              </button>
-            </div>
-          )}
+          </>}
+          {plan.files.length === 0 && <p>当前没有需要补传的文件。</p>}
+          {error && <p role="alert">{error}</p>}
+        </div>
+        <div className="file-transfer-dialog-actions">
+          <button type="button" className="file-transfer-btn-cancel" disabled={applying} onClick={close}>关闭</button>
+          <button type="button" className="file-transfer-btn-primary" disabled={applying || selected.length === 0}
+            onClick={() => void apply()} data-testid="sync-apply-btn">
+            {applying ? '正在加入队列…' : `加入队列（${selected.length}）`}
+          </button>
         </div>
       </div>
-
-      {/* Confirmation dialog for deletions */}
-      {showConfirm && (
-        <div className="file-transfer-dialog-overlay" style={{ zIndex: 3000 }}>
-          <div className="file-transfer-dialog" data-testid="sync-confirm-dialog">
-            <div className="dialog-title">确认同步</div>
-            <div className="dialog-body">
-              <div className="flex items-start gap-3">
-                <AlertTriangle size={20} className="text-orange-400 shrink-0 mt-0.5" />
-                <div>
-                  <p className="mb-2">
-                    以下操作将包含删除目标目录中的文件，此操作不可撤销：
-                  </p>
-                  <ul className="list-disc list-inside text-xs space-y-1">
-                    {plan?.actions
-                      .filter((a) => a.kind === 'delete')
-                      .map((a, i) => (
-                        <li key={i} className="text-red-600">
-                          {a.name}
-                        </li>
-                      ))}
-                  </ul>
-                </div>
-              </div>
-            </div>
-            <div className="file-transfer-dialog-actions">
-              <button
-                className="file-transfer-btn-cancel"
-                onClick={handleCloseConfirm}
-              >
-                取消
-              </button>
-              <button
-                className="file-transfer-btn-danger"
-                onClick={handleConfirmApply}
-                data-testid="sync-confirm-apply"
-              >
-                确认执行
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-    </>
+    </div>
   );
 }

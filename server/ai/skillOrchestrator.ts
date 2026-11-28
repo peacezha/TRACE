@@ -30,8 +30,10 @@ export class SkillOrchestrator {
 
     // 单个描述/正文中的泛词命中（2~4 分）不足以加载整份技能。
     // 这能避免“你好/你能做什么”之类普通对话误挂载数万字生信技能。
-    const entrySkills = searchSkillIndex(this.index, allHints.join(' '), 4)
-      .filter(skill => (skill.score ?? 0) >= 8);
+    // trace-master-router 作为全局抓手由 skillRouter 独立注入，不抢占领域核心技能席位。
+    const entrySkills = searchSkillIndex(this.index, allHints.join(' '), 4, {
+      excludeFilenames: ['trace-master-router'],
+    }).filter(skill => (skill.score ?? 0) >= 8);
 
     if (entrySkills.length === 0) {
       return {

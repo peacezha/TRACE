@@ -180,7 +180,7 @@ export default function FlowRunnerDrawer({ workflow, sessionId: requestedSession
     };
   }, [socket]);
 
-  const configStorageKey = `trace_workflow_run_config_v1:${workflow.id}`;
+  const configStorageKey = `trace_lab_workflow_run_config_v1:${workflow.id}`;
 
   const loadSavedConfig = useCallback(() => {
     try {
@@ -484,7 +484,7 @@ export default function FlowRunnerDrawer({ workflow, sessionId: requestedSession
   const envFailed = !!preflight && [...preflight.software, ...preflight.references]
     .some(i => !i.ok && i.required && i.detail && i.detail !== '未检查');
   const inputHintText = inputHint || '选择计算资源上要处理的数据目录';
-  const dedicatedFlowDir = `~/trace_flows/${workflowSlug(workflow.name)}/`;
+  const dedicatedFlowDir = `~/trace_lab_flows/${workflowSlug(workflow.name)}/`;
   // 数据准备引导：从流程定义生成（格式要点 + 可复制模板）
   const locale = useWorkflowLocale();
   const prepText = (zh: string, en: string) => locale === 'en-US' ? en : zh;
@@ -595,12 +595,12 @@ export default function FlowRunnerDrawer({ workflow, sessionId: requestedSession
 
       <div className="flex-1 overflow-y-auto p-3 space-y-3">
         {!sessionId && (
-          <section className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-300">
+          <section className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-[var(--color-warn)]">
             <p>流程运行需要计算资源。当前本地工作台只能编辑配置，连接计算资源后才能检查环境并运行。</p>
             {onConnectCompute && <button type="button" onClick={onConnectCompute} className="btn-primary mt-2 !px-3 !py-1.5 !text-[11px]">连接计算资源</button>}
           </section>
         )}
-        {isPendingDisposal(workflow) && <section className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-sm leading-6 text-amber-400">
+        {isPendingDisposal(workflow) && <section className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-sm leading-6 text-[var(--color-warn)]">
           <p>{displayText('此流程在待弃置中，不能发起新运行。请在流程管理中恢复；已有任务不受影响。')}</p>
           <p data-user-content="true">{workflow.lifecycle?.reason || displayText(workflowDisposalReason(workflow))}</p>
         </section>}
@@ -1359,19 +1359,24 @@ export function RunCodeDialog({ run, sessionId, onClose, onRunUpdated }: {
   }, [run.runDir, selectedStep, sessionId]);
 
   const selectStep = (step: number) => {
+    if (saving) return; // 保存期间禁止切换：防止 A 步骤内容被写进 B 步骤
     if (dirty && !window.confirm('当前脚本尚未保存，确定切换步骤吗？')) return;
     setSelectedStep(step);
   };
 
   const save = async () => {
+    const stepBeingSaved = selectedStep;
     setSaving(true);
     setError('');
     setNotice('');
     try {
-      const saved = await saveWorkflowStepCode(run.runDir, selectedStep, content, sessionId);
-      setContent(saved.content);
-      setScriptPath(saved.scriptPath);
-      setDirty(false);
+      const saved = await saveWorkflowStepCode(run.runDir, stepBeingSaved, content, sessionId);
+      // 仅当编辑器仍停留在被保存的步骤时才应用返回值（用户可能在保存期间切换了步骤）
+      if (selectedStep === stepBeingSaved) {
+        setContent(saved.content);
+        setScriptPath(saved.scriptPath);
+        setDirty(false);
+      }
       setNotice('已保存。尚未提交或重试的步骤会使用这份脚本。');
       onRunUpdated(saved.run);
     } catch (err: any) {
@@ -1424,11 +1429,11 @@ export function RunCodeDialog({ run, sessionId, onClose, onRunUpdated }: {
                 {saving ? '保存中…' : '保存脚本'}
               </button>
             </div>
-            <div className="px-3 py-2 bg-amber-500/8 border-b border-amber-500/20 text-[10px] text-amber-300 shrink-0">
+            <div className="px-3 py-2 bg-amber-500/10 border-b border-amber-500/25 text-[11px] text-[var(--color-warn)] shrink-0">
               保存会影响尚未提交的步骤或失败后的重试；已经提交到 LSF/Slurm 的作业不会被中途改写。
             </div>
-            {error && <p className="px-3 py-2 text-xs text-red-400 border-b border-red-500/20">{error}</p>}
-            {notice && <p className="px-3 py-2 text-xs text-emerald-400 border-b border-emerald-500/20">{notice}</p>}
+            {error && <p className="px-3 py-2 text-xs text-[var(--color-danger)] border-b border-[rgb(var(--danger-rgb)/0.25)]">{error}</p>}
+            {notice && <p className="px-3 py-2 text-xs text-[var(--color-ok)] border-b border-emerald-500/25">{notice}</p>}
             {loading ? (
               <div className="flex-1 flex items-center justify-center text-scholar-500"><Loader2 className="w-5 h-5 animate-spin" /></div>
             ) : (
@@ -1473,16 +1478,16 @@ export function LogDialog({ runDir, sessionId, onClose }: { runDir: string; sess
 
   return (
     <div className="fixed inset-0 z-40 bg-black/60 flex items-center justify-center p-6" onClick={onClose}>
-      <div className="w-full max-w-3xl h-[70vh] bg-[#0b1220] rounded-lg border border-scholar-700 flex flex-col overflow-hidden"
+      <div className="w-full max-w-3xl h-[70vh] bg-[#141418] text-[#e7e2ea] rounded-xl border border-white/15 shadow-2xl flex flex-col overflow-hidden"
         onClick={e => e.stopPropagation()}>
-        <div className="px-3 py-2 border-b border-scholar-700/60 flex items-center gap-2 shrink-0">
+        <div className="px-3 py-2 border-b border-white/10 flex items-center gap-2 shrink-0">
           <Terminal className="w-3.5 h-3.5 text-emerald-400" />
-          <span className="text-xs text-scholar-200 flex-1 truncate font-mono">{runDir}</span>
-          <span className="text-[10px] text-scholar-500">5s 自动刷新</span>
-          <button onClick={onClose} className="btn-icon" aria-label="关闭"><X className="w-4 h-4" /></button>
+          <span className="text-xs text-[#e7e2ea] flex-1 truncate font-mono">{runDir}</span>
+          <span className="text-[10px] text-[#9b93a3]">5s 自动刷新</span>
+          <button onClick={onClose} className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#b8b0c0] hover:bg-white/10 hover:text-white" aria-label="关闭"><X className="w-4 h-4" /></button>
         </div>
         {files.length > 0 && (
-          <div className="px-3 py-1.5 border-b border-scholar-700/40 text-[10px] text-scholar-500 truncate shrink-0" title={files.join('\n')}>
+          <div className="px-3 py-1.5 border-b border-white/10 text-[10px] text-[#9b93a3] truncate shrink-0" title={files.join('\n')}>
             日志来源：{files.slice(0, 3).join('，')}{files.length > 3 ? ` 等 ${files.length} 个文件` : ''}
           </div>
         )}
@@ -1496,11 +1501,11 @@ export function LogDialog({ runDir, sessionId, onClose }: { runDir: string; sess
 export function ReportDialog({ reportPath, sessionId, onClose }: { reportPath: string; sessionId: string; onClose: () => void }) {
   return (
     <div className="fixed inset-0 z-40 bg-black/60 flex items-center justify-center p-4" onClick={onClose}>
-      <div className="w-full max-w-5xl h-[86vh] bg-white rounded-lg border border-scholar-700 flex flex-col overflow-hidden"
+      <div className="w-full max-w-5xl h-[86vh] bg-scholar-900 rounded-xl border border-scholar-700 shadow-2xl flex flex-col overflow-hidden"
         onClick={e => e.stopPropagation()}>
-        <div className="px-3 py-2 border-b border-scholar-200 flex items-center gap-2 shrink-0 bg-scholar-50">
+        <div className="px-3 py-2 border-b border-scholar-700 flex items-center gap-2 shrink-0 bg-scholar-950">
           <FileText className="w-3.5 h-3.5 text-accent" />
-          <span className="text-xs text-scholar-700 flex-1 truncate font-mono">{reportPath}</span>
+          <span className="text-xs text-scholar-100 flex-1 truncate font-mono">{reportPath}</span>
           <a href={`/api/files/download?path=${encodeURIComponent(reportPath)}&sessionId=${encodeURIComponent(sessionId)}`}
             download className="text-[11px] text-accent hover:underline flex items-center gap-0.5">
             <Download className="w-3 h-3" /> 下载

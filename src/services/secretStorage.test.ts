@@ -31,7 +31,7 @@ describe('桌面端加密存储：水合与迁移', () => {
   });
 
   it('aiProfile：localStorage 历史明文在水合时迁入加密存储并删除明文', async () => {
-    localStorage.setItem('trace_ai_profile', JSON.stringify({ provider: 'deepseek', model: 'deepseek-chat', apiKey: 'sk-plain' }));
+    localStorage.setItem('trace_lab_ai_profile', JSON.stringify({ provider: 'deepseek', model: 'deepseek-chat', apiKey: 'sk-plain' }));
     localStorage.setItem('ai_api_key', 'sk-plain');
     const secrets = createDesktopSecrets();
     (window as any).traceDesktop = { secrets };
@@ -40,7 +40,7 @@ describe('桌面端加密存储：水合与迁移', () => {
     await aiProfile.hydrateAIProfile();
 
     expect(secrets.set).toHaveBeenCalledWith('aiProfile', expect.stringContaining('sk-plain'));
-    expect(localStorage.getItem('trace_ai_profile')).toBeNull();
+    expect(localStorage.getItem('trace_lab_ai_profile')).toBeNull();
     expect(localStorage.getItem('ai_api_key')).toBeNull();
     expect(aiProfile.loadAIProfile().apiKey).toBe('sk-plain');
   });
@@ -60,9 +60,20 @@ describe('桌面端加密存储：水合与迁移', () => {
     expect(aiProfile.loadAIProfile().apiKey).toBe('sk-new');
   });
 
+  it('Kimi Code survives an encrypted settings reload without storing an OAuth token in the profile', async () => {
+    const secrets = createDesktopSecrets();
+    (window as any).traceDesktop = { secrets };
+    const { aiProfile } = await loadModules();
+    aiProfile.saveAIProfile({ provider: 'kimi-oauth', model: 'kimi-k3.1-pro', apiKey: 'legacy-oauth-token' });
+    const { aiProfile: restarted } = await loadModules();
+    await restarted.hydrateAIProfile();
+    expect(restarted.loadAIProfile()).toMatchObject({ provider: 'kimi-oauth', model: 'k3.1-pro' });
+    expect(secrets.value('aiProfile')).not.toContain('legacy-oauth-token');
+  });
+
   it('totpStorage：TOTP 种子与记住密码在水合时迁入加密存储', async () => {
-    localStorage.setItem('trace_totp_secret', 'JBSWY3DPEHPK3PXP');
-    localStorage.setItem('trace_saved_password', 'pw-123');
+    localStorage.setItem('trace_lab_totp_secret', 'JBSWY3DPEHPK3PXP');
+    localStorage.setItem('trace_lab_saved_password', 'pw-123');
     const secrets = createDesktopSecrets();
     (window as any).traceDesktop = { secrets };
     const { totpStorage } = await loadModules();
@@ -71,8 +82,8 @@ describe('桌面端加密存储：水合与迁移', () => {
 
     expect(secrets.value('totpSecret')).toBe('JBSWY3DPEHPK3PXP');
     expect(secrets.value('clusterPassword')).toBe('pw-123');
-    expect(localStorage.getItem('trace_totp_secret')).toBeNull();
-    expect(localStorage.getItem('trace_saved_password')).toBeNull();
+    expect(localStorage.getItem('trace_lab_totp_secret')).toBeNull();
+    expect(localStorage.getItem('trace_lab_saved_password')).toBeNull();
     expect(totpStorage.getStoredSecret()).toBe('JBSWY3DPEHPK3PXP');
     expect(totpStorage.getSavedPassword()).toBe('pw-123');
   });
@@ -86,7 +97,7 @@ describe('桌面端加密存储：水合与迁移', () => {
     totpStorage.storeSecret('BBB');
     expect(secrets.value('totpSecret')).toBe('BBB');
     expect(totpStorage.getStoredSecret()).toBe('BBB');
-    expect(localStorage.getItem('trace_totp_secret')).toBeNull();
+    expect(localStorage.getItem('trace_lab_totp_secret')).toBeNull();
 
     totpStorage.clearSavedCredentials();
     expect(totpStorage.getSavedPassword()).toBe('');
@@ -97,8 +108,8 @@ describe('桌面端加密存储：水合与迁移', () => {
 
   it('桌面加密写入失败：仅保留内存值并提示，不回退 localStorage 明文', async () => {
     localStorage.setItem('ai_api_key', 'sk-old');
-    localStorage.setItem('trace_totp_secret', 'OLDSECRET');
-    localStorage.setItem('trace_saved_password', 'old-pw');
+    localStorage.setItem('trace_lab_totp_secret', 'OLDSECRET');
+    localStorage.setItem('trace_lab_saved_password', 'old-pw');
     const secrets = {
       get: vi.fn(async () => { throw new Error('safeStorage unavailable'); }),
       set: vi.fn(async () => { throw new Error('safeStorage unavailable'); }),
@@ -106,7 +117,7 @@ describe('桌面端加密存储：水合与迁移', () => {
     };
     (window as any).traceDesktop = { secrets };
     const persistenceError = vi.fn();
-    window.addEventListener('trace-persistence-error', persistenceError);
+    window.addEventListener('trace_lab-persistence-error', persistenceError);
     const { aiProfile, totpStorage } = await loadModules();
 
     await aiProfile.hydrateAIProfile();
@@ -123,9 +134,9 @@ describe('桌面端加密存储：水合与迁移', () => {
     expect(totpStorage.getStoredSecret()).toBe('MEMORYSECRET');
     expect(totpStorage.getSavedPassword()).toBe('memory-pw');
     expect(localStorage.getItem('ai_api_key')).toBe('sk-old');
-    expect(localStorage.getItem('trace_totp_secret')).toBe('OLDSECRET');
-    expect(localStorage.getItem('trace_saved_password')).toBe('old-pw');
-    window.removeEventListener('trace-persistence-error', persistenceError);
+    expect(localStorage.getItem('trace_lab_totp_secret')).toBe('OLDSECRET');
+    expect(localStorage.getItem('trace_lab_saved_password')).toBe('old-pw');
+    window.removeEventListener('trace_lab-persistence-error', persistenceError);
   });
 
   it('浏览器开发模式：无桌面通道时维持 localStorage 现状行为', async () => {
@@ -139,7 +150,7 @@ describe('桌面端加密存储：水合与迁移', () => {
 
     totpStorage.storeSecret('DEVSECRET');
     totpStorage.savePassword('dev-pw');
-    expect(localStorage.getItem('trace_totp_secret')).toBe('DEVSECRET');
-    expect(localStorage.getItem('trace_saved_password')).toBe('dev-pw');
+    expect(localStorage.getItem('trace_lab_totp_secret')).toBe('DEVSECRET');
+    expect(localStorage.getItem('trace_lab_saved_password')).toBe('dev-pw');
   });
 });

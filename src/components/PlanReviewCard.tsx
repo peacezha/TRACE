@@ -1,5 +1,7 @@
+import { readPlanBrief, type PlanBrief } from '../../shared/chatPlan';
 import { useEffect, useState } from 'react';
-import { AlertCircle, Loader2 } from 'lucide-react';
+import { PlanSections, PlanSteps } from './PlanDocumentCard';
+import { ListChecks, AlertCircle, Loader2 } from 'lucide-react';
 import type { PendingPlanReview, PlanReviewAction, PlanReviewStepInput } from '../services/usePlanReviews';
 
 /**
@@ -12,35 +14,30 @@ export default function PlanReviewCard({ review, english, busy, error, onDecide 
   english: boolean;
   busy: boolean;
   error: string;
-  onDecide: (id: string, action: PlanReviewAction, steps?: PlanReviewStepInput[]) => Promise<void>;
+  onDecide: (id: string, action: PlanReviewAction, steps?: PlanReviewStepInput[], brief?: PlanBrief) => Promise<void>;
 }) {
+  const [brief, setBrief] = useState(review.brief);
+  const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState<PlanReviewStepInput[]>(review.steps);
   useEffect(() => { setDraft(review.steps); }, [review.id, review.steps]);
-  const edited = draft.some((step, index) =>
+  const briefEdited = JSON.stringify(brief) !== JSON.stringify(review.brief);
+  const edited = briefEdited || draft.some((step, index) =>
     step.title !== review.steps[index]?.title || step.verification !== review.steps[index]?.verification);
-  const valid = draft.every(step => step.title.trim() && step.verification.trim());
+  const valid = (!brief || !!readPlanBrief(brief)) && draft.every(step => step.title.trim() && step.verification.trim());
   const updateStep = (index: number, patch: Partial<PlanReviewStepInput>) => {
     setDraft(current => current.map((step, i) => (i === index ? { ...step, ...patch } : step)));
   };
   const approve = () => {
     if (!valid) return;
-    if (edited) void onDecide(review.id, 'edit', draft.map(step => ({ title: step.title.trim(), verification: step.verification.trim() })));
+    if (edited) {
+      const steps = draft.map(step => ({ title: step.title.trim(), verification: step.verification.trim() }));
+      if (briefEdited) void onDecide(review.id, 'edit', steps, readPlanBrief(brief));
+      else void onDecide(review.id, 'edit', steps);
+    }
     else void onDecide(review.id, 'approve');
   };
-  return (
-    <div role="dialog" aria-label={english ? 'Plan approval' : '计划审批'} data-testid="plan-review-card"
-      className="mx-3 mb-2 p-3 bg-accent/5 border border-accent/30 rounded-lg shrink-0 overflow-hidden">
-      <div className="flex items-start gap-2 mb-2">
-        <AlertCircle className="w-4 h-4 text-accent shrink-0 mt-0.5" />
-        <div className="flex-1 min-w-0 overflow-hidden">
-          <p className="text-sm text-accent font-medium">{english ? 'Plan approval' : '计划审批'}</p>
-          <p className="text-xs text-scholar-300 mt-1">{english
-            ? 'Review the plan before the agent starts. You may edit step text; the plan runs only after approval.'
-            : 'Agent 已制定计划，批准后才动手。可直接修改步骤文本；批准后按最终步骤执行。'}</p>
-          <p data-user-content="true" className="text-xs text-scholar-100 mt-1.5 font-medium break-words">{english ? 'Goal: ' : '目标：'}{review.goal}</p>
-        </div>
-      </div>
-      <ol className="space-y-2 max-h-64 overflow-y-auto pr-1">
+  const stepEditor = (
+    <ol className="space-y-2 pr-1">
         {draft.map((step, index) => (
           <li key={index} className="rounded-md border border-scholar-700 bg-scholar-950 p-2">
             <div className="flex items-center gap-2">
@@ -63,7 +60,9 @@ export default function PlanReviewCard({ review, english, busy, error, onDecide 
           </li>
         ))}
       </ol>
-      {!valid && <p role="alert" className="mt-2 text-[11px] text-amber-400">{english ? 'Every step needs a title and a verification method.' : '每个步骤都需要标题和验证方法。'}</p>}
+  );
+  const actions = <>
+      {!valid && <p role="alert" className="mt-2 text-[11px] text-amber-400">{english ? 'Complete the plan and each step’s verification method.' : '请补全计划内容和每一步的验证方法。'}</p>}
       {error && <p role="alert" className="mt-2 text-xs text-red-400">{error}</p>}
       <div className="flex gap-2 justify-end mt-3">
         <button disabled={busy} onClick={() => void onDecide(review.id, 'cancel')}
@@ -80,6 +79,33 @@ export default function PlanReviewCard({ review, english, busy, error, onDecide 
               : (english ? 'Approve plan' : '批准计划')}
         </button>
       </div>
+  </>;
+  if (brief) return <article className="lab-plan-document" role="dialog"
+    aria-label={english ? 'Plan approval' : '计划审批'} data-testid="plan-review-card">
+    <header><ListChecks size={17}/><h2>{review.goal}</h2><span>{english ? 'Awaiting approval' : '待批准'}</span></header>
+    <button type="button" className="lab-plan-edit" disabled={busy} onClick={() => setEditing(value => !value)}>
+      {editing ? (english ? 'Preview plan' : '预览计划') : (english ? 'Edit plan' : '修改计划')}
+    </button>
+    <PlanSections brief={brief} english={english} onChange={editing ? setBrief : undefined} disabled={busy}>
+      {editing ? stepEditor : <PlanSteps steps={draft}/>}
+    </PlanSections>
+    <footer>{actions}</footer>
+  </article>;
+  return (
+    <div role="dialog" aria-label={english ? 'Plan approval' : '计划审批'} data-testid="plan-review-card"
+      className="mx-3 mb-2 p-3 bg-accent/5 border border-accent/30 rounded-lg shrink-0 overflow-hidden">
+      <div className="flex items-start gap-2 mb-2">
+        <AlertCircle className="w-4 h-4 text-accent shrink-0 mt-0.5" />
+        <div className="flex-1 min-w-0 overflow-hidden">
+          <p className="text-sm text-accent font-medium">{english ? 'Plan approval' : '计划审批'}</p>
+          <p className="text-xs text-scholar-300 mt-1">{english
+            ? 'Review the plan before the agent starts. You may edit step text; the plan runs only after approval.'
+            : 'Agent 已制定计划，批准后才动手。可直接修改步骤文本；批准后按最终步骤执行。'}</p>
+          <p data-user-content="true" className="text-xs text-scholar-100 mt-1.5 font-medium break-words">{english ? 'Goal: ' : '目标：'}{review.goal}</p>
+        </div>
+      </div>
+      {stepEditor}
+      {actions}
     </div>
   );
 }

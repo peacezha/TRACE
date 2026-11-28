@@ -1,4 +1,4 @@
-import { memo, useState, useCallback, useMemo } from 'react';
+import { memo, useState, useCallback, useMemo, useEffect, useRef, type PointerEvent as ReactPointerEvent } from 'react';
 import {
   ArrowUp,
   ArrowDown,
@@ -10,8 +10,9 @@ import {
   ChevronUp,
   ChevronDown,
   Trash2,
+  CheckCircle2,
 } from 'lucide-react';
-import type { TransferTask, TransferState, TransferDirection } from '@/shared/fileTransfer';
+import type { TransferTask, TransferState } from '@/shared/fileTransfer';
 import type { TransferSummary } from './controller';
 
 export interface TransferQueueProps {
@@ -21,6 +22,9 @@ export interface TransferQueueProps {
   onResume: (id: string) => void;
   onCancel: (id: string) => void;
   onRetry: (id: string) => void;
+  onRetryFailed?: () => void;
+  /** 删除单条记录（后端支持 force=1，任何状态均可一键取消并移除） */
+  onRemove?: (id: string) => void;
   onPauseAll: () => void;
   onResumeAll: () => void;
   onCancelAll: () => void;
@@ -37,6 +41,9 @@ const FILTER_LABELS: Record<FilterTab, string> = {
 };
 
 const ACTIVE_STATES: TransferState[] = ['queued', 'running', 'paused', 'retrying'];
+const AUTO_CLEAR_STORAGE_KEY = 'trace_lab_transfer_auto_clear';
+const QUEUE_HEIGHT_STORAGE_KEY = 'trace_lab_transfer_queue_height';
+const AUTO_CLEAR_DELAY_MS = 2600;
 
 function formatBytes(bytes: number): string {
   if (bytes === 0) return '0 B';
@@ -69,7 +76,6 @@ function getDestDisplay(task: TransferTask): string {
   return task.localPath;
 }
 
-/** 方向徽标：上传 / 下载 / 集群互传 */
 function directionLabel(task: TransferTask): string {
   if (task.direction === 'upload') return '上传';
   if (task.direction === 'remote-copy') return '互传';
@@ -82,14 +88,14 @@ interface TaskRowProps {
   onResume: (id: string) => void;
   onCancel: (id: string) => void;
   onRetry: (id: string) => void;
+  onRemove?: (id: string) => void;
 }
 
-// 任务行 memo 化：传输进度推送只重渲染对应任务行，而非整个队列
-const TaskRow = memo(function TaskRow({ task, onPause, onResume, onCancel, onRetry }: TaskRowProps) {
+const TaskRow = memo(function TaskRow({ task, onPause, onResume, onCancel, onRetry, onRemove }: TaskRowProps) {
   const progressPct =
     task.totalBytes > 0
       ? Math.min(100, Math.round((task.transferredBytes / task.totalBytes) * 100))
-      : 0;
+      : task.state === 'completed' ? 100 : 0;
   const eta =
     task.bytesPerSecond > 0 && task.state === 'running'
       ? (task.totalBytes - task.transferredBytes) / task.bytesPerSecond
@@ -99,6 +105,7 @@ const TaskRow = memo(function TaskRow({ task, onPause, onResume, onCancel, onRet
   const showResume = task.state === 'paused';
   const showRetry = task.state === 'failed';
   const showCancel = ACTIVE_STATES.includes(task.state);
+  const isResumable = task.conflictPolicy === 'resume' && task.transferredBytes > 0 && task.state !== 'completed';
 
   const stateLabels: Record<TransferState, string> = {
     queued: '排队中',
@@ -112,7 +119,7 @@ const TaskRow = memo(function TaskRow({ task, onPause, onResume, onCancel, onRet
 
   return (
     <div
-      className="file-transfer-queue-row"
+      className={`file-transfer-queue-row${task.state === 'completed' ? ' is-completed' : ''}`}
       data-testid={`task-row-${task.id}`}
     >
       {/* Direction icon */}
@@ -128,10 +135,16 @@ const TaskRow = memo(function TaskRow({ task, onPause, onResume, onCancel, onRet
 
       {/* Source filename */}
       <div className="queue-col queue-col-source" data-testid={`task-source-${task.id}`}>
-        <span className="queue-filename" title={getSourceDisplay(task)}>
-          {getSourceDisplay(task)}
-        </span>
-        {task.error && <span className="block truncate text-[10px] text-red-400" role="alert" title={task.error}>{task.error}</span>}
+        <div className="min-w-0 flex-1">
+          <span className="queue-filename block" title={getSourceDisplay(task)}>
+            {getSourceDisplay(task)}
+          </span>
+          {task.error && (
+            <span className="block truncate text-[10px] text-red-400" role="alert" title={task.error}>
+              {task.error}
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Destination */}
@@ -145,20 +158,23 @@ const TaskRow = memo(function TaskRow({ task, onPause, onResume, onCancel, onRet
       <div className="queue-col queue-col-progress" data-testid={`progress-bar-${task.id}`}>
         <div className="queue-progress-bar">
           <div
-            className="queue-progress-inner"
+            className={`queue-progress-inner${task.state === 'paused' ? ' is-paused' : task.state === 'failed' ? ' is-failed' : ''}`}
             data-testid={`progress-inner-${task.id}`}
             style={{ width: `${progressPct}%` }}
           />
         </div>
         <span className="queue-progress-text">
           {formatBytes(task.transferredBytes)} / {formatBytes(task.totalBytes)} ({progressPct}%)
+          {isResumable ? ' · 续传' : ''}
         </span>
       </div>
 
       {/* Rate and ETA */}
       <div className="queue-col queue-col-eta" data-testid={`eta-${task.id}`}>
-        {task.bytesPerSecond > 0 && (
+        {task.bytesPerSecond > 0 ? (
           <span className="queue-rate">{formatBytes(task.bytesPerSecond)}/s</span>
+        ) : (
+          <span className="queue-rate">--</span>
         )}
         {eta > 0 && <span className="queue-eta">{formatEta(eta)}</span>}
       </div>
@@ -173,30 +189,33 @@ const TaskRow = memo(function TaskRow({ task, onPause, onResume, onCancel, onRet
         </span>
       </div>
 
-      {/* Action buttons */}
+      {/* Action buttons — 任何状态均支持一键暂停/继续/删除 */}
       <div className="queue-col queue-col-actions">
         {showPause && (
           <button
+            type="button"
             className="queue-action-btn"
             data-testid={`pause-btn-${task.id}`}
             onClick={() => onPause(task.id)}
-            title="暂停"
+            title="暂停（保留断点）"
           >
             <Pause size={14} />
           </button>
         )}
         {showResume && (
           <button
-            className="queue-action-btn"
+            type="button"
+            className="queue-action-btn queue-action-resume"
             data-testid={`resume-btn-${task.id}`}
             onClick={() => onResume(task.id)}
-            title="继续"
+            title="从断点继续传输"
           >
             <Play size={14} />
           </button>
         )}
         {showCancel && (
           <button
+            type="button"
             className="queue-action-btn"
             data-testid={`cancel-btn-${task.id}`}
             onClick={() => onCancel(task.id)}
@@ -207,12 +226,24 @@ const TaskRow = memo(function TaskRow({ task, onPause, onResume, onCancel, onRet
         )}
         {showRetry && (
           <button
+            type="button"
             className="queue-action-btn"
             data-testid={`retry-btn-${task.id}`}
             onClick={() => onRetry(task.id)}
-            title="重试"
+            title="重试（从断点续传）"
           >
             <RotateCcw size={14} />
+          </button>
+        )}
+        {onRemove && (
+          <button
+            type="button"
+            className="queue-action-btn queue-action-danger"
+            data-testid={`remove-btn-${task.id}`}
+            onClick={() => onRemove(task.id)}
+            title={showCancel ? '停止并删除此任务' : '删除此记录'}
+          >
+            <Trash2 size={14} />
           </button>
         )}
       </div>
@@ -227,6 +258,8 @@ export default function TransferQueue({
   onResume,
   onCancel,
   onRetry,
+  onRetryFailed,
+  onRemove,
   onPauseAll,
   onResumeAll,
   onCancelAll,
@@ -234,6 +267,90 @@ export default function TransferQueue({
 }: TransferQueueProps) {
   const [collapsed, setCollapsed] = useState(false);
   const [filter, setFilter] = useState<FilterTab>('all');
+  const [autoClear, setAutoClear] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem(AUTO_CLEAR_STORAGE_KEY);
+      return saved === null ? true : saved === '1';
+    } catch {
+      return true;
+    }
+  });
+  const [queueHeight, setQueueHeight] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem(QUEUE_HEIGHT_STORAGE_KEY));
+      return Number.isFinite(saved) && saved >= 130 && saved <= 420 ? saved : 204;
+    } catch {
+      return 204;
+    }
+  });
+
+  const toggleAutoClear = useCallback(() => {
+    setAutoClear(prev => {
+      const next = !prev;
+      try { window.localStorage.setItem(AUTO_CLEAR_STORAGE_KEY, next ? '1' : '0'); } catch { /* ignore */ }
+      return next;
+    });
+  }, []);
+
+  // 自动清除已完成的任务（短暂显示绿色“已完成”状态 2.6s 后自动移出队列，保持队列整洁）
+  const scheduledAutoClearRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  useEffect(() => {
+    const timers = scheduledAutoClearRef.current;
+    if (!autoClear || !onRemove) {
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+      return;
+    }
+    const activeIds = new Set(tasks.map(t => t.id));
+    for (const [id, timer] of timers.entries()) {
+      if (!activeIds.has(id)) {
+        clearTimeout(timer);
+        timers.delete(id);
+      }
+    }
+    for (const task of tasks) {
+      if (task.state === 'completed' && !timers.has(task.id)) {
+        const timer = setTimeout(() => {
+          timers.delete(task.id);
+          onRemove(task.id);
+        }, AUTO_CLEAR_DELAY_MS);
+        timers.set(task.id, timer);
+      }
+    }
+  }, [tasks, autoClear, onRemove]);
+
+  useEffect(() => {
+    const timers = scheduledAutoClearRef.current;
+    return () => {
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+    };
+  }, []);
+
+  const beginQueueResize = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    const startY = event.clientY;
+    const startH = queueHeight;
+    const prevCursor = document.body.style.cursor;
+    const prevSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'row-resize';
+    document.body.style.userSelect = 'none';
+    const onMove = (e: PointerEvent) => {
+      const next = Math.max(130, Math.min(420, startH + (startY - e.clientY)));
+      setQueueHeight(next);
+      try { window.localStorage.setItem(QUEUE_HEIGHT_STORAGE_KEY, String(Math.round(next))); } catch { /* ignore */ }
+    };
+    const onUp = () => {
+      document.removeEventListener('pointermove', onMove);
+      document.removeEventListener('pointerup', onUp);
+      document.removeEventListener('pointercancel', onUp);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevSelect;
+    };
+    document.addEventListener('pointermove', onMove);
+    document.addEventListener('pointerup', onUp, { once: true });
+    document.addEventListener('pointercancel', onUp, { once: true });
+  }, [queueHeight]);
 
   const toggleCollapsed = useCallback(() => setCollapsed((c) => !c), []);
 
@@ -275,6 +392,7 @@ export default function TransferQueue({
     return (
       <div className="file-transfer-queue file-transfer-queue-collapsed" data-testid="queue-collapsed">
         <button
+          type="button"
           className="queue-toggle"
           data-testid="queue-toggle"
           onClick={toggleCollapsed}
@@ -294,11 +412,23 @@ export default function TransferQueue({
   }
 
   return (
-    <div className="file-transfer-queue" data-testid="transfer-queue">
+    <div
+      className="file-transfer-queue"
+      style={{ height: `${queueHeight}px` }}
+      data-testid="transfer-queue"
+    >
+      {/* Fixed top drag resizer so row changes never jump pane borders */}
+      <div
+        className="queue-resize-handle"
+        onPointerDown={beginQueueResize}
+        title="拖动调整传输队列高度"
+      />
+
       {/* Header */}
       <div className="queue-header">
         <div className="queue-header-left">
           <button
+            type="button"
             className="queue-toggle"
             data-testid="queue-toggle"
             onClick={toggleCollapsed}
@@ -310,6 +440,20 @@ export default function TransferQueue({
         </div>
         <div className="queue-header-right">
           <button
+            type="button"
+            className={`queue-bulk-btn${autoClear ? ' is-active' : ''}`}
+            onClick={toggleAutoClear}
+            title="任务传输完成后自动从队列消失"
+            aria-pressed={autoClear}
+          >
+            <CheckCircle2 size={12} />
+            自动清理已完成
+          </button>
+          {summary.failed > 0 && onRetryFailed && <button type="button" className="queue-bulk-btn" onClick={onRetryFailed}>
+            <RotateCcw size={12} />重试失败项
+          </button>}
+          <button
+            type="button"
             className="queue-bulk-btn"
             data-testid="pause-all-btn"
             onClick={onPauseAll}
@@ -320,16 +464,18 @@ export default function TransferQueue({
             全部暂停
           </button>
           <button
+            type="button"
             className="queue-bulk-btn"
             data-testid="resume-all-btn"
             onClick={onResumeAll}
             disabled={!canResumeAll}
-            title="继续全部已暂停任务"
+            title="继续全部已暂停任务（断点续传）"
           >
             <Play size={12} />
             全部继续
           </button>
           <button
+            type="button"
             className="queue-bulk-btn queue-bulk-danger"
             data-testid="cancel-all-btn"
             onClick={onCancelAll}
@@ -341,6 +487,7 @@ export default function TransferQueue({
           </button>
           {hasCompleted && (
             <button
+              type="button"
               className="queue-clear-btn"
               data-testid="clear-completed-btn"
               onClick={onClearCompleted}
@@ -357,6 +504,7 @@ export default function TransferQueue({
         {(Object.keys(FILTER_LABELS) as FilterTab[]).map((tab) => (
           <button
             key={tab}
+            type="button"
             className={`queue-filter-tab ${filter === tab ? 'queue-filter-tab-active' : ''}`}
             data-testid={`filter-tab-${tab}`}
             onClick={() => setFilter(tab)}
@@ -381,6 +529,7 @@ export default function TransferQueue({
               onResume={onResume}
               onCancel={onCancel}
               onRetry={onRetry}
+              onRemove={onRemove}
             />
           ))
         )}

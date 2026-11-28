@@ -1,17 +1,59 @@
 import type { TokenAllocation, TokenBudget } from './types';
 
 export const MODEL_WINDOWS: Record<string, number> = {
+  // DeepSeek
   'deepseek-v4-pro': 131072,
   'deepseek-flash': 1000000,
   'deepseek-chat': 65536,
   'deepseek-reasoner': 65536,
-  'gemini-3.1-pro-preview': 1048576,
+  'deepseek-v3': 131072,
+  'deepseek-r1': 131072,
+  // OpenAI
+  'gpt-5.5': 256000,
+  'gpt-5.4': 256000,
+  'gpt-5-mini': 256000,
+  'gpt-4o': 128000,
   'gpt-4o-mini': 131072,
+  'o3': 200000,
+  'o3-mini': 200000,
+  'o4-mini': 200000,
+  // Google Gemini
+  'gemini-3.1-pro-preview': 1048576,
+  'gemini-3.1-flash-preview': 1048576,
+  'gemini-2.5-pro': 1048576,
+  'gemini-2.5-flash': 1048576,
+  // xAI Grok
+  'grok-4': 256000,
+  'grok-4-fast': 256000,
+  'grok-3': 131072,
   'grok-2-latest': 131072,
+  // Moonshot / Kimi
   'moonshot-v1-32k': 32768,
+  'moonshot-v1-128k': 131072,
+  'kimi-k3.1-pro': 262144,
+  'kimi-k3.1-pro-highspeed': 262144,
+  'kimi-k3': 262144,
+  'kimi-for-coding': 262144,
+  'kimi-for-coding-highspeed': 262144,
+  'k3.1-pro': 262144,
+  'k3.1-pro-highspeed': 262144,
+  'k3': 262144,
+  'k3-256k': 262144,
 };
 
 const DEFAULT_WINDOW = 65536;
+
+export function resolveModelWindow(model: string): number {
+  if (MODEL_WINDOWS[model]) return MODEL_WINDOWS[model];
+  const lower = (model || '').toLowerCase();
+  if (/gemini-2\.5|gemini-3/.test(lower)) return 1048576;
+  if (/kimi|k3-256k|gpt-5|grok-4/.test(lower)) return 256000;
+  if (/claude-|o1|o3|o4|qwen3|qwen-2\.5|gpt-4\.1|gpt-4o|deepseek-v3|deepseek-r1/.test(lower)) return 131072;
+  if (/-128k\b/.test(lower)) return 131072;
+  if (/-256k\b/.test(lower)) return 262144;
+  if (/-32k\b/.test(lower)) return 32768;
+  return DEFAULT_WINDOW;
+}
 
 function isCJK(char: string): boolean {
   const code = char.charCodeAt(0);
@@ -40,7 +82,7 @@ export class TokenBudgetManager {
   private budget: TokenBudget;
 
   constructor(model: string) {
-    const total = MODEL_WINDOWS[model] ?? DEFAULT_WINDOW;
+    const total = resolveModelWindow(model);
     this.budget = {
       total,
       used: 0,
@@ -79,6 +121,21 @@ export class TokenBudgetManager {
     });
     this.budget.used += granted;
     return granted;
+  }
+
+  /**
+   * Reconcile a component's reserved ceiling down to its actual token usage so
+   * unused tokens are refunded back to the shared pool (especially conversation history).
+   */
+  commit(component: string, actualTokens: number): void {
+    const alloc = this.budget.allocations.get(component);
+    if (!alloc) return;
+    const clamped = Math.max(0, Math.min(alloc.used, Math.ceil(actualTokens)));
+    const refunded = alloc.used - clamped;
+    if (refunded > 0) {
+      alloc.used = clamped;
+      this.budget.used = Math.max(0, this.budget.used - refunded);
+    }
   }
 
   setPriority(component: string, priority: number): void {

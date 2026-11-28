@@ -265,9 +265,13 @@ export async function invokeWebApi(
   const { url, init } = built;
 
   const started = Date.now();
+  const bodyAbort = new AbortController();
+  const signal = typeof AbortSignal.any === 'function'
+    ? AbortSignal.any([AbortSignal.timeout(WEB_API_TIMEOUT_MS), bodyAbort.signal])
+    : AbortSignal.timeout(WEB_API_TIMEOUT_MS);
   let response: Response;
   try {
-    response = await fetch(url, { ...init, signal: AbortSignal.timeout(WEB_API_TIMEOUT_MS) });
+    response = await fetch(url, { ...init, signal });
   } catch (err) {
     const classified = classifyFetchError(err);
     return fail(classified.code, classified.message, {
@@ -281,6 +285,8 @@ export async function invokeWebApi(
   const contentType = (response.headers.get('content-type') || '').toLowerCase();
 
   if (response.status >= 400 && response.status < 500) {
+    await response.body?.cancel().catch(() => undefined);
+    bodyAbort.abort();
     return fail('http_client_error', `上游返回 4xx：HTTP ${response.status}（多为参数/ID 无效）`, {
       service: service.id,
       endpoint: endpoint.id,
@@ -290,6 +296,8 @@ export async function invokeWebApi(
     });
   }
   if (response.status >= 500) {
+    await response.body?.cancel().catch(() => undefined);
+    bodyAbort.abort();
     return fail('http_server_error', `上游返回 5xx：HTTP ${response.status}（服务端故障，稍后重试）`, {
       service: service.id,
       endpoint: endpoint.id,
@@ -302,6 +310,7 @@ export async function invokeWebApi(
   let body: { text: string; truncated: boolean };
   try {
     body = await readLimitedBody(response);
+    if (body.truncated) bodyAbort.abort();
   } catch (err) {
     const classified = classifyFetchError(err);
     return fail(classified.code, `读取响应体失败: ${classified.message}`, {

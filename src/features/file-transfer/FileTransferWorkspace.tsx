@@ -17,7 +17,7 @@ import SyncPlannerDialog from './SyncPlannerDialog';
 import FilePreview from './FilePreview';
 import PickConfirmBar from './PickConfirmBar';
 import { createDroppedTransfer, planClipboardMoves } from './FilePane';
-import { enqueueTransfer, enqueueTransfersBatch, pauseTransfer, resumeTransfer, cancelTransfer, retryTransfer, clearCompletedTransfers, copyRemote, renameRemote, mkdirRemote, statRemote, walkRemote, preflightRemoteCopy } from './api';
+import { enqueueTransfer, enqueueTransfersBatch, pauseTransfer, resumeTransfer, cancelTransfer, retryTransfer, removeTransfer, listTransfers, clearCompletedTransfers, copyRemote, renameRemote, mkdirRemote, statRemote, walkRemote, preflightRemoteCopy } from './api';
 import { expandForUpload, expandForDownload, expandForRemoteCopy } from './folderTransfer';
 import {
   canOpenCachedEditSession,
@@ -28,12 +28,14 @@ import { resolveTransferProfileId } from './sessionIdentity';
 import { endpointPathOrDefault, rememberEndpointPath, rememberResolvedEndpointPath } from './endpointPathMemory';
 import { LOCAL_DRIVES_ROOT, isLocalDrivesRoot } from './localDrives';
 import { toDisplayError } from '../../utils/displayError';
+import { ArrowLeft, ArrowLeftRight, ArrowRight, GitCompareArrows, GripVertical, HardDrive, RefreshCw, Search, Server } from 'lucide-react';
 
 /** 传输面板端点：本地 或 某个已连接集群 */
 export interface EndpointOption {
   id: string; // 'local' 或 sessionId
   label: string; // 显示名，如 本地 / user@login.example.edu
   home?: string; // 集群端点的家目录（本地端点无）
+  identity?: string; // 重连后定位同一主机与账号
 }
 
 /** 服务端批量入队单次上限（与 /api/transfers/batch 一致） */
@@ -43,12 +45,17 @@ const TRANSFER_BATCH_SIZE = 500;
 async function enqueueInBatches(
   sessionId: string,
   inputs: Parameters<typeof enqueueTransfersBatch>[1],
-): Promise<TransferTask[]> {
-  const tasks: TransferTask[] = [];
+  onQueued: (tasks: TransferTask[]) => void,
+): Promise<void> {
+  let failed = 0;
+  let firstFailure = '';
   for (let i = 0; i < inputs.length; i += TRANSFER_BATCH_SIZE) {
-    tasks.push(...await enqueueTransfersBatch(sessionId, inputs.slice(i, i + TRANSFER_BATCH_SIZE)));
+    onQueued(await enqueueTransfersBatch(sessionId, inputs.slice(i, i + TRANSFER_BATCH_SIZE), failures => {
+      failed += failures.length;
+      if (!firstFailure) firstFailure = failures[0].message;
+    }));
   }
-  return tasks;
+  if (failed > 0) throw new Error(`${failed} 项未能加入队列：${firstFailure}`);
 }
 
 interface FileTransferWorkspaceProps {
@@ -78,6 +85,7 @@ interface FileTransferWorkspaceProps {
   };
   /** 向主导航报告后台传输活动/失败数量。 */
   onTransferIndicatorsChange?: (indicators: { active: number; failed: number }) => void;
+  onConnectStorage?: () => void;
 }
 
 export default function FileTransferWorkspace({
@@ -93,6 +101,7 @@ export default function FileTransferWorkspace({
   pickFolder,
   openLocation,
   onTransferIndicatorsChange,
+  onConnectStorage,
 }: FileTransferWorkspaceProps) {
   const [state, dispatch] = useReducer(
     reduceFileTransfer,
@@ -101,6 +110,8 @@ export default function FileTransferWorkspace({
 
   // Additional UI state
   const [searchOpen, setSearchOpen] = useState(false);
+  const [transferNotice, setTransferNotice] = useState('');
+  const removedTransfers = useRef(new Set<string>());
   const [syncOpen, setSyncOpen] = useState(false);
   const [paneRefreshToken, setPaneRefreshToken] = useState(0);
   const [transferError, setTransferError] = useState('');
@@ -156,6 +167,7 @@ export default function FileTransferWorkspace({
   useEffect(() => {
     if (!socket) return;
     const onTransferUpdated = (task: TransferTask) => {
+      if (!task || removedTransfers.current.has(task.id)) return;
       dispatch({ type: 'transfer/upsert', task });
       if (task.state === 'completed' && !terminalTransfersRef.current.has(task.id)) {
         terminalTransfersRef.current.add(task.id);
@@ -169,11 +181,19 @@ export default function FileTransferWorkspace({
     const onTransferSummary = (summary: { total: number }) => {
       // Summary received — transfers are being tracked server-side
     };
+    const onTransferRemoved = (payload: { id?: string }) => {
+      if (payload?.id) {
+        removedTransfers.current.add(payload.id);
+        dispatch({ type: 'transfer/removed', id: payload.id });
+      }
+    };
     socket.on('transfer:updated', onTransferUpdated);
     socket.on('transfer:summary', onTransferSummary);
+    socket.on('transfer:removed', onTransferRemoved);
     return () => {
       socket.off('transfer:updated', onTransferUpdated);
       socket.off('transfer:summary', onTransferSummary);
+      socket.off('transfer:removed', onTransferRemoved);
       if (refreshTimerRef.current !== null) {
         clearTimeout(refreshTimerRef.current);
         refreshTimerRef.current = null;
@@ -271,8 +291,49 @@ export default function FileTransferWorkspace({
     return list;
   }, [endpointsProp, sessionId, username]);
 
-  const [leftEndpoint, setLeftEndpoint] = useState<string>('local');
-  const [rightEndpoint, setRightEndpoint] = useState<string>(sessionId ?? 'local');
+  const [queueReload, setQueueReload] = useState(0);
+  useEffect(() => {
+    const sessions = endpoints.filter(endpoint => endpoint.id !== 'local');
+    if (sessions.length === 0 || pickFolder) return;
+    let disposed = false;
+    let request = 0;
+    const loadQueue = async (manual: boolean) => {
+      const currentRequest = ++request;
+      const snapshots = await Promise.allSettled(sessions.map(endpoint => listTransfers(endpoint.id)));
+      if (disposed || request !== currentRequest) return;
+      const tasks = snapshots.flatMap(snapshot => snapshot.status === 'fulfilled' && Array.isArray(snapshot.value)
+        ? snapshot.value.filter(task => !removedTransfers.current.has(task.id)) : []);
+      dispatch({ type: 'transfer/snapshot', tasks });
+      if (manual && snapshots.some(snapshot => snapshot.status === 'rejected')) {
+        setTransferError('部分集群的传输队列加载失败，请检查连接后重试。');
+      }
+    };
+    const reconnect = () => void loadQueue(false);
+    void loadQueue(queueReload > 0);
+    socket?.on('connect', reconnect);
+    return () => {
+      disposed = true;
+      socket?.off('connect', reconnect);
+    };
+  }, [endpoints, pickFolder, queueReload, socket]);
+
+  // Xftp 分离式双窗格标签分配：默认左侧仅放「本地」，右侧仅放已连接「集群」；
+  // 左右绝不重复出现同一标签，可同侧拖动排序，也可跨侧拖拽到另一边自由切换/互传。
+  const [leftTabIds, setLeftTabIds] = useState<string[]>(() =>
+    endpoints.some(e => e.id === 'local') ? ['local'] : (endpoints[0] ? [endpoints[0].id] : []),
+  );
+  const [rightTabIds, setRightTabIds] = useState<string[]>(() =>
+    endpoints.filter(e => e.id !== 'local').map(e => e.id),
+  );
+  const [leftEndpoint, setLeftEndpoint] = useState<string>(() =>
+    endpoints.some(e => e.id === 'local') ? 'local' : (endpoints[0]?.id ?? ''),
+  );
+  const [rightEndpoint, setRightEndpoint] = useState<string>(() => {
+    const clusters = endpoints.filter(e => e.id !== 'local');
+    if (sessionId && clusters.some(e => e.id === sessionId)) return sessionId;
+    return clusters[0]?.id ?? '';
+  });
+  const [draggingTab, setDraggingTab] = useState<{ side: 'left' | 'right'; endpointId: string } | null>(null);
   endpointForPaneRef.current = { left: leftEndpoint, right: rightEndpoint };
   const [fileClipboard, setFileClipboard] = useState<{
     endpoint: string;
@@ -281,25 +342,211 @@ export default function FileTransferWorkspace({
     mode: 'copy' | 'cut';
   } | null>(null);
 
-  // 端点失效（标签关闭）时回退；两侧不允许同一端点
+  // 当有新集群连接或旧集群断开时，保持左右标签互斥不重复：新集群默认加入右侧，本地默认留在左侧
   useEffect(() => {
-    if (!endpoints.some(e => e.id === leftEndpoint)) setLeftEndpoint('local');
-  }, [endpoints, leftEndpoint]);
-  useEffect(() => {
-    if (!endpoints.some(e => e.id === rightEndpoint)) {
-      const fallback = sessionId && endpoints.some(e => e.id === sessionId)
-        ? sessionId
-        : (endpoints.find(e => e.id !== leftEndpoint)?.id ?? 'local');
-      setRightEndpoint(fallback);
+    const validIds = new Set(endpoints.map(e => e.id));
+    setLeftTabIds(prevLeft => {
+      const cleanedLeft = prevLeft.filter(id => validIds.has(id));
+      // 若之前左侧为空但存在 local 且未被右侧占用，放到左侧
+      setRightTabIds(prevRight => {
+        const cleanedRight = prevRight.filter(id => validIds.has(id) && !cleanedLeft.includes(id));
+        const assigned = new Set([...cleanedLeft, ...cleanedRight]);
+        const nextRight = [...cleanedRight];
+        for (const ep of endpoints) {
+          if (assigned.has(ep.id)) continue;
+          if (ep.id === 'local') {
+            cleanedLeft.unshift('local');
+          } else {
+            nextRight.push(ep.id);
+          }
+          assigned.add(ep.id);
+        }
+        return nextRight;
+      });
+      // 确保本地端点（若未在右侧）一定被分配到左侧
+      if (validIds.has('local') && !cleanedLeft.includes('local')) {
+        // 只有在右侧也没持有 local 时才补到左侧（通过下方独立校验保障）
+      }
+      return cleanedLeft;
+    });
+  }, [endpoints]);
+
+  // 独立保持 leftTabIds / rightTabIds 严格互斥且覆盖全部 endpoints
+  const reconciledTabs = useMemo(() => {
+    const validIds = endpoints.map(e => e.id);
+    const validSet = new Set(validIds);
+    const left = leftTabIds.filter(id => validSet.has(id));
+    const leftSet = new Set(left);
+    const right = rightTabIds.filter(id => validSet.has(id) && !leftSet.has(id));
+    const assigned = new Set([...left, ...right]);
+    for (const ep of endpoints) {
+      if (assigned.has(ep.id)) continue;
+      if (ep.id === 'local') left.unshift(ep.id);
+      else right.push(ep.id);
+      assigned.add(ep.id);
     }
-  }, [endpoints, sessionId, rightEndpoint, leftEndpoint]);
+    const byId = new Map(endpoints.map(e => [e.id, e]));
+    return {
+      leftIds: left,
+      rightIds: right,
+      leftTabs: left.map(id => byId.get(id)!).filter(Boolean),
+      rightTabs: right.map(id => byId.get(id)!).filter(Boolean),
+    };
+  }, [endpoints, leftTabIds, rightTabIds]);
+
+  const leftTabs = reconciledTabs.leftTabs;
+  const rightTabs = reconciledTabs.rightTabs;
+
+  // 保证左右活动端点始终指向该侧真实拥有的标签
+  useEffect(() => {
+    if (reconciledTabs.leftIds.length === 0) {
+      if (leftEndpoint !== '') setLeftEndpoint('');
+    } else if (!reconciledTabs.leftIds.includes(leftEndpoint)) {
+      setLeftEndpoint(reconciledTabs.leftIds[0]);
+    }
+  }, [reconciledTabs.leftIds, leftEndpoint]);
+
+  useEffect(() => {
+    if (reconciledTabs.rightIds.length === 0) {
+      if (rightEndpoint !== '') setRightEndpoint('');
+    } else if (!reconciledTabs.rightIds.includes(rightEndpoint)) {
+      const preferred = sessionId && reconciledTabs.rightIds.includes(sessionId)
+        ? sessionId
+        : reconciledTabs.rightIds[0];
+      setRightEndpoint(preferred);
+    }
+  }, [reconciledTabs.rightIds, rightEndpoint, sessionId]);
+
+  const selectLeftEndpoint = useCallback((nextId: string) => {
+    if (nextId !== leftEndpoint) setLeftEndpoint(nextId);
+  }, [leftEndpoint]);
+
+  const selectRightEndpoint = useCallback((nextId: string) => {
+    if (nextId !== rightEndpoint) setRightEndpoint(nextId);
+  }, [rightEndpoint]);
+
+  const swapLeftRightPanes = useCallback(() => {
+    const nextLeftIds = [...reconciledTabs.rightIds];
+    const nextRightIds = [...reconciledTabs.leftIds];
+    const prevLeft = leftEndpoint;
+    const prevRight = rightEndpoint;
+    setLeftTabIds(nextLeftIds);
+    setRightTabIds(nextRightIds);
+    setLeftEndpoint(prevRight);
+    setRightEndpoint(prevLeft);
+  }, [reconciledTabs.leftIds, reconciledTabs.rightIds, leftEndpoint, rightEndpoint]);
+
+  const handleTabDrop = useCallback((
+    targetSide: 'left' | 'right',
+    targetEndpointId?: string,
+    payloadOverride?: { side: 'left' | 'right'; endpointId: string },
+  ) => {
+    const drag = payloadOverride || draggingTab;
+    setDraggingTab(null);
+    if (!drag) return;
+
+    const curLeft = [...reconciledTabs.leftIds];
+    const curRight = [...reconciledTabs.rightIds];
+
+    if (drag.side === targetSide) {
+      // 同侧拖动：调整该侧标签顺序
+      if (!targetEndpointId || targetEndpointId === drag.endpointId) return;
+      const list = targetSide === 'left' ? curLeft : curRight;
+      const fromIdx = list.indexOf(drag.endpointId);
+      const toIdx = list.indexOf(targetEndpointId);
+      if (fromIdx < 0 || toIdx < 0) return;
+      const [moved] = list.splice(fromIdx, 1);
+      list.splice(toIdx, 0, moved);
+      if (targetSide === 'left') setLeftTabIds(list);
+      else setRightTabIds(list);
+      return;
+    }
+
+    // 跨侧拖动（真 Xftp 行为）：把标签从源侧移入目标侧；
+    // 若源侧只剩这 1 个标签且目标侧有标签，自动把目标侧当前激活标签换给源侧，保证双窗格均可用。
+    const sourceList = drag.side === 'left' ? curLeft : curRight;
+    const targetList = targetSide === 'left' ? curLeft : curRight;
+    const srcIdx = sourceList.indexOf(drag.endpointId);
+    if (srcIdx < 0) return;
+
+    sourceList.splice(srcIdx, 1);
+
+    if (sourceList.length === 0 && targetList.length >= 1) {
+      const swapCandidate = targetSide === 'left' ? leftEndpoint : rightEndpoint;
+      const swapIdx = targetList.indexOf(swapCandidate);
+      const movedBack = swapIdx >= 0 ? targetList.splice(swapIdx, 1)[0] : targetList.shift()!;
+      if (movedBack) {
+        sourceList.push(movedBack);
+        if (drag.side === 'left') setLeftEndpoint(movedBack);
+        else setRightEndpoint(movedBack);
+      }
+    } else if (sourceList.length > 0) {
+      if (drag.side === 'left' && leftEndpoint === drag.endpointId) setLeftEndpoint(sourceList[0]);
+      if (drag.side === 'right' && rightEndpoint === drag.endpointId) setRightEndpoint(sourceList[0]);
+    }
+
+    const insertIdx = targetEndpointId ? targetList.indexOf(targetEndpointId) : -1;
+    if (insertIdx >= 0) targetList.splice(insertIdx, 0, drag.endpointId);
+    else targetList.push(drag.endpointId);
+
+    setLeftTabIds(curLeft);
+    setRightTabIds(curRight);
+    if (targetSide === 'left') setLeftEndpoint(drag.endpointId);
+    else setRightEndpoint(drag.endpointId);
+  }, [draggingTab, reconciledTabs.leftIds, reconciledTabs.rightIds, leftEndpoint, rightEndpoint]);
+
+  // 自动淡出状态提示（固定在顶栏内，不抖动边框）
+  useEffect(() => {
+    if (!transferNotice) return;
+    const timer = setTimeout(() => setTransferNotice(''), 3500);
+    return () => clearTimeout(timer);
+  }, [transferNotice]);
+
+  // 已同步的远程编辑会话短暂展示 3.5s 后自动清理，不再残留无用提示横幅
+  const syncedEditTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  useEffect(() => {
+    const timers = syncedEditTimersRef.current;
+    const desktop = window.traceDesktop;
+    if (!desktop?.remoteEdits) return;
+    for (const s of editSessions) {
+      if (s.state === 'synced' && !s.dirty && !timers.has(s.id)) {
+        const timer = setTimeout(() => {
+          timers.delete(s.id);
+          void desktop.remoteEdits.discard(s.id).catch(() => {});
+          editSessionsRef.current.delete(s.id);
+          setEditSessions(prev => prev.filter(item => item.id !== s.id));
+        }, 3500);
+        timers.set(s.id, timer);
+      }
+    }
+  }, [editSessions]);
+
+  useEffect(() => {
+    const timers = syncedEditTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+    };
+  }, []);
 
   const endpointHome = (id: string): string =>
     endpoints.find(e => e.id === id)?.home || '/home';
 
   useEffect(() => {
     if (!openLocation?.path || !endpoints.some(endpoint => endpoint.id === openLocation.sessionId)) return;
-    if (leftEndpoint === openLocation.sessionId) setLeftEndpoint('local');
+    // 确保目标集群在右侧激活（若当前在左侧则激活左侧或切到右侧）
+    if (reconciledTabs.leftIds.includes(openLocation.sessionId)) {
+      setLeftEndpoint(openLocation.sessionId);
+      rememberEndpointPath(endpointPathsRef.current, openLocation.sessionId, openLocation.path);
+      dispatch({
+        type: 'pane/navigate',
+        side: 'local',
+        path: openLocation.path,
+        entries: [],
+        loading: true,
+      });
+      return;
+    }
     setRightEndpoint(openLocation.sessionId);
     rememberEndpointPath(endpointPathsRef.current, openLocation.sessionId, openLocation.path);
     dispatch({
@@ -313,29 +560,44 @@ export default function FileTransferWorkspace({
 
   // 统一的跨端点传输：src/dst 各自可以是 local 或任一集群
   const transferBetween = useCallback(
-    async (srcEndpoint: string, sourcePaths: string[], dstEndpoint: string, targetPath: string) => {
+    async (srcEndpoint: string, sourcePaths: string[], dstEndpoint: string, targetPath: string, protectExisting = false) => {
       if (!srcEndpoint || !dstEndpoint || srcEndpoint === dstEndpoint || sourcePaths.length === 0) return;
+      if (!targetPath || (dstEndpoint === 'local' && isLocalDrivesRoot(targetPath))) {
+        setTransferError('请先在目标窗格打开接收文件的目录。');
+        return;
+      }
       const desktop = window.traceDesktop;
       const profileFor = (sid: string) => resolveTransferProfileId({
-        activeProfileId: state.activeProfileId,
-        profileId,
+        profileId: sid === sessionId ? profileId : undefined,
         sessionId: sid,
       });
+      let queued = 0;
+      const onQueued = (tasks: TransferTask[]) => {
+        queued += tasks.length;
+        for (const task of tasks) {
+          if (!removedTransfers.current.has(task.id)) dispatch({ type: 'transfer/upsert', task });
+        }
+      };
+      const validateSource = (entry: FileEntry) => {
+        if (protectExisting && entry.kind !== 'file') throw new Error(`源文件已变化：${entry.name}`);
+        return entry;
+      };
       try {
         setTransferError('');
+        setTransferNotice('');
         if (srcEndpoint === 'local') {
           if (!desktop) return;
           // 上传：本地 → dstEndpoint 集群
           const expansion = await expandForUpload(sourcePaths, targetPath, {
-            statLocal: p => desktop.localFiles.stat(p),
+            statLocal: async p => validateSource(await desktop.localFiles.stat(p)),
             walkLocal: p => desktop.localFiles.walk(p),
           });
-          if (expansion.truncated) console.warn('[transfer] 文件夹条目过多，已按 5000 项上限截断');
+          if (expansion.truncated) setTransferError('文件夹条目超过 5000 项上限，本次仅传输了前 5000 项，其余未传——请拆分成多个子文件夹分批传输');
           for (const dir of expansion.targetDirs) {
             try { await mkdirRemote(dstEndpoint, dir); } catch { /* 已存在则忽略 */ }
           }
           try {
-            const tasks = await enqueueInBatches(dstEndpoint, expansion.files.map(f => ({
+            await enqueueInBatches(dstEndpoint, expansion.files.map(f => ({
               profileId: profileFor(dstEndpoint),
               sessionId: dstEndpoint,
               direction: 'upload' as const,
@@ -345,17 +607,17 @@ export default function FileTransferWorkspace({
               totalBytes: f.totalBytes,
               transferredBytes: 0,
               conflictPolicy: 'overwrite' as const,
+              protectExisting,
               verificationMode: 'size' as const,
               retryCount: 0,
-            })));
-            for (const task of tasks) dispatch({ type: 'transfer/upsert', task });
+            })), onQueued);
           } catch (err) { console.error('Failed to enqueue uploads:', err); throw err; }
           return;
         }
 
         // 源为集群：按目标端类型展开（下载必须走 Windows 本地路径映射，互传走 posix 映射）
         const remoteDeps = {
-          statRemote: async (p: string) => (await statRemote(srcEndpoint, p)).entry,
+          statRemote: async (p: string) => validateSource((await statRemote(srcEndpoint, p)).entry),
           walkRemote: (p: string) => walkRemote(srcEndpoint, p),
         };
 
@@ -363,12 +625,12 @@ export default function FileTransferWorkspace({
           if (!desktop) return;
           // 下载：srcEndpoint 集群 → 本地（expandForDownload 产出 Windows 本地路径）
           const expansion = await expandForDownload(sourcePaths, targetPath, remoteDeps);
-          if (expansion.truncated) console.warn('[transfer] 文件夹条目过多，已按 5000 项上限截断');
+          if (expansion.truncated) setTransferError('文件夹条目超过 5000 项上限，本次仅传输了前 5000 项，其余未传——请拆分成多个子文件夹分批传输');
           for (const dir of expansion.targetDirs) {
             try { await desktop.localFiles.mkdir(dir); } catch { /* 已存在则忽略 */ }
           }
           try {
-            const tasks = await enqueueInBatches(srcEndpoint, expansion.files.map(f => ({
+            await enqueueInBatches(srcEndpoint, expansion.files.map(f => ({
               profileId: profileFor(srcEndpoint),
               sessionId: srcEndpoint,
               direction: 'download' as const,
@@ -378,10 +640,10 @@ export default function FileTransferWorkspace({
               totalBytes: f.totalBytes,
               transferredBytes: 0,
               conflictPolicy: 'overwrite' as const,
+              protectExisting,
               verificationMode: 'size' as const,
               retryCount: 0,
-            })));
-            for (const task of tasks) dispatch({ type: 'transfer/upsert', task });
+            })), onQueued);
           } catch (err) { console.error('Failed to enqueue downloads:', err); throw err; }
           return;
         }
@@ -390,12 +652,12 @@ export default function FileTransferWorkspace({
         // 展开目录与创建目标层级之前先检查/补足源、目标及父目录权限。
         await preflightRemoteCopy(srcEndpoint, sourcePaths[0], dstEndpoint, targetPath);
         const expansion = await expandForRemoteCopy(sourcePaths, targetPath, remoteDeps);
-        if (expansion.truncated) console.warn('[transfer] 文件夹条目过多，已按 5000 项上限截断');
+        if (expansion.truncated) setTransferError('文件夹条目超过 5000 项上限，本次仅传输了前 5000 项，其余未传——请拆分成多个子文件夹分批传输');
         for (const dir of expansion.targetDirs) {
           try { await mkdirRemote(dstEndpoint, dir); } catch { /* 已存在则忽略 */ }
         }
         try {
-          const tasks = await enqueueInBatches(dstEndpoint, expansion.files.map(f => ({
+          await enqueueInBatches(dstEndpoint, expansion.files.map(f => ({
             profileId: profileFor(dstEndpoint),
             sessionId: dstEndpoint,
             sourceSessionId: srcEndpoint,
@@ -407,17 +669,20 @@ export default function FileTransferWorkspace({
             totalBytes: f.totalBytes,
             transferredBytes: 0,
             conflictPolicy: 'overwrite' as const,
+            protectExisting,
             verificationMode: 'size' as const,
             retryCount: 0,
-          })));
-          for (const task of tasks) dispatch({ type: 'transfer/upsert', task });
+          })), onQueued);
         } catch (err) { console.error('Failed to enqueue remote-copies:', err); throw err; }
       } catch (err) {
         console.error('Failed to expand transfer sources:', err);
-        setTransferError(toDisplayError(err, '文件传输准备失败'));
+        setTransferError(`${queued ? `已加入 ${queued} 项，随后提交失败。 ` : ''}${toDisplayError(err, '文件传输准备失败')}`);
+        setQueueReload(count => count + 1);
+      } finally {
+        if (queued > 0) setTransferNotice(`已加入队列 ${queued} 项`);
       }
     },
-    [state.activeProfileId, profileId],
+    [profileId, sessionId],
   );
 
   // 面板拖放：目标面板收到源面板的拖拽
@@ -498,14 +763,13 @@ export default function FileTransferWorkspace({
   // 右键"传输到另一侧"
   const handleLeftTransfer = useCallback(
     (paths: string[]) => {
-      void transferBetween(leftEndpoint, paths, rightEndpoint, state.remote.path || endpointHome(rightEndpoint));
+      void transferBetween(leftEndpoint, paths, rightEndpoint, state.remote.path);
     },
     [transferBetween, leftEndpoint, rightEndpoint, state.remote.path],
   );
   const handleRightTransfer = useCallback(
     (paths: string[]) => {
-      const target = leftEndpoint === 'local' ? (state.local.path || 'C:\\') : (state.local.path || endpointHome(leftEndpoint));
-      void transferBetween(rightEndpoint, paths, leftEndpoint, target);
+      void transferBetween(rightEndpoint, paths, leftEndpoint, state.local.path);
     },
     [transferBetween, rightEndpoint, leftEndpoint, state.local.path],
   );
@@ -768,15 +1032,21 @@ export default function FileTransferWorkspace({
     if (!task) return;
     dispatch({ type: 'transfer/upsert', task: { ...task, ...patch } });
     const ownerSessionId = task.sessionId || sessionId;
-    if (!ownerSessionId) {
-      dispatch({ type: 'transfer/upsert', task });
-      return;
-    }
     try {
+      if (!ownerSessionId) throw new Error('请先连接来源集群');
       await operation(ownerSessionId, id);
     } catch (err) {
       console.error(`Failed to ${label} transfer:`, err);
-      dispatch({ type: 'transfer/upsert', task });
+      // 回滚只还原本操作改动的字段：不能用操作前的完整旧快照覆盖
+      // 等待期间由 socket 推送的新进度/终态（会抹掉 transferredBytes 等新字段）。
+      const latest = transfersRef.current[id];
+      if (latest && latest.updatedAt === task.updatedAt && latest.sessionId === task.sessionId) {
+        const rollback: Record<string, unknown> = {};
+        for (const key of Object.keys(patch) as Array<keyof TransferTask>) {
+          rollback[key] = task[key];
+        }
+        dispatch({ type: 'transfer/upsert', task: { ...latest, ...rollback } });
+      }
       setTransferError(`${label}失败：${toDisplayError(err, '请稍后重试')}`);
       setPaneRefreshToken(token => token + 1);
     }
@@ -795,9 +1065,28 @@ export default function FileTransferWorkspace({
     [runQueueOperation],
   );
   const handleRetry = useCallback(
-    (id: string) => runQueueOperation(id, { state: 'queued', transferredBytes: 0, bytesPerSecond: 0 }, retryTransfer, '重试'),
+    (id: string) => runQueueOperation(id, { state: 'queued', bytesPerSecond: 0 }, retryTransfer, '重试'),
     [runQueueOperation],
   );
+  // 删除成功后记录任务 ID，避免旧队列快照重新显示它。
+  // 任何状态均可一键删除（force=true 自动先停止再删除 .part）。
+  const handleRemove = useCallback(async (id: string) => {
+    const task = transfersRef.current[id];
+    if (!task) return;
+    const ownerSessionId = task.sessionId || sessionId;
+    const isActive = task.state === 'running' || task.state === 'queued' || task.state === 'retrying' || task.state === 'paused';
+    try {
+      if (ownerSessionId) {
+        await removeTransfer(ownerSessionId, id, { force: isActive });
+      }
+      removedTransfers.current.add(id);
+      dispatch({ type: 'transfer/removed', id });
+      setTransferError('');
+    } catch (err) {
+      console.error('Failed to remove transfer:', err);
+      setTransferError(`删除失败：${toDisplayError(err, '请稍后重试')}`);
+    }
+  }, [sessionId]);
 
   const handlePauseAll = useCallback(() => {
     const ids = Object.values(transfersRef.current)
@@ -813,6 +1102,12 @@ export default function FileTransferWorkspace({
     void Promise.allSettled(ids.map(handleResume));
   }, [handleResume]);
 
+  const handleRetryFailed = useCallback(async () => {
+    setTransferError('');
+    const failed = Object.values(transfersRef.current).filter(task => task.state === 'failed');
+    for (const task of failed) await handleRetry(task.id);
+  }, [handleRetry]);
+
   const handleCancelAll = useCallback(() => {
     const ids = Object.values(transfersRef.current)
       .filter(task => ['queued', 'running', 'paused', 'retrying'].includes(task.state))
@@ -825,51 +1120,23 @@ export default function FileTransferWorkspace({
   const handleClearCompleted = useCallback(async () => {
     const completed = Object.values(state.transfers)
       .filter(task => task.state === 'completed' || task.state === 'cancelled');
-    for (const task of completed) dispatch({ type: 'transfer/removed', id: task.id });
     const sessionIds = new Set(completed.map(task => task.sessionId || sessionId).filter(Boolean) as string[]);
-    try {
-      await Promise.all([...sessionIds].map(ownerSessionId => clearCompletedTransfers(ownerSessionId)));
-    } catch (err) {
-      for (const task of completed) dispatch({ type: 'transfer/upsert', task });
-      setTransferError(`清除失败：${toDisplayError(err, '请稍后重试')}`);
-      setPaneRefreshToken(token => token + 1);
+    const results = await Promise.allSettled([...sessionIds].map(ownerSessionId => clearCompletedTransfers(ownerSessionId)));
+    for (const result of results) {
+      if (result.status === 'rejected') {
+        setTransferError(`清除失败：${toDisplayError(result.reason, '请稍后重试')}`);
+        continue;
+      }
+      for (const id of result.value.removed) {
+        removedTransfers.current.add(id);
+        dispatch({ type: 'transfer/removed', id });
+      }
     }
   }, [state.transfers, sessionId]);
 
-  const handleSyncApply = useCallback(
-    (actions: any[]) => {
-      // Enqueue transfer tasks for each action
-      for (const action of actions) {
-        if (action.kind === 'upload' || action.kind === 'download') {
-          const direction = action.kind as 'upload' | 'download';
-          const task: TransferTask = {
-            id: uuidv4(),
-            profileId: resolveTransferProfileId({
-              activeProfileId: state.activeProfileId,
-              profileId,
-              sessionId,
-            }),
-            sessionId: sessionId ?? undefined,
-            direction,
-            localPath: direction === 'upload' ? action.sourcePath : action.targetPath,
-            remotePath: direction === 'upload' ? action.targetPath : action.sourcePath,
-            temporaryPath: '',
-            totalBytes: action.size,
-            transferredBytes: 0,
-            bytesPerSecond: 0,
-            state: 'queued',
-            conflictPolicy: 'ask',
-            verificationMode: 'size',
-            retryCount: 0,
-            createdAt: Date.now(),
-            updatedAt: Date.now(),
-          };
-          dispatch({ type: 'transfer/upsert', task });
-        }
-      }
-    },
-    [state.activeProfileId, profileId, sessionId],
-  );
+  const handleSyncApply = (paths: string[], reverse: boolean) => reverse
+    ? transferBetween(rightEndpoint, paths, leftEndpoint, state.local.path, true)
+    : transferBetween(leftEndpoint, paths, rightEndpoint, state.remote.path, true);
 
   // SearchPanel onNavigate wrappers (only passes path, pane handlers need more args)
   const handleSearchNavigateLocal = useCallback(
@@ -899,7 +1166,7 @@ export default function FileTransferWorkspace({
   // Auto-navigate panes to default paths when connected / endpoint switched
   useEffect(() => {
     if (!connected) return;
-    if (!state.local.path) {
+    if (leftEndpoint && !state.local.path) {
       dispatch({
         type: 'pane/navigate',
         side: 'local',
@@ -912,7 +1179,7 @@ export default function FileTransferWorkspace({
         loading: true,
       });
     }
-    if (!state.remote.path) {
+    if (rightEndpoint && !state.remote.path) {
       dispatch({
         type: 'pane/navigate',
         side: 'remote',
@@ -932,40 +1199,53 @@ export default function FileTransferWorkspace({
   useEffect(() => {
     const prev = prevEndpointsRef.current;
     if (prev.left !== leftEndpoint) {
-      rememberEndpointPath(endpointPathsRef.current, prev.left, state.local.path);
-      dispatch({
-        type: 'pane/navigate',
-        side: 'local',
-        path: endpointPathOrDefault(
-          endpointPathsRef.current,
-          leftEndpoint,
-          leftEndpoint === 'local' ? LOCAL_DRIVES_ROOT : endpointHome(leftEndpoint),
-        ),
-        entries: [],
-        loading: true,
-      });
+      if (prev.left) rememberEndpointPath(endpointPathsRef.current, prev.left, state.local.path);
+      dispatch({ type: 'pane/deselectAll', side: 'local' });
+      if (leftEndpoint) {
+        dispatch({
+          type: 'pane/navigate',
+          side: 'local',
+          path: endpointPathOrDefault(
+            endpointPathsRef.current,
+            leftEndpoint,
+            leftEndpoint === 'local' ? LOCAL_DRIVES_ROOT : endpointHome(leftEndpoint),
+          ),
+          entries: [],
+          loading: true,
+        });
+      }
     }
     if (prev.right !== rightEndpoint) {
-      rememberEndpointPath(endpointPathsRef.current, prev.right, state.remote.path);
-      dispatch({
-        type: 'pane/navigate',
-        side: 'remote',
-        path: endpointPathOrDefault(
-          endpointPathsRef.current,
-          rightEndpoint,
-          rightEndpoint === 'local' ? LOCAL_DRIVES_ROOT : endpointHome(rightEndpoint),
-        ),
-        entries: [],
-        loading: true,
-      });
+      if (prev.right) rememberEndpointPath(endpointPathsRef.current, prev.right, state.remote.path);
+      dispatch({ type: 'pane/deselectAll', side: 'remote' });
+      if (rightEndpoint) {
+        dispatch({
+          type: 'pane/navigate',
+          side: 'remote',
+          path: endpointPathOrDefault(
+            endpointPathsRef.current,
+            rightEndpoint,
+            rightEndpoint === 'local' ? LOCAL_DRIVES_ROOT : endpointHome(rightEndpoint),
+          ),
+          entries: [],
+          loading: true,
+        });
+      }
     }
     prevEndpointsRef.current = { left: leftEndpoint, right: rightEndpoint };
   }, [leftEndpoint, rightEndpoint]);
 
   // 盘符列表层级（此电脑）没有可搜索的本地目录，禁用搜索入口
   const searchBlocked =
-    (leftEndpoint === 'local' && isLocalDrivesRoot(state.local.path))
-    || (rightEndpoint === 'local' && isLocalDrivesRoot(state.remote.path));
+    (!leftEndpoint || (leftEndpoint === 'local' && isLocalDrivesRoot(state.local.path)))
+    && (!rightEndpoint || (rightEndpoint === 'local' && isLocalDrivesRoot(state.remote.path)));
+  const leftReady = Boolean(leftEndpoint && state.local.path && !state.local.loading && !state.local.error
+    && (leftEndpoint !== 'local' || !isLocalDrivesRoot(state.local.path)));
+  const rightReady = Boolean(rightEndpoint && state.remote.path && !state.remote.loading && !state.remote.error
+    && (rightEndpoint !== 'local' || !isLocalDrivesRoot(state.remote.path)));
+  const pairedEndpoints = Boolean(leftEndpoint && rightEndpoint && leftEndpoint !== rightEndpoint);
+  const leftLabel = endpoints.find(endpoint => endpoint.id === leftEndpoint)?.label ?? leftEndpoint;
+  const rightLabel = endpoints.find(endpoint => endpoint.id === rightEndpoint)?.label ?? rightEndpoint;
 
   return (
     <FileTransferDrawer
@@ -976,43 +1256,68 @@ export default function FileTransferWorkspace({
       onToggleMaximize={handleToggleMaximize}
     >
       <div className="flex flex-col h-full">
-        {/* Status bar */}
-        <div className="px-4 py-2 border-b border-scholar-700/50 flex items-center justify-between shrink-0">
-          <span className="text-xs text-scholar-400">
-            {state.activeProfileId
-              ? `\u5DF2\u8FDE\u63A5: ${state.activeProfileId}`
-              : '\u672A\u8FDE\u63A5'}
-          </span>
-          <span className="text-xs text-scholar-500">
+        {/* Status bar（固定单行高度，传输提示内联渲染不造成界面上下跳动） */}
+        <div className="px-4 h-9 border-b border-scholar-700/50 flex items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="text-xs text-scholar-400 shrink-0">
+              {endpoints.some(endpoint => endpoint.id !== 'local')
+                ? `${endpoints.filter(endpoint => endpoint.id !== 'local').length} 个集群存储已连接`
+                : '本地文件'}
+            </span>
+            {transferNotice && !transferError && (
+              <span className="file-transfer-inline-notice" role="status">
+                <span>{transferNotice}</span>
+                <button type="button" onClick={() => setTransferNotice('')} aria-label="关闭传输提示">×</button>
+              </span>
+            )}
+          </div>
+          <span className="text-xs text-scholar-500 tabular-nums shrink-0">
             {state.summary.active > 0
-              ? `${state.summary.active} \u4E2A\u8FDB\u884C\u4E2D`
+              ? `${state.summary.active} 个进行中`
               : ''}
           </span>
         </div>
         {transferError && (
-          <div className="px-4 py-2 border-b border-red-500/30 bg-red-500/10 text-xs text-red-300 flex items-center justify-between gap-3">
+          <div className="px-4 py-1.5 border-b border-red-500/30 bg-red-500/10 text-xs text-red-300 flex items-center justify-between gap-3 shrink-0">
             <span className="break-words" role="alert">{transferError}</span>
             <button type="button" className="shrink-0 hover:text-white" onClick={() => setTransferError('')} aria-label="关闭错误">×</button>
           </div>
         )}
 
-        {/* Toolbar for search/sync（选择路径模式下隐藏） */}
+        {/* Toolbar for search/sync/swap（选择路径模式下隐藏） */}
         {connected && !pickFolder && (
           <div className="file-transfer-toolbar">
+            {onConnectStorage && <button type="button" className="toolbar-btn" onClick={onConnectStorage}>连接集群存储</button>}
+            <button
+              type="button"
+              className="toolbar-btn"
+              onClick={swapLeftRightPanes}
+              disabled={!pairedEndpoints}
+              title="互换左右两侧窗格的标签端点"
+              data-testid="toolbar-swap-btn"
+            >
+              <ArrowLeftRight size={14} /> 互换左右
+            </button>
             <button
               className="toolbar-btn"
               onClick={() => setSearchOpen((o) => !o)}
               disabled={searchBlocked}
               data-testid="toolbar-search-btn"
             >
-              搜索
+              <Search size={14} /> 搜索
             </button>
             <button
               className="toolbar-btn"
               onClick={() => setSyncOpen((o) => !o)}
+              disabled={!pairedEndpoints || !leftReady || !rightReady}
+              title="请在两个不同的存储端点打开目录"
               data-testid="toolbar-sync-btn"
             >
-              同步
+              <GitCompareArrows size={14} /> 比较目录
+            </button>
+            <button type="button" className="toolbar-btn" disabled={!endpoints.some(endpoint => endpoint.id !== 'local')}
+              onClick={() => { setTransferError(''); setQueueReload(count => count + 1); }}>
+              <RefreshCw size={14} /> 刷新队列
             </button>
           </div>
         )}
@@ -1058,11 +1363,22 @@ export default function FileTransferWorkspace({
                 >×</button>
               </div>
             ))}
+            {editSessions.length > 1 && (
+              <button
+                type="button"
+                className="remote-edit-clear-all"
+                onClick={() => {
+                  for (const s of editSessions) void discardEditSession(s);
+                }}
+              >
+                全部清除
+              </button>
+            )}
           </div>
         )}
 
         {/* Main content area */}
-        <div className="flex-1 flex min-h-0">
+        <div className={`flex-1 flex min-h-0${pickFolder ? '' : ' file-transfer-panes'}`}>
           {connected ? (
             pickFolder ? (
               /* 选择路径模式：仅远程窗格 */
@@ -1088,23 +1404,45 @@ export default function FileTransferWorkspace({
               </div>
             ) : (
             <>
-              {/* Dual panes - side by side，各自可切换端点（本地/任一集群） */}
-              <div className="flex-1 min-w-[320px] border-r border-scholar-700/50 relative flex flex-col">
-                <EndpointTabs
-                  endpoints={endpoints}
+              {/* Xftp 风格双窗格：左右独立视觉色标，标签绝不变灰，支持同侧排序和跨侧拖动切换 */}
+              <div className="file-transfer-pane-slot xftp-pane-slot-left flex-1 min-w-0 border-r border-scholar-700/60 relative flex flex-col">
+                <XftpPaneTabBar
+                  side="left"
+                  endpoints={leftTabs}
                   value={leftEndpoint}
-                  exclude={rightEndpoint}
-                  onChange={setLeftEndpoint}
+                  otherValue={rightEndpoint}
+                  onSelect={selectLeftEndpoint}
+                  onDragStart={endpointId => setDraggingTab({ side: 'left', endpointId })}
+                  onDragEnd={() => setDraggingTab(null)}
+                  onDropOnTab={(targetId, payload) => handleTabDrop('left', targetId, payload)}
+                  onDropOnBar={(payload) => handleTabDrop('left', undefined, payload)}
                 />
+                {pairedEndpoints && <button type="button" className="file-transfer-send file-transfer-send-left"
+                  title={`发送到 ${rightLabel} · ${state.remote.path}`}
+                  disabled={!leftReady || !rightReady || state.local.selected.size === 0}
+                  onClick={() => handleLeftTransfer([...state.local.selected])}>
+                  <ArrowRight size={14} /> 发送至右侧{state.local.selected.size > 0 && `（${state.local.selected.size}）`}
+                </button>}
                 <div className="flex-1 min-h-0 relative">
-                  {leftEndpoint === 'local' ? (
+                  {!leftEndpoint ? (
+                    <div className="file-transfer-empty">
+                      <HardDrive size={26} className="opacity-50" />
+                      <span>左侧暂无标签</span>
+                      <span className="text-xs text-scholar-500">可将右侧标签拖至此处，或连接新的集群存储</span>
+                      {onConnectStorage && (
+                        <button type="button" className="file-transfer-retry-btn" onClick={onConnectStorage}>
+                          连接集群存储
+                        </button>
+                      )}
+                    </div>
+                  ) : leftEndpoint === 'local' ? (
                     <LocalFilePane
                       paneState={state.local}
                       onNavigate={handleLocalNavigate}
                       onSelect={handleLocalSelect}
                       onDeselectAll={handleLocalDeselectAll}
                       onDrop={handleDropOnLeft}
-                      onTransfer={handleLeftTransfer}
+                      onTransfer={pairedEndpoints && rightReady ? handleLeftTransfer : undefined}
                       onCopyFiles={copyFromLeft}
                       onCutFiles={cutFromLeft}
                       onPasteFiles={pasteIntoLeft}
@@ -1123,7 +1461,7 @@ export default function FileTransferWorkspace({
                       onSelect={handleLocalSelect}
                       onDeselectAll={handleLocalDeselectAll}
                       onDrop={handleDropOnLeft}
-                      onTransfer={handleLeftTransfer}
+                      onTransfer={pairedEndpoints && rightReady ? handleLeftTransfer : undefined}
                       onCopyFiles={copyFromLeft}
                       onCutFiles={cutFromLeft}
                       onPasteFiles={pasteIntoLeft}
@@ -1134,7 +1472,7 @@ export default function FileTransferWorkspace({
                     />
                   )}
                   {/* Search panel overlaid on left pane */}
-                  {searchOpen && (
+                  {searchOpen && leftEndpoint && (
                     <SearchPanel
                       open={searchOpen}
                       root={state.local.path}
@@ -1146,22 +1484,44 @@ export default function FileTransferWorkspace({
                   )}
                 </div>
               </div>
-              <div className="flex-1 min-w-[320px] relative flex flex-col">
-                <EndpointTabs
-                  endpoints={endpoints}
+              <div className="file-transfer-pane-slot xftp-pane-slot-right flex-1 min-w-0 relative flex flex-col">
+                <XftpPaneTabBar
+                  side="right"
+                  endpoints={rightTabs}
                   value={rightEndpoint}
-                  exclude={leftEndpoint}
-                  onChange={setRightEndpoint}
+                  otherValue={leftEndpoint}
+                  onSelect={selectRightEndpoint}
+                  onDragStart={endpointId => setDraggingTab({ side: 'right', endpointId })}
+                  onDragEnd={() => setDraggingTab(null)}
+                  onDropOnTab={(targetId, payload) => handleTabDrop('right', targetId, payload)}
+                  onDropOnBar={(payload) => handleTabDrop('right', undefined, payload)}
                 />
+                {pairedEndpoints && <button type="button" className="file-transfer-send file-transfer-send-right"
+                  title={`发送到 ${leftLabel} · ${state.local.path}`}
+                  disabled={!leftReady || !rightReady || state.remote.selected.size === 0}
+                  onClick={() => handleRightTransfer([...state.remote.selected])}>
+                  <ArrowLeft size={14} /> 发送至左侧{state.remote.selected.size > 0 && `（${state.remote.selected.size}）`}
+                </button>}
                 <div className="flex-1 min-h-0 relative">
-                  {rightEndpoint === 'local' ? (
+                  {!rightEndpoint ? (
+                    <div className="file-transfer-empty">
+                      <Server size={26} className="opacity-50" />
+                      <span>尚未连接集群存储</span>
+                      <span className="text-xs text-scholar-500">连接集群后标签将自动出现在右侧；支持拖拽标签在左右窗格间自由移动</span>
+                      {onConnectStorage && (
+                        <button type="button" className="file-transfer-retry-btn" onClick={onConnectStorage}>
+                          连接集群存储
+                        </button>
+                      )}
+                    </div>
+                  ) : rightEndpoint === 'local' ? (
                     <LocalFilePane
                       paneState={state.remote}
                       onNavigate={handleRemoteNavigate}
                       onSelect={handleRemoteSelect}
                       onDeselectAll={handleRemoteDeselectAll}
                       onDrop={handleDropOnRight}
-                      onTransfer={handleRightTransfer}
+                      onTransfer={pairedEndpoints && leftReady ? handleRightTransfer : undefined}
                       onCopyFiles={copyFromRight}
                       onCutFiles={cutFromRight}
                       onPasteFiles={pasteIntoRight}
@@ -1180,7 +1540,7 @@ export default function FileTransferWorkspace({
                       onSelect={handleRemoteSelect}
                       onDeselectAll={handleRemoteDeselectAll}
                       onDrop={handleDropOnRight}
-                      onTransfer={handleRightTransfer}
+                      onTransfer={pairedEndpoints && leftReady ? handleRightTransfer : undefined}
                       onCopyFiles={copyFromRight}
                       onCutFiles={cutFromRight}
                       onPasteFiles={pasteIntoRight}
@@ -1191,7 +1551,7 @@ export default function FileTransferWorkspace({
                     />
                   )}
                   {/* Search panel overlaid on right pane */}
-                  {searchOpen && (
+                  {searchOpen && rightEndpoint && (
                     <SearchPanel
                       open={searchOpen}
                       root={state.remote.path}
@@ -1236,6 +1596,8 @@ export default function FileTransferWorkspace({
           onResume={handleResume}
           onCancel={handleCancel}
           onRetry={handleRetry}
+          onRetryFailed={handleRetryFailed}
+          onRemove={handleRemove}
           onPauseAll={handlePauseAll}
           onResumeAll={handleResumeAll}
           onCancelAll={handleCancelAll}
@@ -1251,16 +1613,17 @@ export default function FileTransferWorkspace({
         />
 
         {/* Sync Planner */}
-        {syncOpen && (
+        {syncOpen && pairedEndpoints && leftReady && rightReady && (
           <SyncPlannerDialog
             open={syncOpen}
             onClose={() => setSyncOpen(false)}
             onApply={handleSyncApply}
-            sourceEntries={state.local.entries}
-            targetEntries={state.remote.entries}
-            sourceLabel="本地目录"
-            targetLabel="远程目录"
-            sourceSide="local"
+            leftEntries={state.local.entries}
+            rightEntries={state.remote.entries}
+            leftLabel={`${leftLabel} · ${state.local.path}`}
+            rightLabel={`${rightLabel} · ${state.remote.path}`}
+            leftIsLocal={leftEndpoint === 'local'}
+            rightIsLocal={rightEndpoint === 'local'}
           />
         )}
 
@@ -1287,42 +1650,112 @@ export default function FileTransferWorkspace({
   );
 }
 
-/** 面板端点选择器：本地 / 各已连接集群；禁用另一侧已选的端点 */
-function EndpointTabs({
+/** Xftp 风格可拖动端点标签栏：左右独立视觉色标，永不灰置，支持同侧排序与跨侧拖放切换 */
+function XftpPaneTabBar({
+  side,
   endpoints,
   value,
-  exclude,
-  onChange,
+  otherValue,
+  onSelect,
+  onDragStart,
+  onDragEnd,
+  onDropOnTab,
+  onDropOnBar,
 }: {
+  side: 'left' | 'right';
   endpoints: EndpointOption[];
   value: string;
-  exclude?: string;
-  onChange: (id: string) => void;
+  otherValue: string;
+  onSelect: (id: string) => void;
+  onDragStart: (endpointId: string) => void;
+  onDragEnd: () => void;
+  onDropOnTab: (targetId: string, payload?: { side: 'left' | 'right'; endpointId: string }) => void;
+  onDropOnBar: (payload?: { side: 'left' | 'right'; endpointId: string }) => void;
 }) {
+  const [dragOverBar, setDragOverBar] = useState(false);
+  const [dragOverTabId, setDragOverTabId] = useState<string | null>(null);
+
+  const readPayload = (dt: DataTransfer): { side: 'left' | 'right'; endpointId: string } | undefined => {
+    try {
+      const raw = dt.getData('application/x-trace-xftp-tab');
+      if (raw) return JSON.parse(raw);
+    } catch { /* ignore */ }
+    return undefined;
+  };
+
   return (
-    <div className="flex items-center gap-1 px-2 py-1 border-b border-scholar-700/50 overflow-x-auto shrink-0">
-      {endpoints.map(ep => {
-        const active = ep.id === value;
-        const disabled = ep.id === exclude;
-        return (
-          <button
-            key={ep.id}
-            type="button"
-            disabled={disabled}
-            onClick={() => onChange(ep.id)}
-            title={disabled ? '另一侧正在使用该端点' : ep.label}
-            className={`px-2 py-0.5 rounded text-[11px] whitespace-nowrap transition-colors ${
-              active
-                ? 'bg-accent/15 text-accent border border-accent/30 font-medium'
-                : disabled
-                ? 'text-scholar-600 cursor-not-allowed'
-                : 'text-scholar-400 hover:text-scholar-200 hover:bg-scholar-800/60 border border-transparent'
-            }`}
-          >
-            {ep.label}
-          </button>
-        );
-      })}
+    <div
+      className={`xftp-tab-bar xftp-tab-bar-${side}${dragOverBar ? ' is-drag-over' : ''}`}
+      data-testid={`xftp-tab-bar-${side}`}
+      onDragOver={e => {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        setDragOverBar(true);
+      }}
+      onDragLeave={() => {
+        setDragOverBar(false);
+        setDragOverTabId(null);
+      }}
+      onDrop={e => {
+        e.preventDefault();
+        setDragOverBar(false);
+        setDragOverTabId(null);
+        onDropOnBar(readPayload(e.dataTransfer));
+      }}
+    >
+      <span className={`xftp-side-badge xftp-side-badge-${side}`}>
+        {side === 'left' ? '左侧 · 本地/源' : '右侧 · 集群/目标'}
+      </span>
+      <div className="xftp-tab-list">
+        {endpoints.length === 0 ? (
+          <span className="text-[11px] text-scholar-500 px-1.5">
+            {side === 'right' ? '暂无集群（拖入标签或连接集群）' : '暂无标签（可将右侧标签拖入）'}
+          </span>
+        ) : endpoints.map(ep => {
+          const active = ep.id === value;
+          const isDropTarget = dragOverTabId === ep.id;
+          return (
+            <button
+              key={ep.id}
+              type="button"
+              draggable
+              data-xftp-tab="true"
+              data-side={side}
+              data-endpoint={ep.id}
+              aria-pressed={active}
+              onClick={() => onSelect(ep.id)}
+              onDragStart={e => {
+                e.dataTransfer.effectAllowed = 'move';
+                e.dataTransfer.setData('application/x-trace-xftp-tab', JSON.stringify({ side, endpointId: ep.id }));
+                onDragStart(ep.id);
+              }}
+              onDragEnd={() => {
+                setDragOverBar(false);
+                setDragOverTabId(null);
+                onDragEnd();
+              }}
+              onDragOver={e => {
+                e.preventDefault();
+                e.stopPropagation();
+                setDragOverTabId(ep.id);
+              }}
+              onDrop={e => {
+                e.preventDefault();
+                e.stopPropagation();
+                setDragOverBar(false);
+                setDragOverTabId(null);
+                onDropOnTab(ep.id, readPayload(e.dataTransfer));
+              }}
+              title={`${ep.label}（可同侧拖动排序，或拖到另一侧窗格自由切换）`}
+              className={`xftp-tab xftp-tab-${side}${active ? ' is-active' : ''}${isDropTarget ? ' is-drop-target' : ''}`}
+            >
+              <GripVertical size={11} className="xftp-tab-grip" aria-hidden="true" />
+              {ep.id === 'local' ? <HardDrive size={12} className="shrink-0" /> : <Server size={12} className="shrink-0" />}
+              <span className="truncate">{ep.label}</span>
+            </button>
+          );
+        })}
+      </div>
     </div>
   );
 }

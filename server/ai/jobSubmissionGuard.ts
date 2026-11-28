@@ -4,6 +4,7 @@ import path from 'node:path';
 import { DATA_ROOT } from '../paths';
 import { writeFileAtomic0600 } from '../dsh/fileUtils';
 import type { SchedulerKind } from '../cluster/schedulerProfile';
+import { findSchedulerSubmissions } from './submissionCommand';
 
 export interface JobSubmissionScope {
   sessionId: string;
@@ -44,6 +45,13 @@ interface PrepareOptions extends JobSubmissionScope {
 
 export const SUBMISSION_UNKNOWN_GUIDANCE = '提交结果未知：调度器可能已经接收作业。请先用调度器作业列表/历史记录核实，不能盲目重试或重新提交。';
 
+/** Public explanation; raw receipts and internal status codes stay in tool details. */
+export function submissionUnknownMessage(locale: 'zh-CN' | 'en-US' = 'zh-CN'): string {
+  return locale === 'en-US'
+    ? 'The job submission is awaiting verification. No reliable job ID was received, so automatic resubmission is paused to avoid duplicates.\n\nNext, check the current jobs and scheduler history against the script and submission time. If the job exists, recover its ID and monitoring. Retry only after confirming the scheduler did not accept it. You can ask: “Verify this submission and recover monitoring.”'
+    : '作业提交状态待核实。当前没有拿到可靠的作业号，已暂停自动重投，避免产生重复任务。\n\n下一步先按脚本和提交时间核对当前作业及调度器历史记录：找到作业后恢复作业号和监控；确认调度器没有接收后再重投。你可以直接回复“核查这次提交并恢复监控”。';
+}
+
 /** 只有远端进程明确以非零状态退出，才能认定提交命令被拒绝并释放防重记录。 */
 export function isDefiniteSubmissionRejection(error: unknown): boolean {
   const text = String(error instanceof Error ? error.message : error);
@@ -82,26 +90,7 @@ function explicitWorkingDirectory(command: string): string | undefined {
 }
 
 function submissionScript(command: string): { scheduler: string; script?: string } | undefined {
-  const schedulerMatch = command.match(/\b(bsub|sbatch|qsub|dsub)\b/i);
-  if (!schedulerMatch) return undefined;
-  const scheduler = schedulerMatch[1].toLowerCase();
-  const tail = command.slice((schedulerMatch.index ?? 0) + schedulerMatch[0].length);
-  if (scheduler === 'dsub' && !/^\s*(?:[^\n;&|]*\s)?-s(?:\s|$)/.test(tail)) return undefined;
-
-  if (scheduler === 'bsub') {
-    // A single '< file' is the common LSF script form. Do not treat a heredoc
-    // ('<<EOF') as a path; heredocs are fingerprinted from their full content.
-    const redirected = tail.match(/(?<!<)<(?!<)\s*((?:'[^']+'|"[^"]+"|[^\s;&|]+))/);
-    return { scheduler, script: redirected ? shellUnquote(redirected[1]) : undefined };
-  }
-
-  // sbatch/qsub conventionally take the script as the final positional token.
-  // Taking the last positional token also skips common option values such as
-  // `--partition normal`; discard a harmless follow-up command first.
-  const submitSegment = tail.split(/(?:&&|;|\n)/, 1)[0];
-  const tokens: string[] = submitSegment.match(/(?:'[^']*'|"[^"]*"|\S+)/g) ?? [];
-  const script = tokens.filter(token => !token.startsWith('-')).at(-1);
-  return { scheduler, script: script ? shellUnquote(script) : undefined };
+  return findSchedulerSubmissions(command)[0];
 }
 
 function shellQuote(value: string): string {

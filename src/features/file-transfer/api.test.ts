@@ -1,9 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { enqueueTransfersBatch, listRemoteFiles } from './api';
+import { enqueueTransfersBatch, listRemoteFiles, listTransfers } from './api';
 
 afterEach(() => vi.unstubAllGlobals());
 
 describe('file transfer API errors', () => {
+  it('unwraps queue snapshots from the server response', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ transfers: [{ id: 'active', state: 'running' }] })));
+    await expect(listTransfers('ssh-1')).resolves.toEqual([{ id: 'active', state: 'running' }]);
+  });
+
   it('throws a standard Error when the server returns a structured error object', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
       error: {

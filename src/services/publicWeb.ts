@@ -13,7 +13,7 @@ export function savePublicPreference(key: string, value: string) {
     body: JSON.stringify({ key, value }) }).then(async response => {
     if (!response.ok) throw new Error((await response.json()).error || '集群偏好设置保存失败');
     return true;
-  }).catch(error => { window.dispatchEvent(new CustomEvent('trace-persistence-error', { detail: error.message })); return false; });
+  }).catch(error => { window.dispatchEvent(new CustomEvent('trace_lab-persistence-error', { detail: error.message })); return false; });
 }
 
 export async function initializePublicWeb() {

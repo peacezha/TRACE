@@ -19,6 +19,35 @@ export interface SyncPlan {
   summary: { upload: number; download: number; delete: number; conflict: number; skip: number };
 }
 
+/** Plan a one-way copy of regular files whose names are available on the target. */
+export function buildMissingFilePlan(source: FileEntry[], target: FileEntry[], windowsTarget: boolean) {
+  const nameKey = (name: string) => windowsTarget ? name.toLowerCase() : name;
+  const targetNames = new Set(target.map(entry => nameKey(entry.name)));
+  const sourceNames = new Map<string, number>();
+  const files: FileEntry[] = [];
+  let existing = 0;
+  let skipped = 0;
+  for (const entry of source) {
+    const key = nameKey(entry.name);
+    sourceNames.set(key, (sourceNames.get(key) ?? 0) + 1);
+  }
+  for (const entry of source) {
+    const key = nameKey(entry.name);
+    const invalidWindowsName = windowsTarget && (/[<>:"|?*]|[. ]$/.test(entry.name)
+      || /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(entry.name)
+      || [...entry.name].some(character => character.charCodeAt(0) < 32));
+    if (entry.kind !== 'file' || !entry.name || /[\\/]/.test(entry.name)
+      || entry.name === '.' || entry.name === '..' || invalidWindowsName || sourceNames.get(key) !== 1) {
+      skipped++;
+    } else if (targetNames.has(key)) {
+      existing++;
+    } else {
+      files.push(entry);
+    }
+  }
+  return { files, existing, skipped };
+}
+
 function filesAreIdentical(a: FileEntry, b: FileEntry): boolean {
   return a.kind === b.kind && a.size === b.size && a.modifiedAt === b.modifiedAt;
 }

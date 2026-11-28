@@ -50,7 +50,7 @@ function seedVisionArtifact(dataRoot: string, name = 'R16_D_view.png', bytes = B
 
 describe('local file routes', () => {
   it('streams HTML and its relative CSS within the report directory', async () => {
-    const root = makeTempDir('trace-html-stream-');
+    const root = makeTempDir('trace_lab-html-stream-');
     const report = path.join(root, 'report.html');
     fs.writeFileSync(report, '<!doctype html><html><head><link rel="stylesheet" href="style.css"></head><body>结果</body></html>');
     fs.writeFileSync(path.join(root, 'style.css'), 'body{color:red}');
@@ -69,7 +69,7 @@ describe('local file routes', () => {
     expect([403, 404]).toContain(traversal.status);
   });
   it('reads a dot-relative dsh artifact path (form 1)', async () => {
-    const dataRoot = makeTempDir('trace-local-root-');
+    const dataRoot = makeTempDir('trace_lab-local-root-');
     seedVisionArtifact(dataRoot);
     const baseUrl = await startRoutes(dataRoot);
 
@@ -85,7 +85,7 @@ describe('local file routes', () => {
   });
 
   it('reads a unix-ized cwd-relative path via the stripped and suffix fallbacks (form 2)', async () => {
-    const dataRoot = makeTempDir('trace-local-root-');
+    const dataRoot = makeTempDir('trace_lab-local-root-');
     seedVisionArtifact(dataRoot);
     const baseUrl = await startRoutes(dataRoot);
 
@@ -104,14 +104,14 @@ describe('local file routes', () => {
   });
 
   it('reads an absolute path under DATA_ROOT (form 3) and forbids paths outside the roots', async () => {
-    const dataRoot = makeTempDir('trace-local-root-');
+    const dataRoot = makeTempDir('trace_lab-local-root-');
     const absolute = seedVisionArtifact(dataRoot);
     const baseUrl = await startRoutes(dataRoot);
 
     const response = await post(baseUrl, '/api/local/files/read', { path: absolute });
     expect(response.status).toBe(200);
 
-    const outsideDir = makeTempDir('trace-local-outside-');
+    const outsideDir = makeTempDir('trace_lab-local-outside-');
     const outsideFile = path.join(outsideDir, 'secret.png');
     fs.writeFileSync(outsideFile, 'secret');
     const forbidden = await post(baseUrl, '/api/local/files/read', { path: outsideFile });
@@ -120,8 +120,8 @@ describe('local file routes', () => {
   });
 
   it('treats the workspace as an additional allowed root only when provided', async () => {
-    const dataRoot = makeTempDir('trace-local-root-');
-    const workspace = makeTempDir('trace-local-workspace-');
+    const dataRoot = makeTempDir('trace_lab-local-root-');
+    const workspace = makeTempDir('trace_lab-local-workspace-');
     const workspaceFile = path.join(workspace, 'out', 'result.csv');
     fs.mkdirSync(path.dirname(workspaceFile), { recursive: true });
     fs.writeFileSync(workspaceFile, 'a,b\n1,2');
@@ -142,8 +142,8 @@ describe('local file routes', () => {
   });
 
   it('rejects symlink/junction escapes from inside a root', async () => {
-    const dataRoot = makeTempDir('trace-local-root-');
-    const outsideDir = makeTempDir('trace-local-outside-');
+    const dataRoot = makeTempDir('trace_lab-local-root-');
+    const outsideDir = makeTempDir('trace_lab-local-outside-');
     const outsideFile = path.join(outsideDir, 'secret.txt');
     fs.writeFileSync(outsideFile, 'secret');
     const linkPath = path.join(dataRoot, 'escape-link');
@@ -155,7 +155,7 @@ describe('local file routes', () => {
   });
 
   it('returns 400 for directories and missing path fields', async () => {
-    const dataRoot = makeTempDir('trace-local-root-');
+    const dataRoot = makeTempDir('trace_lab-local-root-');
     fs.mkdirSync(path.join(dataRoot, 'adir'));
     const baseUrl = await startRoutes(dataRoot);
 
@@ -168,7 +168,7 @@ describe('local file routes', () => {
   });
 
   it('returns 404 for files that do not exist inside any allowed root', async () => {
-    const dataRoot = makeTempDir('trace-local-root-');
+    const dataRoot = makeTempDir('trace_lab-local-root-');
     const baseUrl = await startRoutes(dataRoot);
 
     const response = await post(baseUrl, '/api/local/files/read', { path: '.dsh-vision-toolkit/artifacts/missing.png' });
@@ -177,7 +177,7 @@ describe('local file routes', () => {
   });
 
   it('returns 413 for oversized files and 415 for unsupported formats', async () => {
-    const dataRoot = makeTempDir('trace-local-root-');
+    const dataRoot = makeTempDir('trace_lab-local-root-');
     fs.writeFileSync(path.join(dataRoot, 'big.csv'), Buffer.alloc(10 * 1024 * 1024 + 1, 65));
     fs.writeFileSync(path.join(dataRoot, 'pack.zip'), 'zip');
     const baseUrl = await startRoutes(dataRoot);
@@ -190,7 +190,7 @@ describe('local file routes', () => {
   });
 
   it('omits per-file failures from /api/local/files/read/batch results', async () => {
-    const dataRoot = makeTempDir('trace-local-root-');
+    const dataRoot = makeTempDir('trace_lab-local-root-');
     fs.writeFileSync(path.join(dataRoot, 'ok.txt'), 'ok');
     const baseUrl = await startRoutes(dataRoot);
 
@@ -207,7 +207,7 @@ describe('local file routes', () => {
   });
 
   it('streams /api/local/files/view with detected Content-Type and cache header', async () => {
-    const dataRoot = makeTempDir('trace-local-root-');
+    const dataRoot = makeTempDir('trace_lab-local-root-');
     seedVisionArtifact(dataRoot);
     fs.writeFileSync(path.join(dataRoot, 'notes.txt'), 'hello');
     const baseUrl = await startRoutes(dataRoot);
@@ -222,7 +222,7 @@ describe('local file routes', () => {
     expect(text.status).toBe(200);
     expect(text.headers.get('content-type')).toBe('text/plain; charset=utf-8');
 
-    const outsideDir = makeTempDir('trace-local-outside-');
+    const outsideDir = makeTempDir('trace_lab-local-outside-');
     const outsideFile = path.join(outsideDir, 'secret.png');
     fs.writeFileSync(outsideFile, 'secret');
     const forbidden = await fetch(`${baseUrl}/api/local/files/view?path=${encodeURIComponent(outsideFile)}`);
@@ -235,8 +235,8 @@ describe('local file routes', () => {
   });
 
   it('passes the workspace through /api/local/files/view for root probing', async () => {
-    const dataRoot = makeTempDir('trace-local-root-');
-    const workspace = makeTempDir('trace-local-workspace-');
+    const dataRoot = makeTempDir('trace_lab-local-root-');
+    const workspace = makeTempDir('trace_lab-local-workspace-');
     fs.writeFileSync(path.join(workspace, 'plot.png'), 'plot-bytes');
     const baseUrl = await startRoutes(dataRoot);
 
@@ -247,5 +247,28 @@ describe('local file routes', () => {
     const allowed = await fetch(`${url}&workspace=${encodeURIComponent(workspace)}`);
     expect(allowed.status).toBe(200);
     expect(await allowed.text()).toBe('plot-bytes');
+  });
+
+  it('resolves relative paths inside workspace on /api/local/files/info and /api/local/files/download', async () => {
+    const dataRoot = makeTempDir('trace_lab-local-root-');
+    const workspace = makeTempDir('trace_lab-local-workspace-');
+    const nested = path.join(workspace, 'results', 'deg_summary.csv');
+    fs.mkdirSync(path.dirname(nested), { recursive: true });
+    fs.writeFileSync(nested, 'gene,log2FC\nLr34,2.4\n');
+    const baseUrl = await startRoutes(dataRoot);
+
+    const infoRes = await fetch(
+      `${baseUrl}/api/local/files/info?path=${encodeURIComponent('results/deg_summary.csv')}&workspace=${encodeURIComponent(workspace)}`,
+    );
+    expect(infoRes.status).toBe(200);
+    const infoBody = await infoRes.json() as { entry: { name: string; path: string; size: number } };
+    expect(infoBody.entry.name).toBe('deg_summary.csv');
+    expect(infoBody.entry.path.toLowerCase()).toContain('deg_summary.csv');
+
+    const dlRes = await fetch(
+      `${baseUrl}/api/local/files/download?path=${encodeURIComponent('results/deg_summary.csv')}&workspace=${encodeURIComponent(workspace)}`,
+    );
+    expect(dlRes.status).toBe(200);
+    expect(await dlRes.text()).toContain('Lr34,2.4');
   });
 });

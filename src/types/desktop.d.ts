@@ -117,6 +117,9 @@ interface TraceDesktop {
     edition?: 'full' | 'competition';
     onBeforeCloseDecision(callback: (decision: string) => void): () => void;
   };
+  webPanel?: {
+    onOpenUrl(callback: (payload: { url: string; title?: string }) => void): () => void;
+  };
 }
 
 declare global {

@@ -110,6 +110,11 @@ export function ensureUserChoiceOptions(
   const labels = LABELS[locale];
   const raw = String(question || '');
   const text = raw.toLowerCase();
+  // A diagnostic can contain sample names, thousands of barcode pairs and
+  // elapsed hours. Those are evidence, never candidate answers or CPU tiers.
+  if (/如何|怎么|怎样|how (?:should|to)|what next/i.test(raw) && /处理|处置|修复|恢复|repair|recover|failed|error|失败|冲突/i.test(raw)) {
+    return [...new Set([...existing, locale === 'en-US' ? 'Explain the repair options and recommendation first' : '先说明具体修复方案和推荐理由', labels.pause])].slice(0, 6);
+  }
   const enumerated = extractEnumeratedChoices(raw);
   const numbers = extractNumberChoices(raw);
 

@@ -11,7 +11,7 @@ const { createLocaleStore } = require('./locale-store.cjs');
 const { createEditingController } = require('./editing.cjs');
 require('./legacy-brand-env.cjs');
 const { migrateDesktopProfile } = require('./app-identity.cjs');
-const { migrateLegacyShortcuts } = require('./legacy-shortcuts.cjs');
+const migrateLegacyShortcuts = () => {}; // Independent installation never edits TRACE shortcuts.
 const { generateTotp } = require('./totp.cjs');
 const { createLocalFileService } = require('./local-files.cjs');
 const { createRemoteEditSessionManager } = require('./remote-edit-sessions.cjs');
@@ -24,7 +24,7 @@ const APP_EDITION = String(process.env.TRACE_EDITION || packageMetadata.traceEdi
   ? 'competition'
   : 'full';
 const IS_COMPETITION_EDITION = APP_EDITION === 'competition';
-const APP_DISPLAY_NAME = IS_COMPETITION_EDITION ? 'TRACE 竞赛版' : 'TRACE';
+const APP_DISPLAY_NAME = 'TRACE Lab';
 process.env.TRACE_EDITION = APP_EDITION;
 
 // 竞赛版与完整版必须能并排安装和运行。productName/appId 负责区分
@@ -249,7 +249,7 @@ function startBackend(port) {
         type: 'error',
         title: `${APP_DISPLAY_NAME} 后台已停止`,
         message: '后台服务异常退出，当前 AI 和集群会话已无法继续。',
-        detail: `请重启 TRACE。诊断日志：${logFile}\nexit=${code} signal=${signal}`,
+        detail: `请重启 TRACE Lab。诊断日志：${logFile}\nexit=${code} signal=${signal}`,
       });
     }
   });
@@ -622,9 +622,10 @@ function registerIpcHandlers(port, desktopToken) {
         });
       });
       req.on('error', reject);
-      req.setTimeout(30000, () => {
+      // Allow for the handshake, channel setup, home lookup and scheduler probe.
+      req.setTimeout(240_000, () => {
         req.destroy();
-        reject(new Error('Connection request timed out'));
+        reject(new Error('等待集群登录结果超时，请检查登录节点是否响应'));
       });
       req.end(body);
     });
@@ -761,7 +762,7 @@ async function boot() {
   createSplash();
   updateSplash(8, `正在启动 ${APP_DISPLAY_NAME}…`);
 
-  const port = await choosePort(Number(process.env.PORT || 3003));
+  const port = await choosePort(Number(process.env.PORT || 3017));
   const url = `http://127.0.0.1:${port}`;
   const { logFile, desktopToken } = startBackend(port);
   updateSplash(30, '正在启动后台服务…');
@@ -858,7 +859,7 @@ async function boot() {
       confirmClose: () => promptBeforeClose(port, desktopToken),
       getWindow: () => mainWindow,
     }));
-    updateManager.startAutoCheck();
+    // Independent product: no legacy release channel.
   } catch (err) {
     closeSplash();
     stopBackend('boot-failed');
@@ -879,13 +880,24 @@ if (!hasSingleInstanceLock) {
     mainWindow.focus();
   });
 
-  // 侧边网页栏的 <webview> 是独立 guest webContents：其中的 target=_blank /
-  // window.open 同样交给系统浏览器，guest 内不弹新窗。
+  // 侧边网页栏的 <webview> 是独立 guest webContents：
+  // 1. 移除 UA 中的 Electron/TRACE 标记，避免出版商与生信数据库误拒内嵌浏览器；
+  // 2. target=_blank / window.open 优先在内部 WebPanel 新标签打开，主窗口不可用时回退系统浏览器。
   app.on('web-contents-created', (_event, contents) => {
     if (contents.getType() !== 'webview') return;
+    try {
+      const cleanUa = contents.getUserAgent()
+        .replace(/\s*Electron\/[^\s]+/gi, '')
+        .replace(/\s*TRACE(?:\s*Lab)?\/[^\s]+/gi, '');
+      if (cleanUa) contents.setUserAgent(cleanUa);
+    } catch { /* ignore */ }
     contents.setWindowOpenHandler(({ url: targetUrl }) => {
       if (/^https?:\/\//i.test(targetUrl)) {
-        shell.openExternal(targetUrl).catch(() => {});
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('trace:webpanel:open-url', { url: targetUrl });
+        } else {
+          shell.openExternal(targetUrl).catch(() => {});
+        }
       }
       return { action: 'deny' };
     });

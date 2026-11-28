@@ -57,7 +57,7 @@ describe('composeUseMessage 隔离工作目录协议', () => {
 
 describe('composeRunMessage 正式运行协议', () => {
   it('只携带运行标记，参数和步骤从结构化 run.json 读取', () => {
-    const run = { runId: 'run-001', runDir: '/home/u/trace_flows/wf/03_workspace/runs/run-001' };
+    const run = { runId: 'run-001', runDir: '/home/u/trace_lab_flows/wf/03_workspace/runs/run-001' };
     const msg = composeRunMessage(makeWorkflow(), {
       inputs: ['/data/projectA/fastq'],
       paramValues: { INPUT_DIR: '/data/projectA/fastq', THREADS: '8', EMPTY: '' },
@@ -81,7 +81,7 @@ describe('composeRunMessage 正式运行协议', () => {
 });
 
 describe('composeRunMessage 启动前整体检查话术', () => {
-  const run = { runId: 'run-001', runDir: '/home/u/trace_flows/wf/03_workspace/runs/run-001' };
+  const run = { runId: 'run-001', runDir: '/home/u/trace_lab_flows/wf/03_workspace/runs/run-001' };
 
   it('整体检查通过：写明扫描范围已覆盖，只有新问题才暂停询问', () => {
     const msg = composeRunMessage(makeWorkflow(), {

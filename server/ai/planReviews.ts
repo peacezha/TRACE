@@ -1,9 +1,10 @@
+import { readPlanBrief, type PlanBrief } from '../../shared/chatPlan';
 import crypto from 'node:crypto';
 
 export type PlanReviewAction = 'approve' | 'edit' | 'cancel';
 export type PlanReviewReason = 'approved' | 'edited' | 'cancelled' | 'expired' | 'unavailable';
 export interface PlanReviewStep { title: string; verification: string }
-export interface PlanReviewDecision { action: PlanReviewAction; steps?: PlanReviewStep[]; reason: PlanReviewReason }
+export interface PlanReviewDecision { action: PlanReviewAction; steps?: PlanReviewStep[]; brief?: PlanBrief; reason: PlanReviewReason }
 type PlanReviewReceipt = { success: boolean; reason: PlanReviewReason; error?: string };
 
 const MAX_REVIEW_STEPS = 12;
@@ -25,18 +26,18 @@ function sanitizeReviewSteps(input: unknown): PlanReviewStep[] | null {
 export class PlanReviews {
   private pending = new Map<string, {
     requestId?: string;
-    settle: (reason: PlanReviewReason, decision?: { action: PlanReviewAction; steps?: PlanReviewStep[] }) => void;
+    settle: (reason: PlanReviewReason, decision?: { action: PlanReviewAction; steps?: PlanReviewStep[]; brief?: PlanBrief }) => void;
   }>();
   private settled = new Map<string, PlanReviewReason>();
 
   request(opts: {
-    id: string; goal: string; steps: PlanReviewStep[];
+    id: string; goal: string; steps: PlanReviewStep[]; brief?: PlanBrief; createdAt?: number;
     signal: AbortSignal; send: (event: any) => void; requestId?: string; timeoutMs?: number;
   }): Promise<PlanReviewDecision | null> {
     return new Promise(resolve => {
       const expiresAt = Date.now() + (opts.timeoutMs ?? 14 * 60_000);
       let finished = false;
-      const settle = (reason: PlanReviewReason, decision?: { action: PlanReviewAction; steps?: PlanReviewStep[] }) => {
+      const settle = (reason: PlanReviewReason, decision?: { action: PlanReviewAction; steps?: PlanReviewStep[]; brief?: PlanBrief }) => {
         if (finished) return;
         finished = true;
         clearTimeout(timer);
@@ -50,7 +51,7 @@ export class PlanReviews {
           requestId: opts.requestId,
         });
         if (!decision) { resolve(null); return; }
-        resolve({ action: decision.action, steps: decision.steps, reason });
+        resolve({ action: decision.action, steps: decision.steps, ...(decision.brief ? { brief: decision.brief } : {}), reason });
       };
       const onAbort = () => settle('cancelled');
       const timer = setTimeout(() => settle('expired'), Math.max(1, expiresAt - Date.now()));
@@ -60,7 +61,7 @@ export class PlanReviews {
       opts.signal.addEventListener('abort', onAbort, { once: true });
       if (opts.signal.aborted) { settle('cancelled'); return; }
       opts.send({
-        type: 'plan_review', id: opts.id, goal: opts.goal,
+        type: 'plan_review', id: opts.id, goal: opts.goal, brief: opts.brief, createdAt: opts.createdAt,
         steps: opts.steps.map(step => ({ title: step.title, verification: step.verification })),
         expiresAt, requestId: opts.requestId,
       });
@@ -70,7 +71,7 @@ export class PlanReviews {
   respond(id: string, input: unknown): PlanReviewReceipt {
     const pending = this.pending.get(id);
     if (!pending) return { success: false, reason: this.settled.get(id) ?? 'unavailable', error: 'plan_review_no_longer_pending' };
-    const raw = input && typeof input === 'object' ? input as { action?: unknown; steps?: unknown } : {};
+    const raw = input && typeof input === 'object' ? input as { action?: unknown; steps?: unknown; brief?: unknown } : {};
     const action = raw.action;
     if (action !== 'approve' && action !== 'edit' && action !== 'cancel') {
       return { success: false, reason: 'unavailable', error: 'invalid_plan_review_action' };
@@ -85,7 +86,9 @@ export class PlanReviews {
     }
     const steps = sanitizeReviewSteps(raw.steps);
     if (!steps) return { success: false, reason: 'unavailable', error: 'invalid_plan_review_steps' };
-    pending.settle('edited', { action: 'edit', steps });
+    const brief = readPlanBrief(raw.brief);
+    if (raw.brief !== undefined && !brief) return { success: false, reason: 'unavailable', error: 'invalid_plan_brief' };
+    pending.settle('edited', { action: 'edit', steps, ...(brief ? { brief } : {}) });
     return { success: true, reason: 'edited' };
   }
 

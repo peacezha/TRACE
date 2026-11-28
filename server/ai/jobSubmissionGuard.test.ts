@@ -13,7 +13,7 @@ import {
 const roots: string[] = [];
 
 function createGuard(): JobSubmissionGuard {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'trace-submit-guard-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'trace_lab-submit-guard-'));
   roots.push(root);
   return new JobSubmissionGuard(root);
 }
@@ -128,7 +128,7 @@ describe('job submission guard', () => {
   });
 
   it('keeps unknown durable across lease expiry and guard restart', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'trace-submit-guard-'));
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'trace_lab-submit-guard-'));
     roots.push(root);
     const base = {
       sessionId: 'ssh-1', conversationKey: 'conv-1',

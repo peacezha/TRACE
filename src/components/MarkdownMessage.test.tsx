@@ -196,4 +196,30 @@ describe('MarkdownMessage html fences', () => {
     expect(screen.queryByRole('button', { name: /渲染为交互页面/ })).toBeNull();
     expect(document.querySelector('pre code.language-bash')).not.toBeNull();
   });
+
+  it('beautifies semantic links, inline ==highlights==, and [!TIP] callouts', () => {
+    const { container } = render(
+      <MarkdownMessage
+        content={[
+          '查看 [askWheat](https://askwheat.plantdatabases.org/)、文献 [Nature Paper](https://doi.org/10.1038/s41586-024-00001-1) 与 [GitHub](https://github.com/zhaoxuya520/reverse-skill)。',
+          '',
+          '关键结论：==Lr34 位于 7D 染色体短臂==，代码块内 `==unchanged==` 不转换。',
+          '',
+          '> [!TIP]',
+          '> 建议优先使用 askWheat MCP 验证 Watkins 泛基因组分布。',
+        ].join('\n')}
+      />,
+    );
+
+    expect(screen.getByRole('link', { name: 'askWheat' })).toHaveAttribute('data-link-kind', 'database');
+    expect(screen.getByRole('link', { name: 'Nature Paper' })).toHaveAttribute('data-link-kind', 'paper');
+    expect(screen.getByRole('link', { name: 'GitHub' })).toHaveAttribute('data-link-kind', 'code');
+    const mark = container.querySelector('mark.trace-highlight');
+    expect(mark?.textContent).toBe('Lr34 位于 7D 染色体短臂');
+    expect(container.querySelector('code')?.textContent).toBe('==unchanged==');
+    const callout = container.querySelector('blockquote[data-callout="tip"]');
+    expect(callout).not.toBeNull();
+    expect(callout?.textContent).toContain('建议');
+    expect(callout?.textContent).toContain('Watkins');
+  });
 });

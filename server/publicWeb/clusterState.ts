@@ -6,7 +6,7 @@ import type { SftpFileService } from '../files/sftpFileService';
 const LIMIT = 16 * 1024 * 1024;
 const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
 const hash = (value?: string) => value === undefined ? '' : crypto.createHash('sha256').update(value).digest('hex');
-const BINARY_PREFIX = 'trace-binary-base64:';
+const BINARY_PREFIX = 'trace_lab-binary-base64:';
 const binary = (name: string) => /\.(?:png|jpg|jpeg|gif|pdf)$/i.test(name);
 const accepted = (name: string) => /^(?:ai-profile\.json|browser-preferences\.json|notify-config\.json|scheduler-config\.json|scheduler-tags\.json|job-events\.json|job-agent-bindings\.json|formal-workflow-continuations\.json|job-submission[^/]*\.json|workflows\/[\w.-]+\.json|skills\/[^\x00-\x1f\\]+\.(?:md|txt|json|yaml|yml|toml|sh|py|js|ts|R|png|jpg|jpeg|gif|svg|pdf))$/i.test(name)
   && !name.split('/').some(part => !part || part === '.' || part === '..') && !name.includes('.skill-index');
@@ -21,7 +21,7 @@ export class ClusterWebState {
   private pending: Promise<void> = Promise.resolve();
   constructor(private readonly root: string) {}
 
-  private get directory() { return path.posix.join(this.home, 'trace_web'); }
+  private get directory() { return path.posix.join(this.home, 'trace_lab_web'); }
   private get file() { return path.posix.join(this.directory, 'state.json'); }
 
   private async read(filename = this.file): Promise<State | undefined> {
@@ -43,7 +43,7 @@ export class ClusterWebState {
   async attach(service: SftpFileService, home: string, exec: (command: string, timeout?: number) => Promise<string>) {
     this.service = service; this.home = home; this.exec = exec;
     await exec(`umask 077; mkdir -p ${quote(this.directory)} && chmod 700 ${quote(this.directory)}`, 15000);
-    const state = await this.read() || await this.read(path.posix.join(home, 'hpclaw_web/state.json'));
+    const state = await this.read();
     if (state) {
       process.env.TRACE_ENCRYPTION_KEY = state.key;
       for (const [name, content] of Object.entries(state.files)) {
@@ -51,7 +51,7 @@ export class ClusterWebState {
         fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
         let data: string | Buffer = content;
         if (binary(name)) {
-          const prefix = content.startsWith(BINARY_PREFIX) ? BINARY_PREFIX : 'hpclaw-binary-base64:';
+          const prefix = BINARY_PREFIX;
           if (!content.startsWith(prefix)) throw new Error('私人技能二进制附件编码无效，不会覆盖集群数据');
           data = Buffer.from(content.slice(prefix.length), 'base64');
           if (data.toString('base64') !== content.slice(prefix.length)) throw new Error('私人技能附件已损坏');
@@ -91,7 +91,7 @@ export class ClusterWebState {
       const acquired = await this.exec(`if mkdir ${quote(lock)} 2>/dev/null; then printf TRACE_LOCK_OK; fi`, 10000);
       if (!acquired.includes('TRACE_LOCK_OK')) throw new Error('同一集群账号正在保存设置，请稍后重试');
       try {
-        const remote = await this.read() || await this.read(path.posix.join(this.home, 'hpclaw_web/state.json'));
+        const remote = await this.read();
         if (remote && remote.key !== process.env.TRACE_ENCRYPTION_KEY) throw new Error('该账号的网页设置已由另一会话初始化，请重新登录；不会覆盖密钥');
         const files = { ...(remote?.files || {}) };
         for (const name of changed) {

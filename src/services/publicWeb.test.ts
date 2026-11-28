@@ -16,7 +16,7 @@ it('keeps different cluster API keys in memory, not browser persistent storage',
   expect(loadAIProfile('new').apiKey).toBe(''); expect(localStorage.length).toBe(0);
 });
 it('never persists or restores SSH passwords and TOTP seeds in the public browser', async () => {
-  localStorage.setItem('trace_totp_secret', 'OLDSEED'); await hydrateTotpStorage();
+  localStorage.setItem('trace_lab_totp_secret', 'OLDSEED'); await hydrateTotpStorage();
   storeSecret('NEWSEED'); savePassword('secret-password');
   await saveLoginProfile({ host: 'cluster.test', port: '22', username: 'alice', password: 'secret-password', totpSecret: 'NEWSEED', rememberPassword: true, rememberTotp: true });
   expect(getSavedPassword()).toBe(''); expect(getStoredSecret()).toBe(''); expect(await listLoginProfiles()).toEqual([]);

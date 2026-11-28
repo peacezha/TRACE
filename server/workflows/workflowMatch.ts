@@ -1,46 +1,59 @@
-// 流程匹配：与 skillIndex 一致的 bigram 中文分词评分。
+// 流程匹配：与 skillIndex 一致的双语生信同义词 + bigram 中文分词评分。
 import type { Workflow } from './workflowTypes';
 import { isPendingDisposal } from '../../shared/workflowCatalog';
-
-function tokenize(query: string): string[] {
-  const terms: string[] = [];
-  const cjkRun = /[一-鿿㐀-䶿぀-ヿ豈-﫿]+/g;
-  const pushLatin = (text: string) => {
-    for (const tok of text.toLowerCase().split(/[^\p{L}\p{N}_-]+/u)) {
-      const t = tok.trim();
-      if (t.length > 1) terms.push(t);
-    }
-  };
-  let last = 0;
-  for (const m of query.matchAll(cjkRun)) {
-    pushLatin(query.slice(last, m.index));
-    const run = m[0];
-    if (run.length === 1) terms.push(run);
-    else for (let i = 0; i < run.length - 1; i++) terms.push(run.slice(i, i + 2));
-    last = (m.index ?? 0) + run.length;
-  }
-  pushLatin(query.slice(last));
-  return terms;
-}
+import { expandBioQuery } from '../ai/bioQueryExpander';
 
 export function scoreWorkflow(workflow: Workflow, query: string): number {
-  const terms = tokenize(query);
-  if (terms.length === 0) return 0;
+  const expanded = expandBioQuery(query);
+  if (expanded.primaryTerms.length === 0 && expanded.expandedTerms.length === 0) return 0;
 
+  const id = workflow.id.toLowerCase();
   const name = workflow.name.toLowerCase();
-  const keywords = workflow.keywords.join(' ').toLowerCase();
+  const keywordsLower = workflow.keywords.map(k => k.toLowerCase());
+  const keywordsJoined = keywordsLower.join(' ');
   const desc = workflow.description.toLowerCase();
   const stepText = workflow.steps.map(s => `${s.title} ${s.command}`).join('\n').toLowerCase();
 
   let score = 0;
-  for (const term of terms) {
-    // 关键词精确命中权重最高
-    if (workflow.keywords.some(k => k.toLowerCase() === term)) score += 12;
-    else if (keywords.includes(term)) score += 6;
+  for (const term of expanded.primaryTerms) {
+    if (keywordsLower.some(k => k === term)) score += 12;
+    else if (keywordsJoined.includes(term)) score += 6;
+    if (id.includes(term)) score += 10;
     if (name.includes(term)) score += 8;
     if (desc.includes(term)) score += 3;
     if (stepText.includes(term)) score += 1;
   }
+
+  for (const term of expanded.expandedTerms) {
+    if (keywordsLower.some(k => k === term)) score += 10;
+    else if (keywordsJoined.includes(term)) score += 5;
+    if (id.includes(term)) score += 10;
+    if (name.includes(term)) score += 8;
+    if (desc.includes(term)) score += 3;
+    if (stepText.includes(term)) score += 1;
+  }
+
+  for (const slug of expanded.blueprintSlugs) {
+    if (id === slug || id.endsWith(slug) || id.includes(slug)) {
+      score += 28;
+    }
+  }
+
+  if (score <= 0) return 0;
+
+  // Bulk RNA-seq queries should not rank microRNA/small-RNA or scRNA pipelines ahead of bulk RNA-seq
+  if (!expanded.wantsSmallRna && (id.includes('mirna') || id.includes('smrna'))) {
+    score = Math.round(score * 0.25);
+  }
+  const wantsSingleCell = /单细胞|scrna|single[- ]?cell|10x|seurat|scanpy|multiome/i.test(query);
+  if (!wantsSingleCell && (id.includes('scrna') || id.includes('multiome'))) {
+    score = Math.round(score * 0.35);
+  }
+  // Single-cell queries should not rank spatial transcriptomics ahead of scRNA-seq
+  if (!expanded.wantsSpatial && id.includes('spatial')) {
+    score = Math.round(score * 0.35);
+  }
+
   return score;
 }
 

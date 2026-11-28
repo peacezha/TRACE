@@ -32,6 +32,146 @@ type EnsureSessionAlive = (sessionId: string) => Promise<boolean>;
  * 每块等一个 RTT；512KB 把每 RTT 搬运量放大 8 倍（续传 offset>0 走的就是这条路径）。
  */
 const SFTP_STREAM_HIGH_WATER_MARK = 512 * 1024;
+/** 并发流水线 SFTP 分块参数：32 并发 × 64KB = 2MB 滑动窗口，显著消除高延迟链路 RTT 瓶颈 */
+const SFTP_PIPELINE_CHUNK_BYTES = 64 * 1024;
+const SFTP_PIPELINE_CONCURRENCY = 32;
+
+function sftpOpenAsync(sftp: SFTPWrapper, filePath: string, flags: 'r' | 'w' | 'r+'): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    sftp.open(filePath, flags, (err, handle) => {
+      if (err) reject(err);
+      else resolve(handle);
+    });
+  });
+}
+
+function sftpCloseAsync(sftp: SFTPWrapper, handle: Buffer): Promise<void> {
+  return new Promise(resolve => {
+    sftp.close(handle, () => resolve());
+  });
+}
+
+function sftpWriteAsync(sftp: SFTPWrapper, handle: Buffer, buf: Buffer, offset: number, length: number, position: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    sftp.write(handle, buf, offset, length, position, err => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+}
+
+function sftpReadAsync(sftp: SFTPWrapper, handle: Buffer, buf: Buffer, offset: number, length: number, position: number): Promise<number> {
+  return new Promise((resolve, reject) => {
+    sftp.read(handle, buf, offset, length, position, (err, bytesRead) => {
+      if (err) reject(err);
+      else resolve(bytesRead);
+    });
+  });
+}
+
+async function pipelinedSftpUpload(
+  sftp: SFTPWrapper,
+  localPath: string,
+  remotePath: string,
+  offset: number,
+  totalBytes: number,
+  onProgress: (transferred: number) => void,
+  signal: AbortSignal,
+): Promise<void> {
+  if (offset >= totalBytes) {
+    onProgress(totalBytes);
+    return;
+  }
+  const fh = await fs.promises.open(localPath, 'r');
+  let remoteHandle: Buffer | null = null;
+  try {
+    remoteHandle = await sftpOpenAsync(sftp, remotePath, offset > 0 ? 'r+' : 'w');
+    let nextPos = offset;
+    let ackedBytes = offset;
+    let failed: unknown = null;
+
+    const worker = async () => {
+      const buf = Buffer.allocUnsafe(SFTP_PIPELINE_CHUNK_BYTES);
+      while (!failed && !signal.aborted) {
+        const pos = nextPos;
+        if (pos >= totalBytes) break;
+        const len = Math.min(SFTP_PIPELINE_CHUNK_BYTES, totalBytes - pos);
+        nextPos += len;
+        const { bytesRead } = await fh.read(buf, 0, len, pos);
+        if (bytesRead <= 0) break;
+        if (signal.aborted) break;
+        // Must copy slice before next async write if buffer could overlap — each worker has its own buf
+        await sftpWriteAsync(sftp, remoteHandle!, buf, 0, bytesRead, pos);
+        ackedBytes += bytesRead;
+        onProgress(Math.min(totalBytes, ackedBytes));
+      }
+    };
+
+    const workers = Array.from({ length: SFTP_PIPELINE_CONCURRENCY }, () =>
+      worker().catch(err => {
+        if (!failed) failed = err;
+      }),
+    );
+    await Promise.all(workers);
+    if (signal.aborted) throw Object.assign(new Error('Transfer aborted'), { code: 'ABORT_ERR' });
+    if (failed) throw failed;
+  } finally {
+    await fh.close().catch(() => {});
+    if (remoteHandle) await sftpCloseAsync(sftp, remoteHandle).catch(() => {});
+  }
+}
+
+async function pipelinedSftpDownload(
+  sftp: SFTPWrapper,
+  remotePath: string,
+  localPath: string,
+  offset: number,
+  totalBytes: number,
+  onProgress: (transferred: number) => void,
+  signal: AbortSignal,
+): Promise<void> {
+  if (offset >= totalBytes) {
+    onProgress(totalBytes);
+    return;
+  }
+  await fs.promises.mkdir(path.dirname(localPath), { recursive: true });
+  const fh = await fs.promises.open(localPath, offset > 0 ? 'r+' : 'w');
+  let remoteHandle: Buffer | null = null;
+  try {
+    remoteHandle = await sftpOpenAsync(sftp, remotePath, 'r');
+    let nextPos = offset;
+    let ackedBytes = offset;
+    let failed: unknown = null;
+
+    const worker = async () => {
+      const buf = Buffer.allocUnsafe(SFTP_PIPELINE_CHUNK_BYTES);
+      while (!failed && !signal.aborted) {
+        const pos = nextPos;
+        if (pos >= totalBytes) break;
+        const len = Math.min(SFTP_PIPELINE_CHUNK_BYTES, totalBytes - pos);
+        nextPos += len;
+        const bytesRead = await sftpReadAsync(sftp, remoteHandle!, buf, 0, len, pos);
+        if (bytesRead <= 0) break;
+        if (signal.aborted) break;
+        await fh.write(buf, 0, bytesRead, pos);
+        ackedBytes += bytesRead;
+        onProgress(Math.min(totalBytes, ackedBytes));
+      }
+    };
+
+    const workers = Array.from({ length: SFTP_PIPELINE_CONCURRENCY }, () =>
+      worker().catch(err => {
+        if (!failed) failed = err;
+      }),
+    );
+    await Promise.all(workers);
+    if (signal.aborted) throw Object.assign(new Error('Transfer aborted'), { code: 'ABORT_ERR' });
+    if (failed) throw failed;
+  } finally {
+    await fh.close().catch(() => {});
+    if (remoteHandle) await sftpCloseAsync(sftp, remoteHandle).catch(() => {});
+  }
+}
 
 // ---------------------------------------------------------------------------
 //  Active-session registry（server.ts 会话淘汰循环据此跳过有传输的会话）
@@ -119,6 +259,22 @@ export function createTransferAdapter(
         highWaterMark: SFTP_STREAM_HIGH_WATER_MARK,
       }),
 
+    fastUpload: async ({ localPath, remotePath, offset, totalBytes, sessionId, onProgress, signal }) => {
+      const sftp = getSftp(sessionId);
+      if (typeof sftp.open !== 'function' || typeof sftp.write !== 'function') {
+        throw new Error('sftp.open unavailable');
+      }
+      await pipelinedSftpUpload(sftp, localPath, remotePath, offset, totalBytes, onProgress, signal);
+    },
+
+    fastDownload: async ({ remotePath, localPath, offset, totalBytes, sessionId, onProgress, signal }) => {
+      const sftp = getSftp(sessionId);
+      if (typeof sftp.open !== 'function' || typeof sftp.read !== 'function') {
+        throw new Error('sftp.open unavailable');
+      }
+      await pipelinedSftpDownload(sftp, remotePath, localPath, offset, totalBytes, onProgress, signal);
+    },
+
     verify: async (localPath, remotePath, mode, context) => {
       if (mode === 'size') {
         const localStat = await fs.promises.stat(localPath);
@@ -168,6 +324,23 @@ export function createTransferAdapter(
 
     localRename: async (from, to) => {
       await fs.promises.rename(from, to);
+    },
+
+    remoteCommitNew: async (from, to, sessionId) => {
+      const sftp = getSftp(sessionId);
+      await new Promise<void>((resolve, reject) => {
+        // OpenSSH hardlink is an exclusive operation on the destination name.
+        sftp.ext_openssh_hardlink(from, to, error => {
+          if (error) reject(new Error(`无法新建目标文件 ${to}：${error.message}`));
+          else resolve();
+        });
+      });
+      await new Promise<void>(resolve => sftp.unlink(from, () => resolve()));
+    },
+
+    localCommitNew: async (from, to) => {
+      await fs.promises.link(from, to);
+      await fs.promises.unlink(from).catch(() => {});
     },
 
     remoteUnlink: async (path, sessionId) => {
@@ -410,7 +583,12 @@ export async function registerTransferRoutes(
       return undefined;
     }
     const task = engine.getTask(String(req.params.id || ''));
-    const canRebind = allowExplicitRebind && !task?.sessionId;
+    const identity = destinationIdentity(sessionId);
+    const canRecover = Boolean(task?.destinationIdentity && task.destinationIdentity === identity
+      && (!task.sessionId || !resolveSession(task.sessionId)) && task.direction !== 'remote-copy'
+      && (task.state === 'paused' || task.state === 'failed'));
+    const canRebindLegacy = allowExplicitRebind && !task?.sessionId && !task?.destinationIdentity;
+    const canRebind = canRecover || canRebindLegacy;
     if (!task || (task.sessionId !== sessionId && !canRebind)) {
       sendError(res, 404, 'TRANSFER_NOT_FOUND', 'Transfer task not found for this SSH session');
       return undefined;
@@ -420,8 +598,16 @@ export async function registerTransferRoutes(
       sendError(res, 403, 'TRANSFER_PROFILE_MISMATCH', 'Transfer task belongs to a different host profile');
       return undefined;
     }
+    if (canRecover) task.sessionId = sessionId;
     return task;
   };
+
+  function destinationIdentity(sessionId: string): string | undefined {
+    const info = resolveSession(sessionId)?.info;
+    return info && createHash('sha256')
+      .update(JSON.stringify([info.host.toLowerCase(), info.port, info.username]))
+      .digest('hex');
+  }
 
   // 单任务入队参数的解析与校验（POST /api/transfers 与 /api/transfers/batch 共用）
   const parseTransferInput = (
@@ -452,6 +638,7 @@ export async function registerTransferRoutes(
       totalBytes,
       transferredBytes,
       conflictPolicy: conflictPolicy as ConflictPolicy,
+      protectExisting: body?.protectExisting === true || undefined,
       verificationMode: verificationMode as VerificationMode,
       retryCount: 0,
     };
@@ -461,7 +648,9 @@ export async function registerTransferRoutes(
     input: ReturnType<typeof parseTransferInput>,
     sessionId: string,
   ): Promise<TransferTask> => {
-    const task = await engine.enqueueWithSourceFingerprint(input, sessionId);
+    const task = await engine.enqueueWithSourceFingerprint({
+      ...input, destinationIdentity: destinationIdentity(sessionId),
+    }, sessionId);
     // Auto-resume (starts immediately if capacity available)
     await engine.resume(task.id, sessionId);
     return task;
@@ -473,10 +662,25 @@ export async function registerTransferRoutes(
   app.get('/api/transfers', (req, res) => {
     const sessionId = requestSessionId(req);
     if (!sessionId) {
+      const desktopToken = process.env.TRACE_DESKTOP_TOKEN;
+      if (desktopToken && req.header('X-TRACE-Desktop-Token') === desktopToken) {
+        res.json({ transfers: engine.list() });
+        return;
+      }
       sendError(res, 401, 'SSH_SESSION_REQUIRED', 'An active SSH session is required');
       return;
     }
-    res.json({ transfers: engine.list().filter(task => task.sessionId === sessionId) });
+    const identity = destinationIdentity(sessionId);
+    const transfers = engine.list().flatMap(task => {
+      if (task.sessionId === sessionId) return [task];
+      if (identity && task.destinationIdentity === identity && task.direction !== 'remote-copy'
+        && (!task.sessionId || !resolveSession(task.sessionId))
+        && (task.state === 'paused' || task.state === 'failed')) {
+        return [{ ...task, sessionId }];
+      }
+      return [];
+    });
+    res.json({ transfers });
   });
 
   // -----------------------------------------------------------------------
@@ -528,13 +732,19 @@ export async function registerTransferRoutes(
         }
       });
       const tasks: TransferTask[] = [];
-      for (const input of inputs) {
-        tasks.push(await enqueueParsed(input, requestSessionId(req) || ''));
+      const failures: Array<{ index: number; message: string }> = [];
+      const sessionId = requestSessionId(req)!;
+      for (const [index, input] of inputs.entries()) {
+        try {
+          tasks.push(await enqueueParsed(input, sessionId));
+        } catch (error) {
+          failures.push({ index, message: error instanceof Error ? error.message : String(error) });
+        }
       }
 
       io.emit('transfer:summary', { total: engine.list().length });
 
-      res.status(201).json({ transfers: tasks });
+      res.status(tasks.length ? 201 : 200).json({ transfers: tasks, failures });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (/is required|must be|must contain|non-empty/.test(message)) {
@@ -560,13 +770,20 @@ export async function registerTransferRoutes(
   });
 
   // -----------------------------------------------------------------------
-  //  DELETE /api/transfers/:id — remove a terminal-state task
+  //  DELETE /api/transfers/:id — remove a task (?force=1 允许在任意状态一键取消并删除)
   // -----------------------------------------------------------------------
-  app.delete('/api/transfers/:id', (req, res) => {
-    if (!requireOwnedTask(req, res)) return;
+  app.delete('/api/transfers/:id', async (req, res) => {
+    const force = req.query.force === '1' || req.query.force === 'true';
+    if (!requireOwnedTask(req, res, force)) return;
 
     try {
-      engine.remove(requiredString(req.params.id, 'id'));
+      const id = requiredString(req.params.id, 'id');
+      if (force) {
+        await engine.forceRemove(id);
+      } else {
+        engine.remove(id);
+      }
+      io.emit('transfer:summary', { total: engine.list().length });
       res.json({ ok: true });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

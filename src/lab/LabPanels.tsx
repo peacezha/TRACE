@@ -1,0 +1,1167 @@
+import { type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Activity,
+  ArrowLeft,
+  ArrowUpRight,
+  BookOpen,
+  CheckSquare,
+  ChevronDown,
+  ChevronRight,
+  Cpu,
+  Database,
+  Download,
+  Eye,
+  FileText,
+  Folder,
+  GitBranch,
+  NotebookPen,
+  PanelRightClose,
+  PanelRightOpen,
+  Plus,
+  Search,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import type { FileEntry } from '../../shared/fileTransfer';
+import { findLatestAgentPlanCheckpoint } from '../../shared/chatPlan';
+import { findLatestWorkflowExecutionContext } from '../../shared/workflowExecution';
+import AgentPlanPanel, { type AgentPlanPanelPlan } from '../components/AgentPlanPanel';
+import { extractFilePaths } from '../components/rich-content';
+import { isWindowsAbsolutePath } from '../components/rich-content/ContentFetcher';
+import { loadAgentWorkspaces } from '../services/agentWorkspace';
+import { statRemote } from '../features/file-transfer/api';
+import FilePreview from '../features/file-transfer/FilePreview';
+import type { EndpointOption } from '../features/file-transfer/FileTransferWorkspace';
+import { useI18n } from '../i18n';
+import { toDisplayError } from '../utils/displayError';
+import type { AllClusterJobsEntry } from '../hooks/useAllClusterJobs';
+import { openTask, type LabTask, useLab } from './store';
+
+export type LabWorkspaceView = 'chat' | 'workflow' | 'workflowManage' | 'cluster' | 'webapis';
+
+function RunningOverviewPill({
+  tasks,
+  projects,
+  clusterJobsBySession,
+  onSelectTask,
+  onOpenClusterJobs,
+  onOpenCompute,
+}: {
+  tasks: LabTask[];
+  projects: Array<{ id: string; name: string }>;
+  clusterJobsBySession?: Record<string, AllClusterJobsEntry>;
+  onSelectTask?: (taskId: string) => void;
+  onOpenClusterJobs?: (sessionId: string) => void;
+  onOpenCompute?: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onOutside = (event: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(event.target as Node)) setOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('mousedown', onOutside);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onOutside);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+
+  const activeTasks = useMemo(
+    () => tasks.filter(t => t.status === 'running' || t.status === 'waiting')
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
+    [tasks],
+  );
+  const clusters = useMemo(
+    () => Object.values(clusterJobsBySession || {}),
+    [clusterJobsBySession],
+  );
+  const runningJobs = clusters.reduce((sum, c) => sum + c.running, 0);
+  const pendingJobs = clusters.reduce((sum, c) => sum + c.pending, 0);
+  const hasActivity = activeTasks.length > 0 || runningJobs > 0 || pendingJobs > 0;
+
+  const projectNameOf = (id: string) => projects.find(p => p.id === id)?.name || '';
+
+  const label = hasActivity
+    ? [
+        activeTasks.length > 0 ? `${activeTasks.length} 任务` : '',
+        runningJobs > 0 ? `${runningJobs} 运行` : '',
+        pendingJobs > 0 ? `${pendingJobs} 排队` : '',
+      ].filter(Boolean).join(' · ')
+    : '运行概览';
+
+  return (
+    <div className="lab-running-wrap" ref={rootRef}>
+      <button
+        type="button"
+        className={`lab-header-chip lab-running-pill${hasActivity ? ' is-active' : ''}`}
+        onClick={() => setOpen(v => !v)}
+        aria-expanded={open}
+        title="查看正在运行的任务与集群作业"
+        data-testid="running-tasks-pill"
+      >
+        <span className={`lab-running-dot${hasActivity ? ' is-live' : ''}`} />
+        <Activity size={13} />
+        <span>{label}</span>
+      </button>
+      {open && (
+        <div className="lab-running-popover" role="region" aria-label="运行中的任务与集群作业">
+          <div className="lab-running-popover-head">
+            <span>正在运行的任务与作业</span>
+            {onOpenCompute && (
+              <button
+                type="button"
+                className="lab-text-button"
+                onClick={() => { setOpen(false); onOpenCompute(); }}
+              >
+                打开计算面板
+              </button>
+            )}
+          </div>
+          <div className="lab-running-section">
+            <div className="lab-running-section-title">进行中的分析任务 ({activeTasks.length})</div>
+            {activeTasks.length > 0 ? (
+              <ul className="lab-running-list">
+                {activeTasks.slice(0, 6).map(item => (
+                  <li key={item.id}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpen(false);
+                        if (onSelectTask) onSelectTask(item.id);
+                        else openTask(item.id);
+                      }}
+                    >
+                      <span className={`lab-running-item-dot is-${item.status}`} />
+                      <span className="lab-running-item-main">
+                        <b>{item.title || '未命名任务'}</b>
+                        <small>
+                          {item.status === 'running' ? '进行中' : '等待输入'}
+                          {projectNameOf(item.projectId) ? ` · ${projectNameOf(item.projectId)}` : ''}
+                        </small>
+                      </span>
+                      <ArrowUpRight size={13} />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="lab-running-empty">当前没有进行中的 AI/分析任务</p>
+            )}
+          </div>
+          <div className="lab-running-section">
+            <div className="lab-running-section-title">
+              集群队列作业 ({runningJobs} 运行 · {pendingJobs} 排队)
+            </div>
+            {clusters.length > 0 ? (
+              <ul className="lab-running-list">
+                {clusters.map(cluster => (
+                  <li key={cluster.sessionId}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpen(false);
+                        onOpenClusterJobs?.(cluster.sessionId);
+                      }}
+                    >
+                      <Cpu size={13} />
+                      <span className="lab-running-item-main">
+                        <b>{cluster.username}@{cluster.host}</b>
+                        <small>
+                          {cluster.error
+                            ? `状态获取失败`
+                            : `运行 ${cluster.running} · 排队 ${cluster.pending}${cluster.scheduler ? ` · ${cluster.scheduler}` : ''}`}
+                        </small>
+                      </span>
+                      <ArrowUpRight size={13} />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="lab-running-empty">尚未连接集群，本地任务在上方展示</p>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function LabHeader({
+  workspaceView = 'chat',
+  aiModelLabel,
+  aiConfigured = true,
+  computeLabel,
+  hasCluster = false,
+  clusterJobsBySession,
+  onOpenAiSettings,
+  onOpenCompute,
+  onOpenClusterJobs,
+  onSelectRunningTask,
+  onBackToChat,
+}: {
+  workspaceView?: LabWorkspaceView;
+  aiModelLabel?: string;
+  aiConfigured?: boolean;
+  computeLabel?: string;
+  hasCluster?: boolean;
+  clusterJobsBySession?: Record<string, AllClusterJobsEntry>;
+  onOpenAiSettings?: () => void;
+  onOpenCompute?: () => void;
+  onOpenClusterJobs?: (sessionId: string) => void;
+  onSelectRunningTask?: (taskId: string) => void;
+  onBackToChat?: () => void;
+} = {}) {
+  const { state, setState, layout, panelsOpen, togglePanels } = useLab();
+  const task = state.tasks.find(item => item.id === state.taskId) ?? state.tasks[0];
+  const project = state.projects.find(item => item.id === task?.projectId);
+  const update = (patch: Partial<LabTask>) => setState(current => ({
+    ...current,
+    tasks: current.tasks.map(item => item.id === task.id
+      ? { ...item, ...patch, updatedAt: new Date().toISOString() }
+      : item),
+  }));
+
+  const viewMeta: Record<Exclude<LabWorkspaceView, 'chat'>, { icon: typeof Cpu; title: string }> = {
+    cluster: { icon: Cpu, title: '计算资源控制台' },
+    workflow: { icon: GitBranch, title: '流程配置与运行' },
+    workflowManage: { icon: GitBranch, title: '流程库管理' },
+    webapis: { icon: Database, title: '公共生信数据库' },
+  };
+
+  if (workspaceView !== 'chat') {
+    const meta = viewMeta[workspaceView];
+    const ViewIcon = meta.icon;
+    return (
+      <header className="lab-header">
+        <div className="lab-breadcrumb">
+          <ViewIcon size={16} />
+          <span className="lab-header-view-title">{meta.title}</span>
+          {onBackToChat && (
+            <button type="button" className="lab-header-back" onClick={onBackToChat}>
+              <ArrowLeft size={13} />
+              <span>返回任务：{task?.title || '未命名任务'}</span>
+            </button>
+          )}
+        </div>
+        <div className="lab-header-actions">
+          {(onSelectRunningTask || onOpenClusterJobs) && (
+            <RunningOverviewPill
+              tasks={state.tasks}
+              projects={state.projects}
+              clusterJobsBySession={clusterJobsBySession}
+              onSelectTask={onSelectRunningTask}
+              onOpenClusterJobs={onOpenClusterJobs}
+              onOpenCompute={onOpenCompute}
+            />
+          )}
+          {onOpenAiSettings && (
+            <button
+              type="button"
+              className={`lab-header-chip${aiConfigured ? '' : ' is-warn'}`}
+              onClick={onOpenAiSettings}
+              title="打开 AI 模型与执行设置"
+            >
+              <Sparkles size={13} />
+              <span>{aiConfigured && aiModelLabel ? aiModelLabel : '配置 AI'}</span>
+            </button>
+          )}
+          {onOpenCompute && (
+            <button
+              type="button"
+              className="lab-header-chip"
+              onClick={onOpenCompute}
+              title="切换计算资源"
+            >
+              <span className={`lab-status-dot${hasCluster ? ' is-online' : ''}`} />
+              <span>{computeLabel || '本地计算'}</span>
+            </button>
+          )}
+        </div>
+      </header>
+    );
+  }
+
+  const dockVisible = panelsOpen && layout !== 'focus';
+
+  return (
+    <header className="lab-header">
+      <div className="lab-breadcrumb">
+        <Folder size={15} />
+        <span className="lab-breadcrumb-project" title={project?.name}>{project?.name}</span>
+        <ChevronRight size={13} />
+        <input
+          aria-label="任务名称"
+          placeholder="未命名任务"
+          value={task?.title ?? ''}
+          onChange={event => update({ title: event.target.value })}
+        />
+      </div>
+      <div className="lab-header-actions">
+        {(onSelectRunningTask || onOpenClusterJobs) && (
+          <RunningOverviewPill
+            tasks={state.tasks}
+            projects={state.projects}
+            clusterJobsBySession={clusterJobsBySession}
+            onSelectTask={onSelectRunningTask}
+            onOpenClusterJobs={onOpenClusterJobs}
+            onOpenCompute={onOpenCompute}
+          />
+        )}
+        {onOpenAiSettings && (
+          <button
+            type="button"
+            className={`lab-header-chip${aiConfigured ? '' : ' is-warn'}`}
+            onClick={onOpenAiSettings}
+            title="打开 AI 模型与执行设置"
+          >
+            <Sparkles size={13} />
+            <span>{aiConfigured && aiModelLabel ? aiModelLabel : '配置 AI'}</span>
+          </button>
+        )}
+        <div className="lab-header-status" data-status={task?.status ?? 'ready'}>
+          <span aria-hidden="true" />
+          <select
+            aria-label="任务状态"
+            value={task?.status ?? 'ready'}
+            onChange={event => update({ status: event.target.value as LabTask['status'] })}
+          >
+            <option value="ready">待开始</option>
+            <option value="running">进行中</option>
+            <option value="waiting">等待输入</option>
+            <option value="done">已完成</option>
+          </select>
+        </div>
+        {onOpenAiSettings && (
+          <button
+            type="button"
+            className="lab-icon-button lab-dock-toggle"
+            aria-label={dockVisible ? '收起右侧任务面板' : '展开右侧任务面板'}
+            aria-pressed={dockVisible}
+            title={dockVisible ? '收起右侧任务面板' : '展开右侧任务面板'}
+            onClick={togglePanels}
+          >
+            {dockVisible ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}
+          </button>
+        )}
+      </div>
+    </header>
+  );
+}
+
+type PanelId = 'todos' | 'results' | 'compute' | 'notes';
+const panels = {
+  todos: { label: '待办', icon: CheckSquare },
+  results: { label: '结果', icon: FileText },
+  compute: { label: '计算', icon: Cpu },
+  notes: { label: '笔记', icon: NotebookPen },
+};
+
+type Skill = { name: string; description: string; filename: string; source: string; category?: string };
+type SkillCategory = 'all' | 'plotting' | 'bio' | 'hpc' | 'custom';
+const skillId = (skill: Skill) => `${skill.source}:${skill.filename}`;
+
+function classifySkill(skill: Skill): SkillCategory {
+  const hay = `${skill.source} ${skill.category || ''} ${skill.filename} ${skill.name} ${skill.description}`.toLowerCase();
+  if (/scientific-agent-skills|scientific-visualization|matplotlib|seaborn|绘图|可视化|plotting/.test(hay)) return 'plotting';
+  if (skill.source === 'lsf' || skill.source === 'donau' || /\bhpc\b|slurm|bsub|sbatch|调度/.test(hay)) return 'hpc';
+  if (skill.source === 'user' || skill.source === 'cluster' || skill.source === 'imported') return 'custom';
+  return 'bio';
+}
+
+function formatSkillGroup(skill: Skill): string {
+  const parts = skill.filename.replace(/\\/g, '/').split('/').filter(Boolean);
+  if (parts.length > 1) return parts.slice(0, -1).join(' / ');
+  const labels: Record<string, string> = {
+    system: '内置技能',
+    lsf: 'LSF 调度',
+    donau: 'Donau 调度',
+    cluster: '集群技能',
+    user: '我的技能',
+    imported: '已导入',
+  };
+  return labels[skill.source] || skill.source;
+}
+
+function MarkdownPreview({ text }: { text: string }) {
+  return (
+    <div className="lab-markdown">
+      <ReactMarkdown
+        skipHtml
+        remarkPlugins={[remarkGfm]}
+        components={{
+          img: ({ alt }) => <span>{alt}</span>,
+          a: ({ href, children }) => <a href={href} target="_blank" rel="noreferrer">{children}</a>,
+        }}
+      >
+        {text}
+      </ReactMarkdown>
+    </div>
+  );
+}
+
+function SkillContent({ filename, source, sessionId }: { filename: string; source: string; sessionId?: string }) {
+  const [content, setContent] = useState<string | null>(null);
+  const [error, setError] = useState(false);
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    const request = new AbortController();
+    setError(false);
+    setContent(null);
+    fetch(`/api/skills/content?filename=${encodeURIComponent(filename)}&source=${encodeURIComponent(source)}`, {
+      signal: request.signal,
+      headers: sessionId ? { 'X-SSH-Session-Id': sessionId } : {},
+    }).then(async response => {
+      if (!response.ok) throw new Error('技能内容加载失败');
+      const data = await response.json();
+      if (!request.signal.aborted) {
+        const body = typeof data.content === 'string'
+          ? data.content.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '').trim()
+          : '';
+        setContent(body);
+      }
+    }).catch(() => {
+      if (!request.signal.aborted) setError(true);
+    });
+    return () => request.abort();
+  }, [filename, source, sessionId, retry]);
+  if (error) {
+    return (
+      <p role="alert">
+        技能内容加载失败。
+        <button type="button" className="lab-text-button" onClick={() => setRetry(count => count + 1)}>重试</button>
+      </p>
+    );
+  }
+  if (content === null) return <p role="status">正在加载技能内容…</p>;
+  return content ? <MarkdownPreview text={content} /> : <p>此技能暂无正文。</p>;
+}
+
+function extractCandidateRemoteBases(
+  messages: Array<{ role?: string; content?: string }>,
+  endpointHome?: string,
+): string[] {
+  const bases: string[] = [];
+  const push = (dir?: string | null) => {
+    if (!dir) return;
+    const cleaned = dir.trim().replace(/\/+$/, '');
+    if (!cleaned || !cleaned.startsWith('/') || cleaned === '/') return;
+    if (!bases.includes(cleaned)) bases.push(cleaned);
+  };
+  const wf = findLatestWorkflowExecutionContext(messages.map(m => ({ role: m.role || 'user', content: m.content || '' })));
+  if (wf?.runDir) {
+    push(`${wf.runDir.replace(/\/+$/, '')}/results`);
+    push(wf.runDir);
+  }
+  // Scan recent messages for explicit working directories or parent dirs of absolute cluster paths
+  const recent = messages.slice(-24).reverse();
+  const absPosixRe = /(?:^|[\s(`"'=:])(\/(?:home|data|scratch|work|mnt|lustre|gpfs|public|share|users|opt|tmp|var|project|projects|storage)\/[A-Za-z0-9._\-\/]+)/g;
+  for (const msg of recent) {
+    const content = msg.content || '';
+    let m: RegExpExecArray | null;
+    absPosixRe.lastIndex = 0;
+    while ((m = absPosixRe.exec(content)) !== null) {
+      const candidate = m[1].replace(/[),.;:`'"]+$/, '');
+      if (!candidate) continue;
+      // If it looks like a file path (has extension), add its parent directory; else add itself
+      if (/\.[a-zA-Z0-9]{1,8}$/.test(candidate)) {
+        const parent = candidate.slice(0, candidate.lastIndexOf('/'));
+        push(parent);
+      } else {
+        push(candidate);
+      }
+      if (bases.length >= 10) break;
+    }
+    if (bases.length >= 10) break;
+  }
+  push(endpointHome);
+  return bases;
+}
+
+function buildLocalWorkspaceQuery(): string {
+  const workspaces = loadAgentWorkspaces();
+  if (workspaces.length === 0) return '';
+  const params = new URLSearchParams();
+  params.set('workspace', workspaces[0]);
+  if (workspaces.length > 1) params.set('workspaces', JSON.stringify(workspaces));
+  return `&${params.toString()}`;
+}
+
+export default function LabPanels({
+  visible = true,
+  sessionId,
+  computeLabel,
+  storageEndpoints = [],
+  clusterJobsBySession,
+  onFiles,
+  onCompute,
+  onOpenClusterJobs,
+  onSelectRunningTask,
+  onOpenRemoteFolder,
+  onUseSkill,
+}: {
+  visible?: boolean;
+  sessionId?: string;
+  computeLabel?: string;
+  storageEndpoints?: EndpointOption[];
+  clusterJobsBySession?: Record<string, AllClusterJobsEntry>;
+  onFiles: () => void;
+  onCompute: () => void;
+  onOpenClusterJobs?: (sessionId: string) => void;
+  onSelectRunningTask?: (taskId: string) => void;
+  onUseSkill?: (reference: string) => void;
+  onOpenRemoteFolder?: (path: string, sessionId: string) => void;
+}) {
+  const { isEnglish } = useI18n();
+  const { state, setState, setPanelsOpen } = useLab();
+  const task = state.tasks.find(item => item.id === state.taskId) ?? state.tasks[0];
+  const [todo, setTodo] = useState('');
+  const [filter, setFilter] = useState('');
+  const [scope, setScope] = useState<'task' | 'project'>('task');
+  const [sort, setSort] = useState<'latest' | 'name'>('latest');
+  const [resultLimit, setResultLimit] = useState(40);
+  const [preview, setPreview] = useState<{ file: FileEntry; sessionId?: string } | null>(null);
+  const [previewFeedback, setPreviewFeedback] = useState('');
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const previewRequest = useRef(0);
+  const [notesPreview, setNotesPreview] = useState(false);
+  const [closed, setClosed] = useState<PanelId[]>([]);
+  const [skillsOpen, setSkillsOpen] = useState(false);
+  const [skills, setSkills] = useState<Skill[] | null>(null);
+  const [skillError, setSkillError] = useState('');
+  const [skillQuery, setSkillQuery] = useState('');
+  const [skillCategory, setSkillCategory] = useState<SkillCategory>('all');
+  const [skillLimit, setSkillLimit] = useState(60);
+  const [openSkill, setOpenSkill] = useState<string | null>(null);
+  const resultSection = useRef<HTMLElement>(null);
+  const resultFilter = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setTodo('');
+    setFilter('');
+    setScope('task');
+    setResultLimit(40);
+    setNotesPreview(false);
+    setPreview(null);
+    setPreviewFeedback('');
+    setPreviewBusy(false);
+    previewRequest.current++;
+  }, [task.id]);
+
+  useEffect(() => {
+    const show = () => {
+      setSkillsOpen(true);
+      setSkillQuery('');
+      setSkillCategory('all');
+      setSkillLimit(60);
+      setOpenSkill(null);
+    };
+    const revealResults = () => {
+      setClosed(previous => previous.filter(id => id !== 'results'));
+      setScope('task');
+      requestAnimationFrame(() => {
+        resultSection.current?.scrollIntoView({ block: 'nearest' });
+        resultFilter.current?.focus({ preventScroll: true });
+      });
+    };
+    window.addEventListener('lab-skills-open', show);
+    window.addEventListener('lab-results-open', revealResults);
+    return () => {
+      window.removeEventListener('lab-skills-open', show);
+      window.removeEventListener('lab-results-open', revealResults);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!skillsOpen) return;
+    const controller = new AbortController();
+    setSkills(null);
+    setSkillError('');
+    fetch('/api/skills', { signal: controller.signal, headers: sessionId ? { 'X-SSH-Session-Id': sessionId } : {} })
+      .then(async response => {
+        if (!response.ok) throw new Error('技能加载失败');
+        return response.json();
+      })
+      .then(data => setSkills(data.skills ?? []))
+      .catch(() => {
+        if (!controller.signal.aborted) setSkillError('技能加载失败，请关闭后重试。');
+      });
+    return () => controller.abort();
+  }, [skillsOpen, sessionId]);
+
+  const files = useMemo(() => {
+    const matches = new Map<string, {
+      key: string;
+      path: string;
+      name: string;
+      local: boolean;
+      endpoint?: EndpointOption;
+      taskTitle: string;
+      remoteBases: string[];
+    }>();
+    const tasks = scope === 'task'
+      ? [task]
+      : state.tasks.filter(item => item.projectId === task.projectId).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    for (const item of tasks) {
+      const messages = item.snapshot?.messages ?? [];
+      for (let index = messages.length - 1; index >= 0; index--) {
+        const message = messages[index];
+        if (message.role !== 'assistant') continue;
+        const source = message.resourceSessionId || item.snapshot?.sessionId || 'local-workbench';
+        const identity = state.storageIdentities?.[source];
+        const endpoint = storageEndpoints.find(option => option.id === source)
+          ?? (identity ? storageEndpoints.find(option => option.identity === identity) : undefined);
+        const remoteBases = extractCandidateRemoteBases(messages, endpoint?.home);
+        for (const path of extractFilePaths(message.content)) {
+          const local = source === 'local-workbench' || isWindowsAbsolutePath(path);
+          const key = JSON.stringify([local ? 'local' : identity ?? source, path]);
+          if (!matches.has(key)) {
+            matches.set(key, {
+              key,
+              path,
+              local,
+              endpoint,
+              name: path.split(/[\\/]/).pop() || path,
+              taskTitle: item.title,
+              remoteBases,
+            });
+          }
+        }
+      }
+    }
+    return [...matches.values()];
+  }, [scope, task, state.tasks, state.storageIdentities, storageEndpoints]);
+
+  const query = filter.trim().toLowerCase();
+  const results = files.filter(file => `${file.path} ${file.taskTitle}`.toLowerCase().includes(query));
+  if (sort === 'name') results.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+
+  const plan = useMemo(() => {
+    const saved = findLatestAgentPlanCheckpoint((task.snapshot?.messages ?? []).filter(message => message.role === 'system'));
+    const candidate = saved as AgentPlanPanelPlan | null;
+    return candidate && typeof candidate.goal === 'string' && candidate.steps.every(step => step
+      && typeof step.id === 'string' && typeof step.title === 'string'
+      && (step.summary === undefined || typeof step.summary === 'string')
+      && ['pending', 'running', 'waiting', 'done', 'failed', 'skipped'].includes(step.status))
+      ? candidate
+      : null;
+  }, [task.snapshot?.messages]);
+
+  const done = task.todos.filter(item => item.done).length;
+  const planDone = plan?.steps.filter(step => step.status === 'done' || step.status === 'skipped').length ?? 0;
+
+  const openPreview = async (rawPath: string, targetSessionId?: string, remoteBases: string[] = []) => {
+    const request = ++previewRequest.current;
+    setPreviewFeedback('');
+    setPreviewBusy(true);
+    try {
+      let file: FileEntry | null = null;
+      if (targetSessionId) {
+        const cleanRel = rawPath.replace(/^\.\//, '');
+        const candidates: string[] = rawPath.startsWith('/')
+          ? [rawPath]
+          : [
+              ...remoteBases.map(base => `${base.replace(/\/+$/, '')}/${cleanRel}`),
+              rawPath,
+            ];
+        const uniqueCandidates = [...new Set(candidates)];
+        let lastErr: unknown = null;
+        for (const candidate of uniqueCandidates) {
+          try {
+            file = (await statRemote(targetSessionId, candidate)).entry;
+            break;
+          } catch (err) {
+            lastErr = err;
+          }
+        }
+        if (!file) throw lastErr || new Error(`未找到远程文件：${rawPath}`);
+      } else {
+        const wsQuery = buildLocalWorkspaceQuery();
+        const response = await fetch(`/api/local/files/info?path=${encodeURIComponent(rawPath)}${wsQuery}`);
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error?.message || '无法读取文件信息');
+        file = data.entry;
+      }
+      if (file.kind === 'directory') throw new Error('此路径指向一个目录');
+      if (request === previewRequest.current) setPreview({ file, sessionId: targetSessionId });
+    } catch (failure) {
+      if (request === previewRequest.current) setPreviewFeedback(toDisplayError(failure, '无法预览文件'));
+    } finally {
+      if (request === previewRequest.current) setPreviewBusy(false);
+    }
+  };
+
+  const update = (change: (current: LabTask) => Partial<LabTask>) => setState(current => ({
+    ...current,
+    tasks: current.tasks.map(item => item.id === task.id
+      ? { ...item, ...change(item), updatedAt: new Date().toISOString() }
+      : item),
+  }));
+
+  const addTodo = (event: FormEvent) => {
+    event.preventDefault();
+    if (!todo.trim()) return;
+    const item = { id: crypto.randomUUID(), text: todo.trim(), done: false };
+    update(current => ({ todos: [...current.todos, item] }));
+    setTodo('');
+  };
+
+  const renderPanel = (id: PanelId, count: string | number | null, content: ReactNode) => {
+    const { label, icon: Icon } = panels[id];
+    const expanded = !closed.includes(id);
+    return (
+      <section className={`lab-panel lab-panel-${id}${expanded ? '' : ' is-collapsed'}`} ref={id === 'results' ? resultSection : undefined}>
+        <h2 className="lab-panel-title">
+          <button
+            type="button"
+            onClick={() => setClosed(previous => expanded ? [...previous, id] : previous.filter(item => item !== id))}
+            aria-expanded={expanded}
+            aria-controls={`lab-content-${id}`}
+          >
+            <Icon size={15} strokeWidth={1.7} />
+            <span>{label}</span>
+            {count !== null && <small>{count}</small>}
+            <ChevronDown size={14} className={expanded ? '' : 'lab-rotated'} />
+          </button>
+        </h2>
+        <div className="lab-panel-body" id={`lab-content-${id}`} hidden={!expanded}>
+          {expanded && content}
+        </div>
+      </section>
+    );
+  };
+
+  const filteredSkills = useMemo(() => {
+    if (!skills) return null;
+    const q = skillQuery.trim().toLowerCase();
+    return skills.filter(skill => {
+      if (skillCategory !== 'all' && classifySkill(skill) !== skillCategory) return false;
+      if (!q) return true;
+      return `${skill.name} ${skill.description} ${skill.filename} ${skill.source}`.toLowerCase().includes(q);
+    });
+  }, [skills, skillQuery, skillCategory]);
+
+  const skillCounts = useMemo(() => {
+    const counts: Record<SkillCategory, number> = { all: 0, plotting: 0, bio: 0, hpc: 0, custom: 0 };
+    if (!skills) return counts;
+    counts.all = skills.length;
+    for (const s of skills) counts[classifySkill(s)] += 1;
+    return counts;
+  }, [skills]);
+
+  return (
+    <>
+      {visible && (
+        <aside className="lab-dock" aria-label="任务工作台面板">
+          <button
+            type="button"
+            className="lab-mobile-panel-close"
+            aria-label="收起任务面板"
+            onClick={() => {
+              setPanelsOpen(false);
+              document.documentElement.dataset.labPanelsOpen = 'false';
+            }}
+          >
+            任务面板
+            <X size={16} />
+          </button>
+
+          {renderPanel(
+            'todos',
+            task.todos.length || plan?.steps.length
+              ? `${done + planDone}/${task.todos.length + (plan?.steps.length ?? 0)}`
+              : null,
+            <>
+              {plan && (
+                <div className="lab-agent-plan">
+                  <AgentPlanPanel key={task.id} plan={plan} english={isEnglish} initiallyOpen />
+                </div>
+              )}
+              {plan && <p className="lab-subsection-title">手动待办</p>}
+              {task.todos.length > 0 && (
+                <div className="lab-progress" aria-hidden="true">
+                  <div style={{ width: `${(done / task.todos.length) * 100}%` }} />
+                </div>
+              )}
+              <div className="lab-todo-list">
+                {task.todos.map(item => (
+                  <div className="lab-todo" key={item.id}>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={item.done}
+                        onChange={event => {
+                          const checked = event.target.checked;
+                          update(current => ({
+                            todos: current.todos.map(entry => entry.id === item.id ? { ...entry, done: checked } : entry),
+                          }));
+                        }}
+                      />
+                      <span>{item.text}</span>
+                    </label>
+                    <button
+                      type="button"
+                      className="lab-icon-button"
+                      aria-label={`移除待办 ${item.text}`}
+                      onClick={() => update(current => ({ todos: current.todos.filter(entry => entry.id !== item.id) }))}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+              <form className="lab-todo-add" onSubmit={addTodo}>
+                <input
+                  aria-label="新待办"
+                  placeholder="添加待办…"
+                  value={todo}
+                  onChange={event => setTodo(event.target.value)}
+                />
+                <button type="submit" title="添加待办" aria-label="添加待办" disabled={!todo.trim()}>
+                  <Plus size={15} />
+                </button>
+              </form>
+            </>,
+          )}
+
+          {renderPanel(
+            'results',
+            files.length,
+            <>
+              <div className="lab-result-options">
+                <div className="lab-select-wrap">
+                  <select
+                    aria-label="结果范围"
+                    value={scope}
+                    onChange={event => {
+                      setScope(event.target.value as typeof scope);
+                      setResultLimit(40);
+                    }}
+                  >
+                    <option value="task">当前任务</option>
+                    <option value="project">整个项目</option>
+                  </select>
+                </div>
+                <div className="lab-select-wrap">
+                  <select
+                    aria-label="结果排序"
+                    value={sort}
+                    onChange={event => setSort(event.target.value as typeof sort)}
+                  >
+                    <option value="latest">最近发现</option>
+                    <option value="name">按文件名</option>
+                  </select>
+                </div>
+              </div>
+              <label className="lab-search lab-file-filter">
+                <Search size={14} />
+                <input
+                  ref={resultFilter}
+                  aria-label="筛选结果文件"
+                  placeholder="筛选文件"
+                  value={filter}
+                  onChange={event => setFilter(event.target.value)}
+                />
+              </label>
+              {results.length > 0 ? (
+                <ul className="lab-result-list">
+                  {results.slice(0, resultLimit).map(file => {
+                    const available = file.local || Boolean(file.endpoint);
+                    const targetSessionId = file.local ? undefined : file.endpoint?.id;
+                    const resolvedRemotePath = !file.local && !file.path.startsWith('/') && file.remoteBases[0]
+                      ? `${file.remoteBases[0].replace(/\/+$/, '')}/${file.path.replace(/^\.\//, '')}`
+                      : file.path;
+                    const folder = resolvedRemotePath.startsWith('/')
+                      ? (resolvedRemotePath.slice(0, resolvedRemotePath.lastIndexOf('/')) || '/')
+                      : undefined;
+                    const wsQuery = file.local ? buildLocalWorkspaceQuery() : '';
+                    const href = file.local
+                      ? `/api/local/files/download?path=${encodeURIComponent(file.path)}${wsQuery}`
+                      : `/api/files/download?path=${encodeURIComponent(resolvedRemotePath)}&sessionId=${encodeURIComponent(targetSessionId ?? '')}`;
+                    return (
+                      <li key={file.key} className="lab-result-row">
+                        <FileText size={14} className="lab-result-icon" />
+                        <div className="lab-result-meta" title={file.local ? file.path : resolvedRemotePath}>
+                          <b>{file.name}</b>
+                          <small>
+                            {file.local ? '本地' : file.endpoint?.label || '来源集群未连接'}
+                            {scope === 'project' && ` · ${file.taskTitle}`}
+                          </small>
+                        </div>
+                        {available && (
+                          <div className="lab-result-actions">
+                            <button
+                              type="button"
+                              className="lab-icon-button"
+                              disabled={previewBusy}
+                              title="预览文件"
+                              aria-label={`预览 ${file.name}`}
+                              onClick={() => void openPreview(file.path, targetSessionId, file.remoteBases)}
+                            >
+                              <Eye size={14} />
+                            </button>
+                            {folder && targetSessionId && onOpenRemoteFolder && (
+                              <button
+                                type="button"
+                                className="lab-icon-button"
+                                title="打开所在目录"
+                                aria-label={`打开 ${file.name} 所在目录`}
+                                onClick={() => onOpenRemoteFolder(folder, targetSessionId)}
+                              >
+                                <Folder size={14} />
+                              </button>
+                            )}
+                            <a
+                              className="lab-icon-button"
+                              href={href}
+                              download={file.name}
+                              title="下载文件"
+                              aria-label={`下载 ${file.name}`}
+                            >
+                              <Download size={14} />
+                            </a>
+                          </div>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : (
+                <div className="lab-panel-empty">
+                  <FileText size={17} strokeWidth={1.6} />
+                  <span>{filter ? '没有匹配的文件' : '对话中引用的结果文件会显示在这里'}</span>
+                </div>
+              )}
+              {results.length > resultLimit && (
+                <button type="button" className="lab-text-button" onClick={() => setResultLimit(limit => limit + 40)}>
+                  显示更多（剩余 {results.length - resultLimit}）
+                </button>
+              )}
+              {previewBusy && <p className="lab-empty" role="status">正在读取文件信息…</p>}
+              {previewFeedback && <p className="lab-empty" role="alert">{previewFeedback}</p>}
+              <button type="button" className="lab-panel-link" onClick={onFiles}>
+                浏览文件存储
+                <ArrowUpRight size={14} />
+              </button>
+            </>,
+          )}
+
+          {(() => {
+            const activeTasks = state.tasks.filter(t => t.status === 'running' || t.status === 'waiting');
+            const clusterEntries = Object.values(clusterJobsBySession || {});
+            const activeClusterJobs = sessionId ? clusterJobsBySession?.[sessionId] : undefined;
+            const totalRunningJobs = clusterEntries.reduce((s, c) => s + c.running, 0);
+            const totalPendingJobs = clusterEntries.reduce((s, c) => s + c.pending, 0);
+            const computeCount = activeTasks.length + totalRunningJobs > 0
+              ? `${activeTasks.length + totalRunningJobs} 运行`
+              : null;
+            return renderPanel(
+              'compute',
+              computeCount,
+              <>
+                <div className="lab-compute-status">
+                  <span className={sessionId ? 'online' : ''} />
+                  <b title={computeLabel}>{sessionId ? computeLabel || '集群已连接' : '本地计算'}</b>
+                </div>
+                {(activeClusterJobs || totalRunningJobs > 0 || totalPendingJobs > 0) && (
+                  <div className="lab-compute-jobs-summary">
+                    <span className="lab-compute-jobs-badge is-run">
+                      运行 {activeClusterJobs ? activeClusterJobs.running : totalRunningJobs}
+                    </span>
+                    <span className="lab-compute-jobs-badge is-pend">
+                      排队 {activeClusterJobs ? activeClusterJobs.pending : totalPendingJobs}
+                    </span>
+                    {sessionId && onOpenClusterJobs && (
+                      <button
+                        type="button"
+                        className="lab-text-button ml-auto"
+                        onClick={() => onOpenClusterJobs(sessionId)}
+                      >
+                        队列详情
+                      </button>
+                    )}
+                  </div>
+                )}
+                {activeTasks.length > 0 && (
+                  <div className="lab-dock-running-tasks">
+                    <div className="lab-subsection-title">正在进行的任务 ({activeTasks.length})</div>
+                    <ul>
+                      {activeTasks.slice(0, 4).map(item => (
+                        <li key={item.id}>
+                          <button
+                            type="button"
+                            onClick={() => (onSelectRunningTask ? onSelectRunningTask(item.id) : openTask(item.id))}
+                          >
+                            <span className={`lab-running-item-dot is-${item.status}`} />
+                            <span className="truncate">{item.title || '未命名任务'}</span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                <button type="button" className="lab-panel-link" onClick={onCompute}>
+                  {sessionId ? '查看作业监控' : '选择计算资源'}
+                  <ArrowUpRight size={14} />
+                </button>
+              </>,
+            );
+          })()}
+
+          {renderPanel(
+            'notes',
+            null,
+            <div className="lab-notes-editor">
+              <div className="lab-notes-tools" role="group" aria-label="笔记视图">
+                <button type="button" aria-pressed={!notesPreview} onClick={() => setNotesPreview(false)}>编辑</button>
+                <button type="button" aria-pressed={notesPreview} onClick={() => setNotesPreview(true)}>预览</button>
+              </div>
+              {notesPreview ? (
+                task.notes.trim() ? <MarkdownPreview text={task.notes} /> : <p className="lab-panel-empty">还没有笔记。</p>
+              ) : (
+                <textarea
+                  aria-label="任务笔记"
+                  placeholder="写下观察、分析参数或结论，支持 Markdown…"
+                  value={task.notes}
+                  onChange={event => {
+                    const notes = event.target.value;
+                    update(() => ({ notes }));
+                  }}
+                />
+              )}
+            </div>,
+          )}
+        </aside>
+      )}
+
+      {preview && <FilePreview file={preview.file} sessionId={preview.sessionId} onClose={() => setPreview(null)} />}
+
+      {skillsOpen && (
+        <div className="lab-modal-backdrop" onClick={() => setSkillsOpen(false)}>
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="技能库"
+            className="lab-modal lab-skills"
+            onClick={event => event.stopPropagation()}
+            onKeyDown={event => {
+              if (event.key === 'Escape') setSkillsOpen(false);
+            }}
+          >
+            <header>
+              <h2>
+                <BookOpen size={18} />
+                技能库
+                {skills && <small className="lab-modal-count">{filteredSkills?.length ?? 0} / {skills.length}</small>}
+              </h2>
+              <button type="button" className="lab-icon-button" aria-label="关闭技能库" onClick={() => setSkillsOpen(false)}>
+                <X size={18} />
+              </button>
+            </header>
+            <label className="lab-search">
+              <Search size={14} />
+              <input
+                autoFocus
+                aria-label="搜索技能"
+                placeholder="按技能名称、路径或用途搜索"
+                value={skillQuery}
+                onChange={event => {
+                  setSkillQuery(event.target.value);
+                  setSkillLimit(60);
+                }}
+              />
+            </label>
+            <div className="lab-skill-filters" role="group" aria-label="按类别筛选技能">
+              {([
+                ['all', '全部'],
+                ['plotting', '科研绘图'],
+                ['bio', '生信分析'],
+                ['hpc', 'HPC 调度'],
+                ['custom', '自定义/集群'],
+              ] as Array<[SkillCategory, string]>).map(([cat, label]) => (
+                <button
+                  key={cat}
+                  type="button"
+                  aria-pressed={skillCategory === cat}
+                  onClick={() => {
+                    setSkillCategory(cat);
+                    setSkillLimit(60);
+                  }}
+                >
+                  {label}
+                  {skills && <small>{skillCounts[cat]}</small>}
+                </button>
+              ))}
+            </div>
+            {skillError && <p role="alert">{skillError}</p>}
+            {!skills && !skillError && <p role="status">正在加载技能…</p>}
+            {filteredSkills?.length === 0 && <p>没有匹配的技能</p>}
+            <div className="lab-skill-list">
+              {filteredSkills?.slice(0, skillLimit).map(skill => {
+                const id = skillId(skill);
+                const isOpen = openSkill === id;
+                const group = formatSkillGroup(skill);
+                return (
+                  <article key={id}>
+                    <h3>
+                      <button
+                        type="button"
+                        aria-label={skill.name}
+                        aria-expanded={isOpen}
+                        onClick={() => setOpenSkill(previous => previous === id ? null : id)}
+                      >
+                        <span className="lab-skill-heading">
+                          <span className="lab-skill-name">{skill.name}</span>
+                          <span className="lab-skill-badge">{group}</span>
+                        </span>
+                        <ChevronDown size={15} className={isOpen ? '' : 'lab-rotated'} />
+                      </button>
+                    </h3>
+                    {!isOpen && skill.description && <p className="lab-skill-snippet">{skill.description}</p>}
+                    {isOpen && (
+                      <>
+                        {skill.description && <p>{skill.description}</p>}
+                        {onUseSkill && (
+                          <button
+                            type="button"
+                            className="lab-panel-link"
+                            onClick={() => {
+                              onUseSkill(id);
+                              setSkillsOpen(false);
+                            }}
+                          >
+                            用于当前对话
+                            <ArrowUpRight size={14} />
+                          </button>
+                        )}
+                        <SkillContent key={id} source={skill.source} filename={skill.filename} sessionId={sessionId} />
+                      </>
+                    )}
+                  </article>
+                );
+              })}
+              {filteredSkills && filteredSkills.length > skillLimit && (
+                <button
+                  type="button"
+                  className="lab-text-button"
+                  onClick={() => setSkillLimit(limit => limit + 80)}
+                >
+                  显示更多技能（剩余 {filteredSkills.length - skillLimit}）
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}

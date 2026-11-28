@@ -3,15 +3,8 @@ export interface ChatMessage {
   content: string;
 }
 
-import { AGENT_PLAN_CHECKPOINT, serializeAgentPlanCheckpoint } from '../../shared/chatPlan';
-export { AGENT_PLAN_CHECKPOINT, serializeAgentPlanCheckpoint, findLatestAgentPlanCheckpoint } from '../../shared/chatPlan';
-
-/** 在对话中只保留一份隐藏计划检查点，供切换对话或重开软件后恢复。 */
-export function upsertAgentPlanCheckpoint(messages: ChatMessage[], plan: unknown | null): ChatMessage[] {
-  const withoutOld = messages.filter(message => !message.content.trim().startsWith(`${AGENT_PLAN_CHECKPOINT} `));
-  if (!plan) return withoutOld;
-  return [...withoutOld, { role: 'system', content: serializeAgentPlanCheckpoint(plan) }];
-}
+import { AGENT_PLAN_CHECKPOINT, PLAN_DOCUMENT_PREFIX } from '../../shared/chatPlan';
+export { AGENT_PLAN_CHECKPOINT, serializeAgentPlanCheckpoint, findLatestAgentPlanCheckpoint, upsertAgentPlanCheckpoint } from '../../shared/chatPlan';
 
 export function buildOutgoingMessages(
   currentMessages: ChatMessage[],
@@ -22,15 +15,12 @@ export function buildOutgoingMessages(
   return [...currentMessages, { role: 'user', content: userText }];
 }
 
-// 0.2.9 与此前版本都只传 18 条 / 2 万字符。隔离 dsh 会话后，这个窗口
-// 容易让原生引擎在长对话中丢掉刚刚确认的参数。服务端仍会按模型 token
-// 预算二次裁剪（conversation 段申请约 5 万 token），因此这里放宽到一个
-// 仍受控的连续窗口：64 条 / 12 万字符之内，请求体不会无限增长，
-// 而长流程对话里"刚刚确认过的路径/参数"不再被提前截掉（v0.4.57）。
-const MAX_TRANSPORT_MESSAGES = 64;
-const MAX_TRANSPORT_TOTAL_CHARS = 120_000;
-const MAX_TRANSPORT_USER_CHARS = 8_000;
-const MAX_TRANSPORT_ASSISTANT_CHARS = 8_000;
+// 放宽受控连续窗口并先过滤噪音系统消息再切片，防止多步 Agent 轮次中的
+// [Agent step N] / 计划检查点把早期真实对话挤出传输窗口。
+const MAX_TRANSPORT_MESSAGES = 96;
+const MAX_TRANSPORT_TOTAL_CHARS = 140_000;
+const MAX_TRANSPORT_USER_CHARS = 10_000;
+const MAX_TRANSPORT_ASSISTANT_CHARS = 10_000;
 const MAX_TRANSPORT_SYSTEM_CHARS = 2_000;
 
 function truncateForTransport(content: string, maxChars: number): string {
@@ -43,7 +33,7 @@ function isNoisySystemMessage(content: string): boolean {
   const text = content.trim();
   if (!text) return true;
   // 计划通过请求体的 resumePlan 独立传输，隐藏检查点只用于持久化恢复。
-  if (text.startsWith(`${AGENT_PLAN_CHECKPOINT} `)) return true;
+  if (text.startsWith(PLAN_DOCUMENT_PREFIX) || text.startsWith(AGENT_PLAN_CHECKPOINT + ' ')) return true;
   // 只过滤纯噪音的步数提示；工具调用/结果历史保留（截断后）供模型跨轮参考
   return /^\[Agent step \d+\]/.test(text);
 }
@@ -71,9 +61,10 @@ function fitMessagesToTransportBudget(messages: ChatMessage[]): ChatMessage[] {
 }
 
 export function prepareMessagesForAiTransport(messages: ChatMessage[]): ChatMessage[] {
-  const compacted = messages
+  const meaningful = messages
+    .filter(message => message.role !== 'system' || !isNoisySystemMessage(message.content));
+  const compacted = meaningful
     .slice(-MAX_TRANSPORT_MESSAGES)
-    .filter(message => message.role !== 'system' || !isNoisySystemMessage(message.content))
     .map(message => ({
       ...message,
       content: truncateForTransport(message.content, maxCharsForRole(message.role)),
@@ -112,7 +103,7 @@ export function isAgentDoneCancelled(streamedText: string, doneContent?: string)
 export function shouldRenderSystemMessage(content: string): boolean {
   const text = content.trim();
   if (!text) return false;
-  if (text.startsWith(`${AGENT_PLAN_CHECKPOINT} `)) return false;
+  if (text.startsWith(PLAN_DOCUMENT_PREFIX) || text.startsWith(AGENT_PLAN_CHECKPOINT + ' ')) return false;
   // 不渲染 Agent 步骤提示和命令类工具的原始输出
   if (/^\[Agent step \d+\]/.test(text)) return false;
   if (/^\[命令输出已隐藏\]/.test(text)) return false;

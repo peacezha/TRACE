@@ -7,8 +7,8 @@
 import { desktopSecrets } from "./desktopSecrets";
 import { isPublicWeb } from './publicWeb';
 
-const TOTP_SECRET_STORAGE_KEY = "trace_totp_secret";
-const TOTP_REMEMBER_KEY = "trace_remember_me";
+const TOTP_SECRET_STORAGE_KEY = "trace_lab_totp_secret";
+const TOTP_REMEMBER_KEY = "trace_lab_remember_me";
 
 // Default embedded secret — replace with your own
 
@@ -168,7 +168,7 @@ export function storeSecret(secret: string): void {
     const write = secret ? desktop.set("totpSecret", secret) : desktop.delete("totpSecret");
     write.catch(err => {
       console.warn("[totpStorage] 加密存储写入失败，仅保留内存值:", err);
-      window.dispatchEvent(new CustomEvent('trace-persistence-error', {
+      window.dispatchEvent(new CustomEvent('trace_lab-persistence-error', {
         detail: 'TOTP 种子保存到桌面加密存储失败，当前仅在内存中生效，重启后需重新配置。',
       }));
     });
@@ -203,7 +203,7 @@ export function setRememberMe(remember: boolean): void {
 // ——— Saved credentials (only when remember-me is active) ———
 // 记住的集群密码：桌面端走 safeStorage 加密存储（白名单 key: clusterPassword），
 // 内存缓存 + 启动时水合；浏览器开发模式回退 localStorage。
-const SAVED_PASSWORD_KEY = "trace_saved_password";
+const SAVED_PASSWORD_KEY = "trace_lab_saved_password";
 let savedPasswordCache: string | null = null;
 
 export function getSavedPassword(): string {
@@ -225,7 +225,7 @@ export function savePassword(password: string): void {
     const write = password ? desktop.set("clusterPassword", password) : desktop.delete("clusterPassword");
     write.catch(err => {
       console.warn("[totpStorage] 加密存储写入失败，仅保留内存值:", err);
-      window.dispatchEvent(new CustomEvent('trace-persistence-error', {
+      window.dispatchEvent(new CustomEvent('trace_lab-persistence-error', {
         detail: '集群密码保存到桌面加密存储失败，当前仅在内存中生效，重启后需重新输入。',
       }));
     });
@@ -291,7 +291,7 @@ export async function hydrateTotpStorage(): Promise<void> {
     totpSecretCache = '';
     savedPasswordCache = '';
     console.warn("[totpStorage] 加密存储水合失败，仅使用内存值:", err);
-    window.dispatchEvent(new CustomEvent('trace-persistence-error', {
+    window.dispatchEvent(new CustomEvent('trace_lab-persistence-error', {
       detail: '桌面加密存储不可用，TOTP 种子和集群密码仅保留在当前内存中，不会读取或写入明文存储。',
     }));
   }

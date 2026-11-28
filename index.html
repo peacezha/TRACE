@@ -4,11 +4,11 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <script>
-      // 在任何 CSS/JS 前同步恢复保存的主题，避免深色用户启动时先白闪再变黑
-      // key 与 src/main.tsx 保持一致
-      document.documentElement.dataset.theme = localStorage.getItem('trace_theme') === 'light' ? '' : 'dark';
+      // 在任何 CSS/JS 前同步恢复保存的主题，避免浅色/深色用户启动时闪烁
+      // key 与 src/main.tsx、src/App.tsx 保持一致（trace_lab_theme，默认浅色）
+      document.documentElement.dataset.theme = localStorage.getItem('trace_lab_theme') === 'dark' ? 'dark' : '';
     </script>
-    <title>TRACE</title>
+    <title>TRACE Lab</title>
   </head>
   <body>
     <div id="root"></div>

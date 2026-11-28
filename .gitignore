@@ -67,6 +67,7 @@ output/
 /server.cjs
 /dsh-bridge.json
 /ai-profile.json
+/kimi-oauth.json*
 /release-competition/
 /tmp-*.py
 /tmp-*.mts
@@ -91,3 +92,8 @@ tmp/
 # node-pty uses the matching per-platform prebuild, not a local Windows build.
 vendor/dsh/node_modules/node-pty/build/
 transfers.json.tmp
+/release-lock-verify/
+
+.lab-data/
+release-lab-*/
+lab-smoke-*/

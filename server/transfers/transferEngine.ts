@@ -26,6 +26,26 @@ export interface TransferAdapter {
   openRemoteWrite(remotePath: string, offset: number, sessionId: string): Writable;
   openRemoteRead(remotePath: string, offset: number, sessionId: string): Readable;
   openLocalWrite(localPath: string, offset: number): Writable;
+  /** 高速并发分块 SFTP 上传（滑动窗口流水线，支持任意 offset 断点续传）；可选，缺省回退流式通道 */
+  fastUpload?(opts: {
+    localPath: string;
+    remotePath: string;
+    offset: number;
+    totalBytes: number;
+    sessionId: string;
+    onProgress: (transferred: number) => void;
+    signal: AbortSignal;
+  }): Promise<void>;
+  /** 高速并发分块 SFTP 下载（滑动窗口流水线，支持任意 offset 断点续传）；可选，缺省回退流式通道 */
+  fastDownload?(opts: {
+    remotePath: string;
+    localPath: string;
+    offset: number;
+    totalBytes: number;
+    sessionId: string;
+    onProgress: (transferred: number) => void;
+    signal: AbortSignal;
+  }): Promise<void>;
   verify(
     localPath: string,
     referencePath: string,
@@ -41,6 +61,8 @@ export interface TransferAdapter {
   ): Promise<void>;
   remoteRename(from: string, to: string, sessionId: string): Promise<void>;
   localRename(from: string, to: string): Promise<void>;
+  remoteCommitNew?(from: string, to: string, sessionId: string): Promise<void>;
+  localCommitNew?(from: string, to: string): Promise<void>;
   remoteUnlink(path: string, sessionId: string): Promise<void>;
   localUnlink(path: string): Promise<void>;
   /** 在指定集群会话上执行 shell（直连互传用）；可选，缺失时互传走本机中转 */
@@ -211,6 +233,9 @@ export class TransferEngine {
   private idleResolve: (() => void) | null = null;
   private emit: (event: string, ...args: unknown[]) => void;
 
+  /** 流式传输停滞看门狗超时（毫秒）；测试可注入更短值。 */
+  stallTimeoutMs = 45_000;
+
   constructor(
     private readonly adapter: TransferAdapter,
     options: {
@@ -295,6 +320,8 @@ export class TransferEngine {
 
     const run = this.running.get(id);
     task.state = 'paused';
+    // 关键修复：暂停后的任务默认切换为断点续传策略，继续时从现有 .part 偏移量续传而不归零
+    task.conflictPolicy = 'resume';
     task.bytesPerSecond = 0;
     task.updatedAt = Date.now();
     this.emitTaskUpdated(task);
@@ -303,7 +330,11 @@ export class TransferEngine {
     if (run) {
       run.controller.abort();
       // 不在此处结算 activeCount：只有本轮 I/O 的 finally 能结算。
-      await run.done;
+      // 但若底层 SFTP 流假死，最多等待 4s 即返回 UI，不让暂停按钮卡死 45s。
+      await Promise.race([
+        run.done,
+        new Promise<void>(resolve => setTimeout(resolve, 4_000)),
+      ]);
     } else {
       this.checkIdle();
       this.processQueue();
@@ -326,6 +357,10 @@ export class TransferEngine {
 
     // queued / paused / failed -> transition to queued, start or queue
     if (task.state === 'queued' || task.state === 'paused' || task.state === 'failed') {
+      // 从暂停/失败恢复时强制走断点续传（无 .part 时自动从 0 开始）
+      if (task.state === 'paused' || task.state === 'failed') {
+        task.conflictPolicy = 'resume';
+      }
       task.state = 'queued';
       task.sessionId = sessionId;
       task.updatedAt = Date.now();
@@ -363,7 +398,10 @@ export class TransferEngine {
 
     if (run) {
       run.controller.abort();
-      await run.done;
+      await Promise.race([
+        run.done,
+        new Promise<void>(resolve => setTimeout(resolve, 4_000)),
+      ]);
     }
     // 只有底层 pipeline/直连进程退出后才能删除 .part，避免迟到的写句柄重建文件。
     await this.cleanupTempFile(task);
@@ -379,6 +417,24 @@ export class TransferEngine {
       throw new Error(`Cannot remove task in state ${task.state}`);
     }
     this.tasks.delete(id);
+    // 记录删除后不可能再续传：尽力清掉残留 .part，避免占集群空间与文件数配额
+    if (task.state !== 'completed') void this.cleanupTempFile(task);
+    this.emit('transfer:removed', { id });
+    void this.persist();
+  }
+
+  /** Remove a task in ANY state: cleanly cancels active/queued tasks first, removes .part and deletes entry. */
+  async forceRemove(id: string): Promise<void> {
+    const task = this.tasks.get(id);
+    if (!task) return;
+    this.queue = this.queue.filter(queuedId => queuedId !== id);
+    if (task.state === 'running' || task.state === 'queued' || task.state === 'retrying' || task.state === 'paused') {
+      try {
+        await this.cancel(id);
+      } catch { /* ignore transition race */ }
+    }
+    this.tasks.delete(id);
+    if (task.state !== 'completed') await this.cleanupTempFile(task);
     this.emit('transfer:removed', { id });
     void this.persist();
   }
@@ -390,6 +446,7 @@ export class TransferEngine {
       if ((task.state === 'completed' || task.state === 'cancelled') && predicate(task)) {
         this.tasks.delete(task.id);
         removed.push(task.id);
+        if (task.state === 'cancelled') void this.cleanupTempFile(task);
         this.emit('transfer:removed', { id: task.id });
       }
     }
@@ -407,6 +464,9 @@ export class TransferEngine {
     task.retryCount = 0;
     task.error = undefined;
     task.transferredBytes = 0;
+    // 手动重试默认走断点续传：offset 以 .part 实际大小为准（无 .part 时从头传，
+    // 与 overwrite 等价）；源文件已变时 validateSourceFingerprint 会拒绝拼接。
+    task.conflictPolicy = 'resume';
     task.updatedAt = Date.now();
     void this.persist();
 
@@ -459,6 +519,9 @@ export class TransferEngine {
   private startTask(id: string): void {
     const task = this.tasks.get(id);
     if (!task) return;
+    // pause/resume/retry 重入保护：上一轮执行尚未退出时不得启动第二轮，
+    // 否则旧执行的 finally 不再结算额度，activeCount 永久泄漏（waitForIdle 卡死）。
+    if (this.running.has(id)) return;
 
     this.activeCount++;
     const controller = new AbortController();
@@ -531,14 +594,7 @@ export class TransferEngine {
         // Phase 3: atomic rename。保活/重连也可耗时，等待结束必须再次响应取消。
         await this.ensureTaskSessionsAlive(task);
         if (signal.aborted) return;
-        if (task.direction === 'upload') {
-          await this.adapter.remoteRename(task.temporaryPath, task.remotePath, task.sessionId!);
-        } else if (task.direction === 'remote-copy') {
-          // remote-copy：localPath 存目标集群的最终路径
-          await this.adapter.remoteRename(task.temporaryPath, task.localPath, task.sessionId!);
-        } else {
-          await this.adapter.localRename(task.temporaryPath, task.localPath);
-        }
+        await this.commitDestination(task);
       }
       if (signal.aborted) return;
 
@@ -571,6 +627,10 @@ export class TransferEngine {
         // Wait briefly before retry
         await new Promise(resolve => setTimeout(resolve, 500));
         if (signal.aborted) return;
+
+        // 首次之后的每次自动重试都按断点续传处理：offset 以 .part 实际大小为准，
+        // 不能用最初的 overwrite 策略从零截断 .part（源指纹校验仍在，防拼错文件）。
+        task.conflictPolicy = 'resume';
 
         // Continue retrying with the same controller (not aborted by pause/cancel)
         return this.executeTransfer(id, controller);
@@ -684,7 +744,7 @@ export class TransferEngine {
     const writeStream = this.adapter.openRemoteWrite(task.temporaryPath, offset, destSessionId);
     const counter = this.progressCounter(task, offset);
 
-    await pipeline(readStream, counter, writeStream, { signal });
+    await this.pipelineWithWatchdog(readStream, counter, writeStream, signal);
     task.updatedAt = Date.now();
   }
 
@@ -723,7 +783,7 @@ export class TransferEngine {
     const tryProbe = async (): Promise<boolean> => {
       try {
         const out = await exec(probe, srcSessionId, 20_000);
-        return out.includes('trace-ok');
+        return out.includes('trace-ok') || out.includes('trace_lab-ok');
       } catch (e: any) {
         probeErr = (e?.message || String(e)).slice(0, 200);
         return false;
@@ -742,14 +802,14 @@ export class TransferEngine {
     // 传输工具（rsync/scp）的选择在 tryDirectCopy 里做，这里只建立 ssh 通道
     try {
       const pub = await exec(
-        '[ -f ~/.ssh/id_ed25519.pub ] || ssh-keygen -t ed25519 -N "" -C "trace-direct" -f ~/.ssh/id_ed25519 -q; cat ~/.ssh/id_ed25519.pub',
+        '[ -f ~/.ssh/id_ed25519.pub ] || ssh-keygen -t ed25519 -N "" -C "trace_lab-direct" -f ~/.ssh/id_ed25519 -q; cat ~/.ssh/id_ed25519.pub',
         srcSessionId, 20_000,
       );
       const pubkey = pub.trim().split('\n').pop() || '';
       if (!pubkey.startsWith('ssh-')) throw new Error('no pubkey');
       await exec(
         `mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && ` +
-        `grep -q 'trace-direct' ~/.ssh/authorized_keys || echo ${TransferEngine.sq(pubkey)} >> ~/.ssh/authorized_keys`,
+        `grep -q 'trace_lab-direct' ~/.ssh/authorized_keys || echo ${TransferEngine.sq(pubkey)} >> ~/.ssh/authorized_keys`,
         dstSessionId, 20_000,
       );
       ok = await tryProbe();
@@ -794,14 +854,14 @@ export class TransferEngine {
   ): Promise<DirectLink | null> {
     const exec = this.adapter.execRemote!;
     const safe = `${info.username}@${info.host}:${info.port}`.replace(/[^A-Za-z0-9@._-]/g, '_');
-    const credsFile = `~/.trace/.creds-${safe}`;
-    const wrapper = `~/.trace/otp-ssh-${safe}`;
+    const credsFile = `~/.trace-lab/.creds-${safe}`;
+    const wrapper = `~/.trace-lab/otp-ssh-${safe}`;
 
     // 1) 共享 python 应答脚本（每次覆盖写入，保证逻辑为最新版）
     const scriptB64 = Buffer.from(OTP_SSH_PY, 'utf8').toString('base64');
     await exec(
-      `mkdir -p ~/.trace && chmod 700 ~/.trace && ` +
-      `echo ${TransferEngine.sq(scriptB64)} | base64 -d > ~/.trace/otp-ssh.py`,
+      `mkdir -p ~/.trace-lab && chmod 700 ~/.trace-lab && ` +
+      `echo ${TransferEngine.sq(scriptB64)} | base64 -d > ~/.trace-lab/otp-ssh.py`,
       srcSessionId, 20_000,
     );
 
@@ -817,8 +877,8 @@ export class TransferEngine {
     const credsName = `.creds-${safe}`;
     const wrapperContent = [
       '#!/bin/sh',
-      `export TRACE_OTP_CREDS="$HOME/.trace/${credsName}"`,
-      'exec python3 "$HOME/.trace/otp-ssh.py" "$@"',
+      `export TRACE_OTP_CREDS="$HOME/.trace-lab/${credsName}"`,
+      'exec python3 "$HOME/.trace-lab/otp-ssh.py" "$@"',
       '',
     ].join('\n');
     await exec(
@@ -834,7 +894,7 @@ export class TransferEngine {
     try {
       const probeCmd = `out=$(${sshPrefix} ${TransferEngine.sq(`${info.username}@${info.host}`)} echo trace-ok 2>&1); rc=$?; printf 'RC=%s\\n' "$rc"; printf '%s\\n' "$out" | tail -4`;
       const out = await exec(probeCmd, srcSessionId, 60_000);
-      if (out.includes('trace-ok')) return { ...info, sshPrefix, otpTempFiles: { credsFile, wrapper } };
+      if (out.includes('trace-ok') || out.includes('trace_lab-ok')) return { ...info, sshPrefix, otpTempFiles: { credsFile, wrapper } };
       this.lastDirectFailReason = `OTP 探测失败: ${out.trim().slice(-240)}`;
     } catch (e: any) {
       this.lastDirectFailReason = `OTP 探测异常: ${(e?.message || String(e)).slice(0, 300)}`;
@@ -951,13 +1011,20 @@ export class TransferEngine {
       // 轮询：进程存活 + 目标端临时文件大小 → 进度与速度（差值/间隔）
       let lastPollBytes = task.transferredBytes;
       let lastPollTime = Date.now();
+      let lastGrowthAt = Date.now();
       for (;;) {
         if (await waitIfAborted()) return true;
         await new Promise(r => setTimeout(r, 2000));
         let alive = false;
+        let probeFailed = false;
         try {
           await exec(`kill -0 ${pid} 2>/dev/null && echo alive`, workSid, 10_000).then(o => { alive = o.includes('alive'); });
-        } catch { alive = false; }
+        } catch { probeFailed = true; }
+        // kill -0 查询异常（SSH 抖动）不是"进程结束"：按可重试错误处理，
+        // 避免把未完成传输误判为结束并改名（可能覆盖出残缺目标文件）。
+        if (probeFailed) {
+          throw new Error('transport closed: liveness probe failed during direct copy');
+        }
         const size = await this.adapter.remoteSize(task.temporaryPath, dst).catch(() => 0);
         if (size !== task.transferredBytes) {
           const now = Date.now();
@@ -967,8 +1034,16 @@ export class TransferEngine {
           task.transferredBytes = size;
           task.updatedAt = now;
           this.emitTaskUpdated(task);
+          lastGrowthAt = now;
         }
         if (!alive) break;
+        // 停滞看门狗：进程活着但长时间无字节增长（网络假死/对端卡死），
+        // 杀掉进程交既有退避重试接管（rsync --partial --inplace 从 .part 续传）。
+        const stalledMs = Date.now() - lastGrowthAt;
+        if (stalledMs > this.stallTimeoutMs) {
+          try { await exec(`kill ${pid} 2>/dev/null || true`, workSid, 10_000); } catch { /* best effort */ }
+          throw new Error(`Transfer stalled: no progress for ${Math.round(stalledMs / 1000)}s (rsync pid ${pid})`);
+        }
       }
 
       if (await waitIfAborted()) return true;
@@ -986,11 +1061,23 @@ export class TransferEngine {
 
       // 校验可能耗时很长；最终改名前再次响应取消，避免 cancelled 仍覆盖目标。
       if (await waitIfAborted()) return true;
-      await this.adapter.remoteRename(task.temporaryPath, task.localPath, dst);
+      await this.commitDestination(task);
       return true;
     } finally {
       signal.removeEventListener('abort', onAbort);
     }
+  }
+
+  private async commitDestination(task: TransferTask): Promise<void> {
+    const destination = task.direction === 'upload' ? task.remotePath : task.localPath;
+    if (task.direction === 'download') {
+      if (!task.protectExisting) return this.adapter.localRename(task.temporaryPath, destination);
+      if (this.adapter.localCommitNew) return this.adapter.localCommitNew(task.temporaryPath, destination);
+    } else {
+      if (!task.protectExisting) return this.adapter.remoteRename(task.temporaryPath, destination, task.sessionId!);
+      if (this.adapter.remoteCommitNew) return this.adapter.remoteCommitNew(task.temporaryPath, destination, task.sessionId!);
+    }
+    throw new Error('目标存储不支持安全创建新文件');
   }
 
   /**
@@ -1049,11 +1136,31 @@ export class TransferEngine {
       ? await this.reconcileRemotePart(task, sessionId)
       : 0;
     task.transferredBytes = offset;
+    this.emitTaskUpdated(task);
+
+    if (this.adapter.fastUpload && task.totalBytes > 0) {
+      const trackProgress = this.createProgressTracker(task, offset);
+      await this.runFastTransferWithWatchdog(
+        (onProgress, combinedSignal) => this.adapter.fastUpload!({
+          localPath: task.localPath,
+          remotePath: task.temporaryPath,
+          offset,
+          totalBytes: task.totalBytes,
+          sessionId,
+          onProgress,
+          signal: combinedSignal,
+        }),
+        trackProgress,
+        signal,
+      );
+      task.updatedAt = Date.now();
+      return;
+    }
 
     const readStream = this.adapter.openLocalRead(task.localPath, offset);
     const writeStream = this.adapter.openRemoteWrite(task.temporaryPath, offset, sessionId);
     const counter = this.progressCounter(task, offset);
-    await pipeline(readStream, counter, writeStream, { signal });
+    await this.pipelineWithWatchdog(readStream, counter, writeStream, signal);
     task.updatedAt = Date.now();
   }
 
@@ -1064,12 +1171,70 @@ export class TransferEngine {
       ? await this.reconcileLocalPart(task)
       : 0;
     task.transferredBytes = offset;
+    this.emitTaskUpdated(task);
+
+    if (this.adapter.fastDownload && task.totalBytes > 0) {
+      const trackProgress = this.createProgressTracker(task, offset);
+      await this.runFastTransferWithWatchdog(
+        (onProgress, combinedSignal) => this.adapter.fastDownload!({
+          remotePath: task.remotePath,
+          localPath: task.temporaryPath,
+          offset,
+          totalBytes: task.totalBytes,
+          sessionId,
+          onProgress,
+          signal: combinedSignal,
+        }),
+        trackProgress,
+        signal,
+      );
+      task.updatedAt = Date.now();
+      return;
+    }
 
     const readStream = this.adapter.openRemoteRead(task.remotePath, offset, sessionId);
     const writeStream = this.adapter.openLocalWrite(task.temporaryPath, offset);
     const counter = this.progressCounter(task, offset);
-    await pipeline(readStream, counter, writeStream, { signal });
+    await this.pipelineWithWatchdog(readStream, counter, writeStream, signal);
     task.updatedAt = Date.now();
+  }
+
+  private async runFastTransferWithWatchdog(
+    runner: (onProgress: (bytes: number) => void, signal: AbortSignal) => Promise<void>,
+    trackProgress: (bytes: number) => void,
+    parentSignal: AbortSignal,
+  ): Promise<void> {
+    const localController = new AbortController();
+    const onParentAbort = () => localController.abort();
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    if (parentSignal.aborted) localController.abort();
+
+    let lastProgressAt = Date.now();
+    let stalledErr: Error | null = null;
+    const intervalMs = Math.max(500, Math.min(5_000, Math.floor(this.stallTimeoutMs / 2)));
+    const watchdog = setInterval(() => {
+      const idleMs = Date.now() - lastProgressAt;
+      if (idleMs > this.stallTimeoutMs) {
+        stalledErr = new Error(
+          `Transfer stalled: no data for ${Math.round(idleMs / 1000)}s (watchdog ${Math.round(this.stallTimeoutMs / 1000)}s)`,
+        );
+        localController.abort();
+      }
+    }, intervalMs);
+
+    try {
+      await runner((bytes: number) => {
+        lastProgressAt = Date.now();
+        trackProgress(bytes);
+      }, localController.signal);
+      if (stalledErr) throw stalledErr;
+    } catch (err) {
+      if (stalledErr) throw stalledErr;
+      throw err;
+    } finally {
+      clearInterval(watchdog);
+      parentSignal.removeEventListener('abort', onParentAbort);
+    }
   }
 
   private async reconcileRemotePart(task: TransferTask, sessionId: string): Promise<number> {
@@ -1163,6 +1328,46 @@ export class TransferEngine {
     return counter;
   }
 
+  /**
+   * 停滞看门狗：流式传输超过 stallTimeoutMs 没有任何字节流动（SFTP 挂起、
+   * 网络假死）时，主动销毁输入流并抛可重试错误——由 executeTransfer 的既有
+   * 退避重试接管（先静默重连会话，再从 .part 断点续传），而不是永远卡在 running。
+   */
+  private async pipelineWithWatchdog(
+    input: NodeJS.ReadableStream & { destroy(error?: Error): void },
+    counter: PassThrough,
+    output: NodeJS.WritableStream,
+    signal: AbortSignal,
+  ): Promise<void> {
+    let lastProgressAt = Date.now();
+    const onData = () => { lastProgressAt = Date.now(); };
+    counter.on('data', onData);
+    // 除了读侧数据块，还要观测写侧实际确认（drain = 写缓冲已刷新），
+    // 避免"读得快但目标端慢慢也在写"被误判为停滞（读侧 data 不等于落盘进度）。
+    if (typeof (output as NodeJS.WritableStream & { on?: unknown }).on === 'function') {
+      (output as unknown as { on: (event: string, cb: () => void) => void }).on('drain', onData);
+    }
+    const intervalMs = Math.max(500, Math.min(5_000, Math.floor(this.stallTimeoutMs / 2)));
+    const watchdog = setInterval(() => {
+      const idleMs = Date.now() - lastProgressAt;
+      if (idleMs > this.stallTimeoutMs) {
+        input.destroy(new Error(
+          `Transfer stalled: no data for ${Math.round(idleMs / 1000)}s`
+          + ` (watchdog ${Math.round(this.stallTimeoutMs / 1000)}s)`,
+        ));
+      }
+    }, intervalMs);
+    try {
+      await pipeline(input, counter, output, { signal });
+    } finally {
+      clearInterval(watchdog);
+      counter.off('data', onData);
+      if (typeof (output as NodeJS.WritableStream & { off?: unknown }).off === 'function') {
+        (output as unknown as { off: (event: string, cb: () => void) => void }).off('drain', onData);
+      }
+    }
+  }
+
   // -----------------------------------------------------------------------
   //  Error classification
   // -----------------------------------------------------------------------
@@ -1191,6 +1396,8 @@ export class TransferEngine {
       'ssh session not found',
       'not connected',
       'channel',
+      // 停滞看门狗主动销毁流产生的错误（SFTP 挂起/网络假死）：重连后续传。
+      'stalled',
     ];
     return patterns.some(p => lower.includes(p));
   }
@@ -1202,9 +1409,9 @@ export class TransferEngine {
   /**
    * 直连互传的任务终态清理（在 executeTransfer 的 finally 调用，成功/失败/取消/回退中转都会经过）。
    * 覆盖两条直连路径落盘的临时文件：
-   * - OTP 喂码路径：源集群 ~/.trace/.creds-*（明文密码+TOTP 种子，必须删除）与
-   *   ~/.trace/otp-ssh-* wrapper；删除后同步失效直连缓存，否则后续任务会引用已删凭据。
-   *   共享应答脚本 ~/.trace/otp-ssh.py 无敏感数据且被多目标复用，保留。
+   * - OTP 喂码路径：源集群 ~/.trace-lab/.creds-*（明文密码+TOTP 种子，必须删除）与
+   *   ~/.trace-lab/otp-ssh-* wrapper；删除后同步失效直连缓存，否则后续任务会引用已删凭据。
+   *   共享应答脚本 ~/.trace-lab/otp-ssh.py 无敏感数据且被多目标复用，保留。
    * - 传输日志 /tmp/trace-direct-<id>.log：同主机时写在目标端、跨集群时写在源端，两端幂等删除。
    * 公钥免密路径生成的 ~/.ssh/id_ed25519 与 authorized_keys 条目属于持久免密配置，不在此清理。
    * 全部尽力而为：清理失败（如文件已不存在）不影响任务本身的状态报告。

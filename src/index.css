@@ -5,81 +5,104 @@
   --font-sans: "Inter", "Noto Sans SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 
-  /* ── Light Neutral Palette（白天模式；深色为默认）─────────
-   * 语义槽位（class 不变，色值按主题切换）：
-   *   50–300  文字（主 → 次）
-   *   400–500 弱化文字 / 图标
-   *   600–700 边框 / 分隔线
-   *   800     次级填充（hover、条纹）
-   *   900     面板
-   *   950     页面底 / 输入框底
+  /* ── Unified TRACE Lab Warm Neutral Palette（浅色默认；深色在 [data-theme='dark']）──
+   * 全局定义在 @theme / :root，确保所有 Portal 浮层（文件传输、右键菜单、通知、图片预览）
+   * 与主工作台共享完全一致的设计语言，不再出现白蓝/暖纸割裂。
    */
-  --color-scholar-50: #1e2430;
-  --color-scholar-100: #2b3442;
-  --color-scholar-200: #475062;
-  --color-scholar-300: #5f6b7d;
-  --color-scholar-400: #8992a3;
-  --color-scholar-500: #a6adbb;
-  --color-scholar-600: #cfd5de;
-  --color-scholar-700: #dfe3ea;
-  --color-scholar-800: #eef1f5;
-  --color-scholar-900: #ffffff;
-  --color-scholar-950: #f4f5f8;
+  --color-scholar-50: #211e1b;
+  --color-scholar-100: #2e2a26;
+  --color-scholar-200: #433d36;
+  --color-scholar-300: #5c554d;
+  --color-scholar-400: #6c655e;
+  --color-scholar-500: #857c72;
+  --color-scholar-600: #c8c0b5;
+  --color-scholar-700: #ddd6cb;
+  --color-scholar-800: #eeebe5;
+  --color-scholar-900: #fcfaf6;
+  --color-scholar-950: #f3f0eb;
 
-  /* 工程蓝 —— 浅色背景上加深以保证对比度 */
-  --color-accent: #2563eb;
-  --color-accent-light: #3b82f6;
-  --color-accent-dark: #1d4ed8;
+  /* 优雅学术紫 —— 与 TRACE Lab 品牌色统一，浅色模式对比度 > 8:1 */
+  --color-accent: #4b416b;
+  --color-accent-light: #665888;
+  --color-accent-dark: #392f53;
 }
 
 /* ── 语义变量（alpha 合成色用 rgb 三元组，便于换主题）────── */
 :root {
-  --line-rgb: 148 163 184;        /* 边框/分隔线的 rgb 三元组 */
-  --accent-rgb: 37 99 235;        /* 强调蓝的 rgb 三元组 */
-  --scrim-rgb: 15 23 42;          /* 遮罩/阴影的 rgb 三元组 */
-  --scholar-950-rgb: 244 245 248; /* 页面底的 rgb 三元组 */
-  --danger-rgb: 220 38 38;
-  --color-danger: #dc2626;
-  --color-gold-strong: #1d4ed8;   /* 小字强调（变量名沿用旧称，色值已换蓝） */
-  --color-ok: #16a34a;
-  --color-warn: #b45309;
-  --login-bg: linear-gradient(150deg, #ffffff 0%, #f4f5f8 55%, #eef1f5 100%);
+  --lab-rail: #ebe8e1;
+  --lab-project: #f3f0eb;
+  --lab-paper: #fcfaf6;
+  --lab-dock: #f7f4ef;
+  --lab-hover: #e9e5dd;
+  --lab-active: #e8e3f2;
+  --lab-active-ink: #413660;
+  --lab-line: #d8d1c7;
+  --lab-rule: #e7e1d7;
+  --lab-muted: #6c655e;
+  --lab-primary: #4b416b;
+  --lab-on-primary: #ffffff;
+  --line-rgb: 146 138 128;        /* 边框/分隔线的 rgb 三元组 */
+  --accent-rgb: 75 65 107;        /* 品牌紫的 rgb 三元组 */
+  --scrim-rgb: 28 24 38;          /* 遮罩/阴影的 rgb 三元组 */
+  --scholar-950-rgb: 243 240 235; /* 页面底的 rgb 三元组 */
+  --danger-rgb: 196 43 43;
+  --color-danger: #c42b2b;
+  --color-gold-strong: #4b416b;
+  --color-ok: #1f7a4a;
+  --color-warn: #a15c07;
+  --login-bg: linear-gradient(150deg, #fcfaf6 0%, #f3f0eb 55%, #eae6de 100%);
 }
 
-/* ── 深色模式（默认）：VS Code 系中性蓝灰 ─────────────────── */
+/* ── 深色模式：暖炭黑 + 柔和紫丁香（文字按钮采用深色前景色，确保 > 8:1 对比度）── */
 [data-theme='dark'] {
-  --color-scholar-50: #f4f6f8;
-  --color-scholar-100: #e2e6eb;
-  --color-scholar-200: #c3cad3;
-  --color-scholar-300: #9aa3b0;
-  --color-scholar-400: #7c8595;
-  --color-scholar-500: #5d6673;
-  --color-scholar-600: #3f4550;
-  --color-scholar-700: #33373f;
-  --color-scholar-800: #292c33;
-  --color-scholar-900: #212329;
-  --color-scholar-950: #1a1c21;
+  --lab-rail: #1a191c;
+  --lab-project: #222125;
+  --lab-paper: #1c1b1f;
+  --lab-dock: #212024;
+  --lab-hover: #2d2b31;
+  --lab-active: #342d49;
+  --lab-active-ink: #e5ddf9;
+  --lab-line: #3c3842;
+  --lab-rule: #312e36;
+  --lab-muted: #a9a2af;
+  --lab-primary: #c4b2ec;
+  --lab-on-primary: #1e182c;
 
-  --color-accent: #3b82f6;
-  --color-accent-light: #60a5fa;
-  --color-accent-dark: #2563eb;
+  --color-scholar-50: #f2eff4;
+  --color-scholar-100: #e7e2ea;
+  --color-scholar-200: #d4cdd9;
+  --color-scholar-300: #beb5c4;
+  --color-scholar-400: #a49ca9;
+  --color-scholar-500: #877f8d;
+  --color-scholar-600: #4c4752;
+  --color-scholar-700: #3c3842;
+  --color-scholar-800: #2b2930;
+  --color-scholar-900: #1c1b1f;
+  --color-scholar-950: #222125;
 
-  --line-rgb: 63 69 80;
-  --accent-rgb: 59 130 246;
+  --color-accent: #c4b2ec;
+  --color-accent-light: #dad0f6;
+  --color-accent-dark: #a993de;
+
+  --line-rgb: 92 85 102;
+  --accent-rgb: 196 178 236;
   --scrim-rgb: 0 0 0;
-  --scholar-950-rgb: 26 28 33;
+  --scholar-950-rgb: 28 27 31;
   --danger-rgb: 248 113 113;
   --color-danger: #f87171;
-  --color-gold-strong: #7aa5f8;
+  --color-gold-strong: #c4b2ec;
   --color-ok: #4ade80;
   --color-warn: #fbbf24;
-  --login-bg: linear-gradient(150deg, #1a1c21 0%, #21242b 55%, #1a1c21 100%);
+  --login-bg: linear-gradient(150deg, #1a191c 0%, #222125 55%, #1a191c 100%);
 }
 
 /* ---- Base ---- */
 html {
-  /* 16px made compact controls difficult to read on common Windows displays. */
-  font-size: 17px;
+  font-size: 15px;
+  color-scheme: light;
+}
+[data-theme='dark'] {
+  color-scheme: dark;
 }
 
 body {
@@ -131,24 +154,24 @@ body {
 }
 
 /* ── Button System ─────────────────────────────────────────── */
-/* 主按钮：强调蓝填充，用于关键操作（登录、发送、文件传输等） */
+/* 主按钮：品牌主色填充 + 随主题自适应前景色（确保深色模式下同样清晰可读） */
 .btn-primary {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 0.375rem;
   padding: 0.5rem 0.875rem;
-  border-radius: 0.375rem;
+  border-radius: 0.45rem;
   background: var(--color-accent);
-  color: #ffffff;
+  color: var(--lab-on-primary, #ffffff);
   font-size: 0.8125rem;
   font-weight: 500;
   line-height: 1.25rem;
   box-shadow: 0 1px 2px rgb(var(--scrim-rgb) / 0.08);
-  transition: background-color 0.15s ease, box-shadow 0.15s ease;
+  transition: background-color 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
 }
 .btn-primary:hover:not(:disabled) { background: var(--color-accent-dark); }
-.btn-primary:disabled { opacity: 0.55; cursor: not-allowed; }
+.btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
 
 /* 幽灵按钮：透明底，hover 浅灰，用于导航与工具项 */
 .btn-ghost {
@@ -258,15 +281,6 @@ body {
   tab-size: 2;
   color: var(--color-scholar-100);
 }
-/* 富内容表格：圆角外框 + 分层细线（与对话表格同款精致化） */
-.rich-card table { border-collapse: separate; border-spacing: 0; border: 1px solid rgb(var(--line-rgb) / 0.35); border-radius: 0.5rem; overflow: hidden; }
-.rich-card table th, .rich-card table td { border-bottom: 1px solid rgb(var(--line-rgb) / 0.22); }
-.rich-card table tr:last-child td { border-bottom: none; }
-.rich-card table tbody tr:nth-child(even) { background: rgb(var(--line-rgb) / 0.18); }
-/* 放在条纹之后：同优先级时 hover 覆盖偶数行条纹，保证悬停可见 */
-.rich-card table tbody tr:hover { background: rgb(var(--line-rgb) / 0.32); }
-.rich-card table thead { background: rgb(var(--line-rgb) / 0.35); }
-
 /* ── Conversation Markdown ─────────────────────────────────── */
 .trace-markdown { min-width: 0; overflow-wrap: anywhere; }
 .trace-markdown > :first-child { margin-top: 0; }
@@ -282,21 +296,162 @@ body {
   line-height: 1.35;
 }
 .trace-markdown h1 { font-size: 1.15rem; }
-.trace-markdown h2 { font-size: 1.05rem; }
+.trace-markdown h2 {
+  font-size: 1.05rem;
+  padding-bottom: 0.25rem;
+  border-bottom: 1px solid rgb(var(--line-rgb) / 0.25);
+}
 .trace-markdown h3,
 .trace-markdown h4 { font-size: 0.95rem; }
+.trace-markdown strong {
+  font-weight: 650;
+  color: var(--color-scholar-50);
+}
+.trace-markdown mark.trace-highlight {
+  background: rgb(245 158 11 / 0.22);
+  color: inherit;
+  padding: 0.05rem 0.3rem;
+  border-radius: 0.28rem;
+  border-bottom: 1px solid rgb(245 158 11 / 0.45);
+  font-weight: 500;
+}
 .trace-markdown ul,
 .trace-markdown ol { margin: 0.45rem 0 0.7rem 1.25rem; }
 .trace-markdown ul { list-style: disc; }
 .trace-markdown ol { list-style: decimal; }
-.trace-markdown li { margin: 0.18rem 0; padding-left: 0.12rem; }
+.trace-markdown li { margin: 0.2rem 0; padding-left: 0.12rem; }
+.trace-markdown li::marker { color: var(--color-accent); }
 .trace-markdown blockquote {
   margin: 0.65rem 0;
-  padding-left: 0.75rem;
-  border-left: 2px solid rgb(var(--accent-rgb) / 0.55);
-  color: var(--color-scholar-300);
+  padding: 0.45rem 0.8rem;
+  border-left: 3px solid rgb(var(--accent-rgb) / 0.55);
+  border-radius: 0 0.4rem 0.4rem 0;
+  background: rgb(var(--accent-rgb) / 0.05);
+  color: var(--color-scholar-200);
 }
+.trace-markdown blockquote.trace-callout {
+  padding: 0.6rem 0.85rem;
+  border-radius: 0.45rem;
+  border: 1px solid rgb(var(--line-rgb) / 0.25);
+  border-left-width: 3px;
+}
+.trace-markdown .trace-callout-title {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.75rem;
+  font-weight: 650;
+  margin-bottom: 0.3rem;
+  letter-spacing: 0.01em;
+}
+.trace-markdown .trace-callout-body > :first-child { margin-top: 0; }
+.trace-markdown .trace-callout-body > :last-child { margin-bottom: 0; }
+.trace-markdown .trace-callout-note {
+  border-left-color: #38bdf8;
+  background: rgb(56 189 248 / 0.08);
+}
+.trace-markdown .trace-callout-note .trace-callout-title { color: #38bdf8; }
+.trace-markdown .trace-callout-tip {
+  border-left-color: #10b981;
+  background: rgb(16 185 129 / 0.08);
+}
+.trace-markdown .trace-callout-tip .trace-callout-title { color: #10b981; }
+.trace-markdown .trace-callout-important {
+  border-left-color: #a78bfa;
+  background: rgb(139 92 246 / 0.09);
+}
+.trace-markdown .trace-callout-important .trace-callout-title { color: #a78bfa; }
+.trace-markdown .trace-callout-warning {
+  border-left-color: #f59e0b;
+  background: rgb(245 158 11 / 0.09);
+}
+.trace-markdown .trace-callout-warning .trace-callout-title { color: #f59e0b; }
+.trace-markdown .trace-callout-caution {
+  border-left-color: #f43f5e;
+  background: rgb(244 63 94 / 0.09);
+}
+.trace-markdown .trace-callout-caution .trace-callout-title { color: #f43f5e; }
 .trace-markdown a { color: var(--color-accent-dark); text-decoration: underline; text-underline-offset: 2px; }
+.trace-markdown a.trace-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.22rem;
+  padding: 0.03rem 0.36rem;
+  border-radius: 0.32rem;
+  text-decoration: none;
+  font-weight: 500;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.trace-markdown a.trace-link .trace-link-icon {
+  width: 0.72rem;
+  height: 0.72rem;
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+.trace-markdown a.trace-link-database {
+  color: #10b981;
+  background: rgb(16 185 129 / 0.1);
+  border: 1px solid rgb(16 185 129 / 0.25);
+}
+.trace-markdown a.trace-link-database:hover { background: rgb(16 185 129 / 0.18); }
+.trace-markdown a.trace-link-paper {
+  color: #a78bfa;
+  background: rgb(139 92 246 / 0.1);
+  border: 1px solid rgb(139 92 246 / 0.25);
+}
+.trace-markdown a.trace-link-paper:hover { background: rgb(139 92 246 / 0.18); }
+.trace-markdown a.trace-link-code {
+  color: #38bdf8;
+  background: rgb(56 189 248 / 0.1);
+  border: 1px solid rgb(56 189 248 / 0.24);
+}
+.trace-markdown a.trace-link-code:hover { background: rgb(56 189 248 / 0.18); }
+.trace-markdown a.trace-link-web {
+  color: var(--color-accent);
+  background: rgb(var(--accent-rgb) / 0.08);
+  border: 1px solid rgb(var(--accent-rgb) / 0.2);
+}
+.trace-markdown a.trace-link-web:hover { background: rgb(var(--accent-rgb) / 0.16); }
+.trace-markdown .trace-code-block {
+  margin: 0.65rem 0;
+  border: 1px solid var(--color-scholar-600);
+  border-radius: 0.45rem;
+  overflow: hidden;
+  background: var(--color-scholar-900);
+}
+.trace-markdown .trace-code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.28rem 0.65rem;
+  background: var(--color-scholar-800);
+  border-bottom: 1px solid var(--color-scholar-700);
+  font-size: 0.7rem;
+  color: var(--color-scholar-400);
+}
+.trace-markdown .trace-code-lang {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  text-transform: lowercase;
+  font-weight: 500;
+}
+.trace-markdown .trace-code-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.1rem 0.35rem;
+  border-radius: 0.25rem;
+  color: var(--color-scholar-300);
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+.trace-markdown .trace-code-copy:hover {
+  background: var(--color-scholar-700);
+  color: var(--color-scholar-50);
+}
+.trace-markdown .trace-code-block pre {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+}
 .trace-markdown pre {
   max-width: 100%;
   margin: 0.65rem 0;
@@ -319,23 +474,29 @@ body {
   font-size: 0.82em;
 }
 .trace-markdown pre code { padding: 0; background: transparent; border: none; color: inherit; font-size: 0.78rem; }
-.trace-markdown table {
-  width: 100%;
-  margin: 0.65rem 0;
-  font-size: 0.82rem;
-  /* 精致边框：圆角外框 + 分层细线，不再是灰蒙蒙的粗灰线 */
-  border-collapse: separate;
-  border-spacing: 0;
-  border: 1px solid rgb(var(--line-rgb) / 0.35);
-  border-radius: 0.5rem;
-  overflow: hidden;
+/* Shared by Markdown replies, CSV previews and structured result tables. */
+.trace-table-scroll {
+  max-width: 100%; overflow: auto; overscroll-behavior-x: contain;
+  border: 1px solid var(--color-scholar-600); border-radius: 7px;
 }
-.trace-markdown th,
-.trace-markdown td { padding: 0.4rem 0.55rem; border-bottom: 1px solid rgb(var(--line-rgb) / 0.22); text-align: left; vertical-align: top; }
-.trace-markdown tr:last-child td { border-bottom: none; }
-/* 表格正文显式亮文字（不再跟随可能偏灰的继承色） */
-.trace-markdown td { color: var(--color-scholar-200); }
-.trace-markdown th { color: var(--color-scholar-50); font-weight: 600; background: var(--color-scholar-800); border-bottom: 1px solid rgb(var(--accent-rgb) / 0.35); }
+.trace-markdown .trace-table-scroll { margin: .7rem 0; }
+.trace-data-table {
+  width: 100%; border-collapse: separate; border-spacing: 0;
+  font-size: .84rem; line-height: 1.55; font-variant-numeric: tabular-nums;
+  color: var(--color-scholar-50); background: var(--color-scholar-900);
+}
+.trace-data-table :is(th, td) {
+  padding: .42rem .65rem; text-align: start; vertical-align: top;
+  color: var(--color-scholar-50); border-bottom: 1px solid var(--color-scholar-700);
+}
+.trace-data-table th { background: var(--color-scholar-800); font-weight: 650; white-space: nowrap; }
+.trace-data-table tbody tr:nth-child(even) { background: var(--color-scholar-950); }
+.trace-data-table tbody tr:hover { background: var(--lab-hover, var(--color-scholar-800)); }
+.trace-data-table tbody tr:last-child td { border-bottom: 0; }
+.trace-data-table td code { color: var(--color-scholar-50); }
+.trace-data-table :is(td, th)[align="right"] { text-align: right; }
+.trace-data-table :is(td, th)[align="center"] { text-align: center; }
+.rich-card .trace-data-table td { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 4ch; }
 
 /* Codex 风格工作区：对话与底部输入框保持舒适阅读宽度。 */
 .trace-chat-workspace [data-chat-messages],

@@ -20,7 +20,7 @@ vi.mock('../paths', () => ({
 
 /** 新临时数据目录 + 全新模块实例（等价于一次全新的应用启动） */
 async function freshStore(): Promise<typeof import('./workflowStore')> {
-  state.tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'trace-workflow-store-'));
+  state.tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'trace_lab-workflow-store-'));
   vi.resetModules();
   return import('./workflowStore');
 }
@@ -195,7 +195,7 @@ describe('新装（无存储）种子注入', () => {
       expect(workflow.provenance?.sourceUrl).toMatch(/^https:\/\//);
       expect(workflow.provenance?.sourceRef).toBeTruthy();
       expect(workflow.provenance?.upstreamWorkflow).toBeTruthy();
-      expect(['encode-dcc', 'encode-partner', 'trace-native']).toContain(workflow.provenance?.provider);
+      expect(['encode-dcc', 'encode-partner', 'trace_lab-native']).toContain(workflow.provenance?.provider);
       expect(['official-wrapper', 'reference-extension']).toContain(workflow.provenance?.implementation);
       const graph = resolveWorkflowStepGraph(workflow);
       expect(graph).toHaveLength(workflow.steps.length);
@@ -204,7 +204,7 @@ describe('新装（无存储）种子注入', () => {
 
     // 原生参数式四条：直接指定参考文件路径，不走 genome TSV / caper
     const tf = encode.find(workflow => workflow.id === 'encode-chipseq-tf-dag')!;
-    expect(tf.provenance?.provider).toBe('trace-native');
+    expect(tf.provenance?.provider).toBe('trace_lab-native');
     expect(tf.steps.map(step => step.title).join(' ')).toContain('MACS2 窄峰调用');
     expect(tf.steps.map(step => step.title).join(' ')).toContain('IDR');
     expect(tf.params.map(param => param.name)).toEqual(expect.arrayContaining(['INPUT_DIR', 'CONTROL_DIR', 'BWA_INDEX', 'REF_FA', 'TSS_BED', 'GENOME_SIZE']));

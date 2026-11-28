@@ -99,7 +99,7 @@ const MIN_COLUMN_WIDTHS: FileTableColumnWidths = {
 };
 
 const MAX_COLUMN_WIDTH = 2000;
-const COLUMN_WIDTH_STORAGE_PREFIX = 'trace:file-table-column-widths:v1:';
+const COLUMN_WIDTH_STORAGE_PREFIX = 'trace_lab:file-table-column-widths:v1:';
 
 function clampColumnWidth(column: FileTableColumn, width: number): number {
   if (!Number.isFinite(width)) return DEFAULT_COLUMN_WIDTHS[column];
@@ -454,7 +454,8 @@ export default function FilePane({
   } | null>(null);
   const [dropTargetPath, setDropTargetPath] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
-  const [showAddressBar, setShowAddressBar] = useState(false);
+  // Xftp 风格：地址栏默认展开（可随时收起）
+  const [showAddressBar, setShowAddressBar] = useState(true);
   const [addressValue, setAddressValue] = useState(path);
   const addressInputRef = useRef<HTMLInputElement>(null);
   const [renameValue, setRenameValue] = useState('');
@@ -1011,9 +1012,14 @@ export default function FilePane({
     setRenaming(null);
   }, []);
 
-  const handleDelete = useCallback(() => {
-    if (readOnly || selected.size === 0) return;
-    const paths = Array.from(selected);
+  const deletePathsRef = useRef<string[]>([]);
+  const handleDelete = useCallback((explicitPaths?: string[]) => {
+    // 右键删除必须显式传入条目路径：onSelect 的 dispatch 尚未提交时，
+    // 从 React 闭包读 selected 会拿到旧选区（可能误删别的文件）。
+    if (readOnly) return;
+    const paths = explicitPaths ?? Array.from(selected);
+    if (paths.length === 0) return;
+    deletePathsRef.current = paths;
     adapter
       .removePreview(paths)
       .then((preview) => {
@@ -1026,7 +1032,7 @@ export default function FilePane({
 
   const handleDeleteConfirm = useCallback(() => {
     if (!deleteConfirm) return;
-    const paths = Array.from(selected);
+    const paths = deletePathsRef.current.length ? deletePathsRef.current : Array.from(selected);
     adapter
       .remove(paths)
       .then(() => {
@@ -1303,7 +1309,7 @@ export default function FilePane({
             </button>
             <button
               type="button"
-              onClick={handleDelete}
+              onClick={() => handleDelete()}
               disabled={selected.size === 0}
               className="toolbar-btn shrink-0"
               title="删除"
@@ -1652,7 +1658,7 @@ export default function FilePane({
                 onClick={() => {
                   setContextMenu(null);
                   onSelect([contextMenu.entry.path]);
-                  handleDelete();
+                  handleDelete([contextMenu.entry.path]);
                 }}
                 className="context-menu-item context-menu-item-danger"
                 role="menuitem"

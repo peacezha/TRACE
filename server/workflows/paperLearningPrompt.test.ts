@@ -3,7 +3,7 @@ import { extractEvidenceInventory, learnWorkflowFromText, preparePaperContext, p
 
 const modelCall = vi.hoisted(() => vi.fn());
 vi.mock('ai', async importOriginal => ({ ...await importOriginal<typeof import('ai')>(), generateText: modelCall }));
-const profile = { provider: 'custom-openai' as const, model: 'fixture', apiKey: 'fixture-only' };
+const profile = { provider: 'custom-openai' as const, model: 'fixture', apiKey: 'fixture-only', baseUrl: 'https://api.example.invalid/v1' };
 beforeEach(() => modelCall.mockReset().mockResolvedValue({ text: '{}', finishReason: 'stop' }));
 it('sends paper context exactly once, not again inside the context metadata JSON', async () => {
   const text = 'Title\nMethods\nUNIQUE_METHOD_SENTENCE: Reads were mapped using BWA.';

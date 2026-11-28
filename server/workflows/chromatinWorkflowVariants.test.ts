@@ -76,7 +76,7 @@ describe('DAP/ChIP/ATAC bilingual QC workflows', () => {
     const command = builtinWorkflows(true).find(item => item.id === 'encode-chipseq-tf')!.steps[6].command;
     const script = command.match(/qc\/geneR1\.source\.txt <<'PY'\n([\s\S]*?)\nPY\ntest -s qc\/geneR1\.bed/)?.[1];
     expect(script).toBeTruthy();
-    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'trace-gene-bed-'));
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'trace_lab-gene-bed-'));
     try {
       const source = path.join(temp, 'geneR1.bed');
       const output = path.join(temp, 'normalized.bed');

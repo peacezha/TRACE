@@ -50,6 +50,7 @@ export type FileTransferAction =
   | { type: 'transfer/upsert'; task: TransferTask }
   | { type: 'transfer/removed'; id: string }
   | { type: 'transfer/restored'; tasks: TransferTask[] }
+  | { type: 'transfer/snapshot'; tasks: TransferTask[] }
   | { type: 'conflict/open'; request: ConflictRequest }
   | { type: 'conflict/resolve'; taskId: string; policy: ConflictPolicy }
   | { type: 'conflict/close' };
@@ -84,7 +85,7 @@ function computeSummary(transfers: Record<string, TransferTask>): TransferSummar
   let totalBytes = 0;
 
   for (const task of Object.values(transfers)) {
-    if (task.state === 'queued' || task.state === 'running') {
+    if (task.state === 'queued' || task.state === 'running' || task.state === 'retrying') {
       active++;
     } else if (task.state === 'failed') {
       failed++;
@@ -133,12 +134,18 @@ export function reduceFileTransfer(
 
     case 'pane/navigate': {
       const pane = action.side === 'local' ? state.local : state.remote;
+      const selected = action.path !== pane.path || action.error
+        ? new Set<string>()
+        : action.loading
+          ? pane.selected
+          : new Set(action.entries.filter(entry => pane.selected.has(entry.path)).map(entry => entry.path));
       const updatedPane: PaneState = {
         ...pane,
         path: action.path,
         entries: action.entries,
         loading: action.loading ?? false,
         error: action.error,
+        selected,
       };
       return {
         ...state,
@@ -191,6 +198,7 @@ export function reduceFileTransfer(
     }
 
     case 'transfer/upsert': {
+      if ((state.transfers[action.task.id]?.updatedAt ?? 0) > action.task.updatedAt) return state;
       const nextTransfers = {
         ...state.transfers,
         [action.task.id]: action.task,
@@ -227,6 +235,17 @@ export function reduceFileTransfer(
         transfers: nextTransfers,
         summary: computeSummary(nextTransfers),
       };
+    }
+
+    case 'transfer/snapshot': {
+      const nextTransfers = { ...state.transfers };
+      for (const task of action.tasks) {
+        const current = nextTransfers[task.id];
+        if (!current || task.updatedAt > current.updatedAt || task.sessionId !== current.sessionId) {
+          nextTransfers[task.id] = task;
+        }
+      }
+      return { ...state, transfers: nextTransfers, summary: computeSummary(nextTransfers) };
     }
 
     case 'conflict/open':

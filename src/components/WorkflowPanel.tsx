@@ -26,20 +26,20 @@ import {
 } from '../features/workflows/api';
 
 const RUN_STATUS: Record<string, { label: string; cls: string }> = {
-  blocked_env: { label: '环境未就绪', cls: 'bg-orange-100 text-orange-700' },
-  running: { label: '运行中', cls: 'bg-sky-100 text-sky-700' },
-  waiting_user: { label: '等待确认', cls: 'bg-amber-100 text-amber-700' },
-  waiting_jobs: { label: '后台监控', cls: 'bg-indigo-100 text-indigo-700' },
-  done: { label: '已完成', cls: 'bg-emerald-100 text-emerald-700' },
-  failed: { label: '失败', cls: 'bg-red-100 text-red-600' },
-  cancelled: { label: '已取消', cls: 'bg-gray-100 text-gray-600' },
-  unknown: { label: '未知', cls: 'bg-scholar-700/50 text-scholar-400' },
+  blocked_env: { label: '环境未就绪', cls: 'bg-orange-500/15 text-[var(--color-warn)] border border-orange-500/25' },
+  running: { label: '运行中', cls: 'bg-sky-500/15 text-sky-600 dark:text-sky-300 border border-sky-500/25' },
+  waiting_user: { label: '等待确认', cls: 'bg-amber-500/15 text-[var(--color-warn)] border border-amber-500/25' },
+  waiting_jobs: { label: '后台监控', cls: 'bg-accent/15 text-accent border border-accent/25' },
+  done: { label: '已完成', cls: 'bg-emerald-500/15 text-[var(--color-ok)] border border-emerald-500/25' },
+  failed: { label: '失败', cls: 'bg-[rgb(var(--danger-rgb)/0.14)] text-[var(--color-danger)] border border-[rgb(var(--danger-rgb)/0.25)]' },
+  cancelled: { label: '已取消', cls: 'bg-scholar-800 text-scholar-400 border border-scholar-700' },
+  unknown: { label: '未知', cls: 'bg-scholar-800 text-scholar-400 border border-scholar-700' },
 };
 
 const QC_BADGE: Record<string, { label: string; cls: string }> = {
-  pass: { label: 'QC 通过', cls: 'bg-emerald-100 text-emerald-700' },
-  warn: { label: 'QC 警告', cls: 'bg-amber-100 text-amber-700' },
-  fail: { label: 'QC 未过', cls: 'bg-red-100 text-red-600' },
+  pass: { label: 'QC 通过', cls: 'bg-emerald-500/15 text-[var(--color-ok)] border border-emerald-500/25' },
+  warn: { label: 'QC 警告', cls: 'bg-amber-500/15 text-[var(--color-warn)] border border-amber-500/25' },
+  fail: { label: 'QC 未过', cls: 'bg-[rgb(var(--danger-rgb)/0.14)] text-[var(--color-danger)] border border-[rgb(var(--danger-rgb)/0.25)]' },
 };
 
 interface WorkflowPanelProps {
@@ -48,7 +48,7 @@ interface WorkflowPanelProps {
   /** 打开流程的可视化运行面板 */
   onOpenRunner: (workflow: Workflow) => void;
   /** AI 起草用的模型配置 */
-  aiProfile: { provider: string; model: string; apiKey: string };
+  aiProfile: { provider: string; model: string; apiKey: string; baseUrl?: string };
   /** 当前集群会话：流程运行监控与预检按会话读取 */
   sessionId?: string | null;
   /** 复用终端连接接收流程状态增量事件。 */
@@ -256,7 +256,7 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
       '',
       '请直接修复，不用先报方案等我确认：优先 module load 或安装到流程家目录（或你判断的合适位置）；下载和安装只能在登录节点进行（计算节点无网络）。',
       '每项修复后用一条精确命令验证，全部完成后重新核查并更新预检结果；只有确实需要我抉择时才 ask_user。',
-      `流程家目录：~/trace_flows/（软件清单见 01_software/manifest.json，参考数据清单见 02_reference/manifest.json）`,
+      `流程家目录：~/trace_lab_flows/（软件清单见 01_software/manifest.json，参考数据清单见 02_reference/manifest.json）`,
     ];
     onUseWorkflow(lines.join('\n'));
   };
@@ -1233,7 +1233,7 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
                     <span className="text-[10px] text-scholar-300 flex-1">专属目录 · 每次运行独立 RUN</span>
                     <span className="text-[9px] text-emerald-500">禁止全局扫描</span>
                   </div>
-                  <code className="block mt-1 text-[9px] text-scholar-500 break-all">~/trace_flows/{workflowSlug(w.name)}/</code>
+                  <code className="block mt-1 text-[9px] text-scholar-500 break-all">~/trace_lab_flows/{workflowSlug(w.name)}/</code>
                 </div>
                 {w.provenance?.sourceUrl && (
                   <div className="rounded-md border border-sky-500/20 bg-sky-500/5 px-2 py-1.5 text-[9px] text-scholar-400">

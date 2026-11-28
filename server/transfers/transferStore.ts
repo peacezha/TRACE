@@ -36,6 +36,8 @@ export function normalizeRestoredTasks(tasks: TransferTask[]): TransferTask[] {
 interface PersistedTask {
   id: string;
   profileId: string;
+  destinationIdentity?: string;
+  protectExisting?: boolean;
   direction: TransferTask['direction'];
   localPath: string;
   remotePath: string;
@@ -56,6 +58,8 @@ function toPersisted(task: TransferTask): PersistedTask {
   return {
     id: task.id,
     profileId: task.profileId,
+    destinationIdentity: task.destinationIdentity,
+    protectExisting: task.protectExisting,
     direction: task.direction,
     localPath: task.localPath,
     remotePath: task.remotePath,

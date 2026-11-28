@@ -9,8 +9,8 @@ afterEach(async () => {
   await Promise.all(servers.splice(0).map(server => new Promise<void>(resolve => server.close(() => resolve()))));
 });
 const password = 'test-password-at-least-16';
-const authorization = 'Basic ' + Buffer.from('trace:' + password).toString('base64');
 const config: WebAccessConfig = { enabled: true, host: '127.0.0.1', username: 'trace', password, origin: 'https://trace.example.org' };
+const authorization = 'Basic ' + Buffer.from(`${config.username}:${password}`).toString('base64');
 async function start() {
   const app = express();
   const access = createWebAccess(config, () => 'trusted-random-bridge-token');

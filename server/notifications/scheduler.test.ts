@@ -136,7 +136,7 @@ describe('远端自杀包装与 LSF 定点查询', () => {
 describe('Donau（多瑙）调度器', () => {
   // djob 列表输出无真实样例可参照：以下样例按技能文档的状态名与 --output 列名合成。
   it('jobsCommand 用 djob 列当前用户作业', () => {
-    expect(jobsCommand('donau')).toBe('timeout 50 djob 2>/dev/null');
+    expect(jobsCommand('donau')).toBe('timeout 50 djob 2>&1');
   });
 
   it('finalStateCommand 用 djob -l 补查终态，非法作业号降级为 false', () => {
@@ -176,12 +176,25 @@ describe('Donau（多瑙）调度器', () => {
     expect(parseDjobOutput('3 a u SSTOPPED q')[0]?.status).toBe('EXIT');
   });
 
-  it('parseDjobOutput 容错：空输出/表头/无作业号行跳过，乱序行退化解析', () => {
+  it('parseDjobOutput 容错：空输出/表头行跳过，乱序行退化解析', () => {
     expect(parseDjobOutput('')).toEqual([]);
     expect(parseDjobOutput('JOBID NAME STATE QUEUE\n\n')).toEqual([]);
-    expect(parseDjobOutput('state: RUNNING')).toEqual([]); // 无纯数字作业号
     const jobs = parseDjobOutput('Job 2048 当前状态 RUNNING');
     expect(jobs[0]).toMatchObject({ jobId: '2048', status: 'RUN' });
+  });
+
+  it('parseDjobOutput 增强：短别名映射、未知格式原样兜底、鉴权话术抛错', () => {
+    // 短别名（部分版本/本地化输出）
+    expect(parseDjobOutput('1 a u RUN q')[0]?.status).toBe('RUN');
+    expect(parseDjobOutput('2 a u PEND q')[0]?.status).toBe('PEND');
+    expect(parseDjobOutput('3 a u DONE q')[0]?.status).toBe('DONE');
+    // 完全未知但非空的输出：原样展示为 UNKNOWN 行，绝不静默空白
+    const odd = parseDjobOutput('Weird scheduler line one\nWeird scheduler line two');
+    expect(odd).toHaveLength(2);
+    expect(odd[0]?.status).toBe('UNKNOWN');
+    expect(odd[0]?.name).toContain('Weird scheduler line one');
+    // 鉴权/配置话术：抛出带原始输出的错误，让界面显示真实原因
+    expect(() => parseDjobOutput('Error: token expired, please run dconfig first')).toThrow(/dconfig/);
   });
 
   it('parseDonauJobsByIdsOutput 按 DJOB_ID 标记分节，空节（作业消失）不出现在结果中', () => {

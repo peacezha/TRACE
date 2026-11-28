@@ -461,7 +461,7 @@ export function registerFileRoutes(app: Express, resolveSession: ResolveRemoteFi
         const sftp = session.cluster.getSftp();
         const canonical = (file: string) => new Promise<string>((resolve, reject) => sftp.realpath(file, (error, value) => error ? reject(error) : resolve(value)));
         const [realRoot, realTarget] = await Promise.all([canonical(normalizedRoot), canonical(target)]);
-        const privatePart = (file: string) => file.split('/').some(part => part.startsWith('.') || ['trace_web', 'trace_conversations', 'trace_skills'].includes(part));
+        const privatePart = (file: string) => file.split('/').some(part => part.startsWith('.') || ['trace_lab_web', 'trace_lab_conversations', 'trace_lab_skills'].includes(part));
         if ((realTarget !== realRoot && !realTarget.startsWith(realRoot.replace(/\/$/, '') + '/')) || privatePart(realRoot) || privatePart(realTarget)) {
           throw new HttpFileError(403, 'REMOTE_HTML_ASSET_FORBIDDEN', 'Report assets cannot escape the directory or read private credential stores');
         }

@@ -1,7 +1,21 @@
 import React, { useState } from 'react';
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { FileImage, PanelRightOpen, Play } from 'lucide-react';
+import {
+  AlertTriangle,
+  BookOpen,
+  Check,
+  Code2,
+  Copy,
+  Database,
+  FileImage,
+  Flame,
+  Info,
+  Lightbulb,
+  PanelRightOpen,
+  Play,
+  Sparkles,
+} from 'lucide-react';
 import type { Element } from 'hast';
 import type { WebPanelRequest } from './WebPanelDrawer';
 import { buildChatFileViewUrls } from './rich-content/ContentFetcher';
@@ -31,13 +45,71 @@ function protectWindowsImagePaths(content: string): string {
 }
 
 /**
+ * Safe AST remark plugin converting `==highlighted text==` inside prose text nodes
+ * into `<mark class="trace-highlight">`. Code blocks and inline code are never touched.
+ */
+function remarkHighlight() {
+  const transform = (node: any) => {
+    if (!node || !Array.isArray(node.children)) return;
+    if (node.type === 'code' || node.type === 'inlineCode') return;
+    const nextChildren: any[] = [];
+    for (const child of node.children) {
+      if (child.type === 'text' && typeof child.value === 'string' && child.value.includes('==')) {
+        const regex = /==([^=\n]+?)==/g;
+        let lastIndex = 0;
+        let match: RegExpExecArray | null;
+        let matched = false;
+        while ((match = regex.exec(child.value)) !== null) {
+          if (match[1].trim().length === 0) continue;
+          matched = true;
+          if (match.index > lastIndex) {
+            nextChildren.push({ type: 'text', value: child.value.slice(lastIndex, match.index) });
+          }
+          nextChildren.push({
+            type: 'highlight',
+            data: { hName: 'mark', hProperties: { className: ['trace-highlight'] } },
+            children: [{ type: 'text', value: match[1] }],
+          });
+          lastIndex = match.index + match[0].length;
+        }
+        if (matched) {
+          if (lastIndex < child.value.length) {
+            nextChildren.push({ type: 'text', value: child.value.slice(lastIndex) });
+          }
+        } else {
+          nextChildren.push(child);
+        }
+      } else {
+        transform(child);
+        nextChildren.push(child);
+      }
+    }
+    node.children = nextChildren;
+  };
+  return transform;
+}
+
+export type SemanticLinkKind = 'database' | 'paper' | 'code' | 'web';
+
+const DATABASE_HOST_RE = /(?:askwheat\.plantdatabases\.org|plantdatabases\.org|wheatomics|wheatgenome|graingenes|gramene|ensembl\.org|ncbi\.nlm\.nih\.gov|uniprot\.org|genome\.jp|kegg\.jp|alphafold\.ebi\.ac\.uk|rcsb\.org|ebi\.ac\.uk|string-db\.org|chembl|pubchem|gnomad|ngdc\.cncb\.ac\.cn|arabidopsis\.org|rice\.uga\.edu|maizegdb\.org|phytozome|jgi\.doe\.gov)/i;
+const PAPER_HOST_RE = /(?:doi\.org|pubmed|europepmc\.org|pmc\.ncbi|biorxiv\.org|medrxiv\.org|arxiv\.org|nature\.com|science\.org|cell\.com|springer\.com|wiley\.com|oup\.com|oxfordjournals|plos\.org|frontiersin\.org|sciencedirect\.com|pnas\.org|mdpi\.com|bmc|academic\.oup)/i;
+const CODE_HOST_RE = /(?:github\.com|gitlab\.com|bitbucket\.org|bioconductor\.org|pypi\.org|cran\.r-project\.org|npmjs\.com|readthedocs\.io|huggingface\.co)/i;
+
+export function classifyLinkKind(href?: string): SemanticLinkKind {
+  if (!href || !/^https?:\/\//i.test(href)) return 'web';
+  if (DATABASE_HOST_RE.test(href)) return 'database';
+  if (PAPER_HOST_RE.test(href)) return 'paper';
+  if (CODE_HOST_RE.test(href)) return 'code';
+  return 'web';
+}
+
+/**
  * Markdown 图片 src → 原始文件路径：剥 file:// scheme；mdast-util-to-hast 的
  * normalizeUri 会把反斜杠等字符 percent-encode（Windows 路径进来是 `C:%5C...`），
  * 盘符路径解码还原（含裸 % 的非法串保持原样）。
  */
 export function normalizeChatImagePath(src: string): string {
   let filePath = src.replace(/^file:\/\//i, '');
-  // file:///C:/x.png → C:/x.png（Windows file URL 盘符前的多余斜杠）
   if (/^\/[a-zA-Z]:/.test(filePath)) filePath = filePath.slice(1);
   if (/^[a-zA-Z]:/.test(filePath)) {
     try { filePath = decodeURIComponent(filePath); } catch { /* keep as-is */ }
@@ -45,12 +117,6 @@ export function normalizeChatImagePath(src: string): string {
   return filePath;
 }
 
-/**
- * 对话内 Markdown 图片的候选 src（按优先级排序）：http(s)/data/blob 原样；
- * 其余按文件路径处理——路由不能只按 sessionId 判定（dsh 引擎始终在本地产出文件，
- * 而对话会话可能绑定集群），Windows 绝对路径仅本地，点前缀相对路径本地优先，
- * 其余有集群会话先集群、本地兜底。调用方依次尝试，全部失败再降级。
- */
 export function resolveChatImageCandidates(
   src: string,
   opts: { sessionId?: string | null; workspace?: string } = {},
@@ -60,7 +126,6 @@ export function resolveChatImageCandidates(
   return buildChatFileViewUrls(filePath, { sessionId: opts.sessionId, workspace: opts.workspace });
 }
 
-/** 兼容旧签名：取首个候选。 */
 export function resolveChatImageSrc(
   src: string,
   opts: { sessionId?: string | null; workspace?: string } = {},
@@ -68,18 +133,11 @@ export function resolveChatImageSrc(
   return resolveChatImageCandidates(src, opts)[0];
 }
 
-/**
- * react-markdown 默认 urlTransform 会清空 file:/data:/blob: 与 Windows 盘符路径
- * （冒号在首个斜杠前即视为协议；盘符路径此时已被 normalizeUri 编码为 C:%5C...）。
- * 这几类是客户端可处理的文件形态，放行；其余（含 javascript: 等）仍走默认消毒。
- */
 function chatUrlTransform(url: string): string {
   if (/^(file:|data:|blob:)/i.test(url) || /^[a-zA-Z]:(?:[\\/]|%5c)/i.test(url)) return url;
   return defaultUrlTransform(url);
 }
 
-/** Markdown 内联图片：文件路径重写到文件服务端点并依次重试；全部失败降级为路径文本，不留破图。
- *  点击行为：http(s) 图且给了 onOpenWebPanel → 侧边栏打开；其余（文件路径/data:/blob:）→ 全屏放大。 */
 function ChatImage({ src, alt, sessionId, workspace, onOpenWebPanel, onExpandImage }: {
   src: string;
   alt: string;
@@ -122,7 +180,6 @@ function ChatImage({ src, alt, sessionId, workspace, onOpenWebPanel, onExpandIma
   );
 }
 
-/** 递归取 hast 节点文本（代码块内容可能被拆成多个 text 子节点） */
 function hastText(node: Element | Element['children'][number] | undefined): string {
   if (!node) return '';
   if (node.type === 'text') return node.value;
@@ -130,25 +187,22 @@ function hastText(node: Element | Element['children'][number] | undefined): stri
   return '';
 }
 
-/**
- * 从代码块的 hast <pre> 节点提取可渲染的完整 HTML 页面：
- * 仅 ```html 围栏且内容像完整页面（含 <!DOCTYPE 或 <html>）才返回源码，否则 null。
- */
-function extractFullPageHtml(preNode: unknown): string | null {
+function extractCodeMeta(preNode: unknown): { lang: string; text: string; fullPageHtml: string | null } {
   const element = preNode as Element | undefined;
-  if (!element || element.type !== 'element') return null;
+  if (!element || element.type !== 'element') return { lang: '', text: '', fullPageHtml: null };
   const code = element.children.find(
     (child): child is Element => child.type === 'element' && child.tagName === 'code',
   );
-  if (!code) return null;
+  if (!code) return { lang: '', text: '', fullPageHtml: null };
   const className = code.properties?.className;
   const classes = Array.isArray(className) ? className.join(' ') : typeof className === 'string' ? className : '';
-  if (!/(?:^|\s)language-html(?:\s|$)/.test(classes)) return null;
+  const langMatch = classes.match(/(?:^|\s)language-([a-zA-Z0-9_+-]+)(?:\s|$)/);
+  const lang = langMatch ? langMatch[1] : '';
   const text = hastText(code).replace(/\n$/, '');
-  return /<!doctype\s+html|<html[\s>]/i.test(text) ? text : null;
+  const fullPageHtml = lang.toLowerCase() === 'html' && /<!doctype\s+html|<html[\s>]/i.test(text) ? text : null;
+  return { lang, text, fullPageHtml };
 }
 
-/** ```html 围栏的"渲染为交互页面"入口：点开就地渲染 HtmlArtifactCard（源码来自围栏内容） */
 function HtmlFenceLauncher({ html }: { html: string }) {
   const [rendered, setRendered] = useState(false);
   if (rendered) return <HtmlArtifactCard title="交互页面" html={html} />;
@@ -164,43 +218,151 @@ function HtmlFenceLauncher({ html }: { html: string }) {
   );
 }
 
-/** 代码块渲染：```html 完整页面围栏在代码块下方追加渲染入口；普通代码块原样输出 */
+/** 代码块渲染：带语言标签与一键复制栏，```html 完整页面围栏追加交互渲染入口 */
 function ChatPre({ node, children }: { node?: unknown; children?: React.ReactNode }) {
-  const html = extractFullPageHtml(node);
+  const { lang, text, fullPageHtml } = extractCodeMeta(node);
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = () => {
+    if (!text) return;
+    navigator.clipboard?.writeText(text).catch(() => {});
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  };
+
   return (
-    <>
+    <div className="trace-code-block">
+      {(lang || text.length > 0) && (
+        <div className="trace-code-header">
+          <span className="trace-code-lang">{lang || 'text'}</span>
+          {text.length > 0 && (
+            <button
+              type="button"
+              onClick={handleCopy}
+              className="trace-code-copy"
+              title="复制代码"
+              aria-label="复制代码"
+            >
+              {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+              <span>{copied ? '已复制' : '复制'}</span>
+            </button>
+          )}
+        </div>
+      )}
       <pre>{children}</pre>
-      {html !== null && <HtmlFenceLauncher html={html} />}
-    </>
+      {fullPageHtml !== null && <HtmlFenceLauncher html={fullPageHtml} />}
+    </div>
+  );
+}
+
+type CalloutKind = 'note' | 'tip' | 'important' | 'warning' | 'caution';
+
+const CALLOUT_META: Record<CalloutKind, { label: string; icon: typeof Info }> = {
+  note: { label: '说明', icon: Info },
+  tip: { label: '建议', icon: Lightbulb },
+  important: { label: '核心要点', icon: Sparkles },
+  warning: { label: '注意', icon: AlertTriangle },
+  caution: { label: '警告', icon: Flame },
+};
+
+function detectCalloutFromNode(node: unknown): { kind: CalloutKind; markerText: string } | null {
+  const raw = hastText(node as Element | undefined).trim();
+  const gfm = raw.match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/i);
+  if (gfm) {
+    return { kind: gfm[1].toLowerCase() as CalloutKind, markerText: gfm[0] };
+  }
+  if (/^(?:核心结论|关键结论|重要提示|重点)[:：]/.test(raw)) {
+    return { kind: 'important', markerText: '' };
+  }
+  if (/^(?:提示|建议|小贴士)[:：]/.test(raw)) {
+    return { kind: 'tip', markerText: '' };
+  }
+  if (/^(?:注意|风险提示|局限性)[:：]/.test(raw)) {
+    return { kind: 'warning', markerText: '' };
+  }
+  if (/^(?:警告|严重警告|禁止)[:：]/.test(raw)) {
+    return { kind: 'caution', markerText: '' };
+  }
+  return null;
+}
+
+function stripCalloutMarkerFromChildren(children: React.ReactNode): React.ReactNode {
+  let stripped = false;
+  const stripNode = (node: React.ReactNode): React.ReactNode => {
+    if (stripped) return node;
+    if (typeof node === 'string') {
+      const next = node.replace(/^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/i, '');
+      if (next !== node) {
+        stripped = true;
+        return next;
+      }
+      return node;
+    }
+    if (Array.isArray(node)) {
+      return node.map(item => stripNode(item));
+    }
+    if (React.isValidElement<{ children?: React.ReactNode }>(node) && node.props?.children !== undefined) {
+      return React.cloneElement(node, {}, stripNode(node.props.children));
+    }
+    return node;
+  };
+  return stripNode(children);
+}
+
+function ChatBlockquote({ node, children }: { node?: unknown; children?: React.ReactNode }) {
+  const callout = detectCalloutFromNode(node);
+  if (!callout) {
+    return <blockquote>{children}</blockquote>;
+  }
+  const meta = CALLOUT_META[callout.kind];
+  const Icon = meta.icon;
+  const body = callout.markerText ? stripCalloutMarkerFromChildren(children) : children;
+  return (
+    <blockquote className={`trace-callout trace-callout-${callout.kind}`} data-callout={callout.kind}>
+      <div className="trace-callout-title">
+        <Icon className="w-3.5 h-3.5 shrink-0" />
+        <span>{meta.label}</span>
+      </div>
+      <div className="trace-callout-body">{body}</div>
+    </blockquote>
   );
 }
 
 interface MarkdownMessageProps {
   content: string;
-  /** 提供时，http(s) 链接旁出现"在侧边打开"按钮，点击交给侧边网页栏 */
   onOpenWebPanel?: (request: WebPanelRequest) => void;
-  /** 集群会话 id（'local-workbench'/空 = 本地工作台）：决定 Markdown 图片路径重写到哪个文件服务端点 */
   sessionId?: string | null;
-  /** 本地工作区：/api/local/files/view 的路径解析根之一 */
   workspace?: string;
 }
 
-// React.memo：流式期间每个 token 都触发整体重渲染；content 引用稳定的历史消息直接跳过
 const MarkdownMessage = React.memo(function MarkdownMessage({ content, onOpenWebPanel, sessionId, workspace }: MarkdownMessageProps) {
-  // 文件图全屏放大（http 图保持"侧边打开"，不进 lightbox）
   const [lightbox, setLightbox] = useState<{ src: string; title?: string } | null>(null);
   return (
     <div className="trace-markdown text-sm leading-6 break-words">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={[remarkGfm, remarkHighlight]}
         urlTransform={chatUrlTransform}
         components={{
           pre: ChatPre,
+          blockquote: ChatBlockquote,
+          table: ({ children }) => <div className="trace-table-scroll"><table className="trace-data-table">{children}</table></div>,
           a: ({ children, href, ...props }) => {
             const isWebLink = !!href && /^https?:\/\//i.test(href);
+            const linkKind = classifyLinkKind(href);
+            const LinkIcon = linkKind === 'database' ? Database : linkKind === 'paper' ? BookOpen : linkKind === 'code' ? Code2 : null;
             return (
               <>
-                <a {...props} href={href} target="_blank" rel="noreferrer">{children}</a>
+                <a
+                  {...props}
+                  href={href}
+                  target="_blank"
+                  rel="noreferrer"
+                  data-link-kind={isWebLink ? linkKind : undefined}
+                  className={isWebLink ? `trace-link trace-link-${linkKind}` : undefined}
+                >
+                  {isWebLink && LinkIcon && <LinkIcon className="trace-link-icon" aria-hidden="true" />}
+                  {children}
+                </a>
                 {isWebLink && onOpenWebPanel && (
                   <button
                     type="button"

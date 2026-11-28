@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_ROOT } from '../paths';
 import { writeFileAtomic0600 } from './fileUtils';
+import { findSchedulerSubmissions } from '../ai/submissionCommand';
 
 export interface JobAgentBindingProfile {
   provider: string;
@@ -102,9 +103,7 @@ const SUBMIT_PATTERNS = [
  * bkill，流程随之假死。读日志/查状态（bjobs/bhist/cat）绝不产生新提交。
  */
 export function isSubmissionCommand(command: string): boolean {
-  const text = String(command || '');
-  return /\b(?:bsub|sbatch|qsub)\b/.test(text)
-    || /\bdsub\b[^\n;&|]*\s-s(?:\s|$)/.test(text);
+  return findSchedulerSubmissions(command).length > 0;
 }
 
 /** 从 bsub 输出提取作业号：按文本中首次出现位置排序、去重。"is not found" 等不会误报。 */

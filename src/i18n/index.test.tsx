@@ -49,7 +49,7 @@ describe('global bilingual UI', () => {
     expect(screen.getByTitle('Open File Transfer Workspace')).toBeTruthy();
     expect(screen.getByLabelText('Search files')).toBeTruthy();
     expect(screen.getByPlaceholderText('Enter search terms…')).toBeTruthy();
-    expect(window.localStorage.getItem('trace_language')).toBe('en-US');
+    expect(window.localStorage.getItem('trace_lab_language')).toBe('en-US');
     expect(document.documentElement.lang).toBe('en-US');
     expect(screen.getByRole('button', { name: '切换到中文' })).toBeTruthy();
   });

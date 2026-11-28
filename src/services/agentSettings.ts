@@ -11,8 +11,9 @@ import { isPublicWeb, readPublicPreference, savePublicPreference } from './publi
 export type AgentPlanningPolicy = 'auto' | 'always';
 export type AgentConfirmationPolicy = 'never' | 'dangerous' | 'state_changes' | 'every_command';
 export type AgentPathPolicy = 'full_access' | 'scoped';
-export type AgentEnginePreference = 'auto' | 'native' | 'dsh';
+export type AgentEnginePreference = 'auto' | 'native' | 'dsh' | 'langgraph';
 export type AgentPlanReviewPolicy = 'auto' | 'always';
+export type AgentAnswerPolish = 'auto' | 'off';
 
 export interface AgentSettings {
   engine: AgentEnginePreference;
@@ -23,16 +24,18 @@ export interface AgentSettings {
   maxSteps: number;
   /** 计划审批：auto = 计划步数 ≥3 或含作业提交/写文件类步骤才审；always = 逢计划必审。 */
   planReview: AgentPlanReviewPolicy;
+  /** 回答汇总排版：auto = 长回答/自言自语痕迹明显时先过一层汇总改写再展示；off = 原文直出。 */
+  answerPolish: AgentAnswerPolish;
 }
 
-const STORAGE_KEY = 'trace_agent_settings';
+const STORAGE_KEY = 'trace_lab_agent_settings';
 const STORAGE_VERSION = 6;
 const LEGACY_DEFAULT_MAX_STEPS = 50;
 
 export function normalizeAgentSettings(value: unknown): AgentSettings {
   const raw = value && typeof value === 'object' ? value as Record<string, unknown> : {};
   return {
-    engine: raw.engine === 'native' || raw.engine === 'dsh' ? raw.engine : 'auto',
+    engine: raw.engine === 'native' || raw.engine === 'dsh' || raw.engine === 'langgraph' ? raw.engine : 'auto',
     planningPolicy: raw.planningPolicy === 'always' ? 'always' : 'auto',
     confirmationPolicy: raw.confirmationPolicy === 'never' || raw.confirmationPolicy === 'state_changes' || raw.confirmationPolicy === 'every_command'
       ? raw.confirmationPolicy
@@ -41,6 +44,7 @@ export function normalizeAgentSettings(value: unknown): AgentSettings {
     maxCommands: Math.max(MIN_AGENT_COMMANDS, Math.min(MAX_AGENT_COMMANDS, Number(raw.maxCommands) || DEFAULT_AGENT_COMMANDS)),
     maxSteps: Math.max(MIN_AGENT_STEPS, Math.min(MAX_AGENT_STEPS, Number(raw.maxSteps) || DEFAULT_AGENT_STEPS)),
     planReview: raw.planReview === 'always' ? 'always' : 'auto',
+    answerPolish: raw.answerPolish === 'off' ? 'off' : 'auto',
   };
 }
 

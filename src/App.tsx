@@ -3,6 +3,10 @@ import { motion, AnimatePresence } from 'motion/react';
 import { Socket } from 'socket.io-client';
 
 import LoginForm from './components/LoginForm';
+import LabSidebar from './lab/LabSidebar';
+import LabPanels, { LabHeader } from './lab/LabPanels';
+import { createTask, openTask, useLab, STORAGE_KEY } from './lab/store';
+import { taskContextForResource } from './lab/resourceContext';
 import TerminalAI from './components/TerminalAI';
 import { TerminalHandle } from './components/Terminal';
 import AIChat from './components/AIChat';
@@ -37,16 +41,17 @@ import {
   type WorkflowRunConversationSeed,
 } from './features/workflows/runConversation';
 import { useI18n } from './i18n';
-import { loadAIProfile, saveAIProfile } from './services/aiProfile';
+import { isAIProfileConfigured, loadAIProfile, saveAIProfile } from './services/aiProfile';
 import { isPublicWeb, setPublicCluster, hydratePublicPreferences } from './services/publicWeb';
 import PublicClusterFiles from './components/PublicClusterFiles';
 import { useJobNotificationCenter } from './hooks/useJobNotificationCenter';
+import { useAllClusterJobs } from './hooks/useAllClusterJobs';
 import {
   getStoredFingerprint,
   loginWithFingerprintConfirmation,
   storeTrustedFingerprint,
   type LoginCredentials,
-  type LoginResponse,
+  requestClusterLogin,
 } from './loginTrust';
 
 const FileTransferWorkspace = lazy(() => import('./features/file-transfer/FileTransferWorkspace'));
@@ -59,6 +64,7 @@ const MemoFileTransferWorkspace = memo(FileTransferWorkspace);
 const noopSkillsChange = () => {};
 
 export interface Message {
+  resourceSessionId?: string;
   role: 'system' | 'user' | 'assistant';
   content: string;
   thoughtSteps?: { step: number; content: string }[];
@@ -107,11 +113,15 @@ interface TabCallbacks {
 
 export default function App() {
   const { isEnglish, t } = useI18n();
+  const { state: labState, setState: setLabState } = useLab();
+  const chatActionsRef = useRef<{ openSettings: () => void; useSkill: (reference: string) => void }>(null);
+  const labStateRef = useRef(labState); labStateRef.current = labState;
   // ─── 多集群标签页 ─────────────────────────────────────────────
   const publicWeb = isPublicWeb();
   const [tabs, setTabs] = useState<ClusterTab[]>(() => publicWeb ? [] : [createLocalWorkbenchTab()]);
   const [activeTabId, setActiveTabId] = useState<string | null>(publicWeb ? null : LOCAL_WORKBENCH_ID);
-  const [addingCluster, setAddingCluster] = useState(publicWeb);
+  const [addingCluster, setAddingCluster] = useState<false | 'compute' | 'storage'>(publicWeb ? 'compute' : false);
+  const openStorageConnection = useCallback(() => setAddingCluster('storage'), []);
   setPublicCluster(publicWeb ? activeTabId : undefined);
   // 对话按计算目标隔离：本地工作台与每个集群各自持有自己的对话，
   // 切换目标即切换到该目标的对话（本地任务与集群任务不再共用上下文）。
@@ -153,13 +163,30 @@ export default function App() {
   const [showUpdateCenter, setShowUpdateCenter] = useState(false);
   const [workspaceView, setWorkspaceView] = useState<'chat' | 'workflow' | 'workflowManage' | 'cluster' | 'webapis'>('chat');
   const [workbenchSidebarTab, setWorkbenchSidebarTab] = useState<WorkbenchSidebarTab>('conversations');
-  // 主导航切换：对话回 chat、计算资源进 cluster 控制台、数据资源进 webapis 页；文件/流程不动主区（保持现状语义）
+  const [aiProfile, setAiProfile] = useState(() => loadAIProfile(activeTab?.sessionId));
+  useEffect(() => {
+    setAiProfile(loadAIProfile(activeTab?.sessionId));
+  }, [activeTab?.sessionId]);
+  useEffect(() => {
+    const onProfileChange = (event: Event) => {
+      const detail = (event as CustomEvent<ReturnType<typeof loadAIProfile>>).detail;
+      setAiProfile(detail ?? loadAIProfile(activeTabIdRef.current ?? undefined));
+    };
+    window.addEventListener('trace_lab-ai-profile-change', onProfileChange);
+    return () => window.removeEventListener('trace_lab-ai-profile-change', onProfileChange);
+  }, []);
+
+  // 主导航切换：文件存储直接开浮层而不丢弃当前侧栏；流程切到流程工作区；对话回 chat；计算资源进 cluster 控制台；数据库进全宽目录
   const handleSidebarTabChange = useCallback((tab: WorkbenchSidebarTab) => {
+    if (tab === 'files') {
+      setFileTransferOpen(true);
+      return;
+    }
     setWorkbenchSidebarTab(tab);
     if (tab === 'conversations') setWorkspaceView('chat');
-    else if (tab === 'compute') setWorkspaceView('cluster');
+    else if (tab === 'compute') { setClusterJobsOpen(true); setWorkspaceView('cluster'); }
     else if (tab === 'webapis') setWorkspaceView('webapis');
-    else if (tab === 'files') setFileTransferOpen(true);
+    else if (tab === 'workflows') setWorkspaceView('workflow');
   }, []);
   const [selectedWorkflow, setSelectedWorkflow] = useState<Workflow | null>(null);
   useEffect(() => {
@@ -190,26 +217,26 @@ export default function App() {
     const destinationSessionId = targetSessionId || activeClusterTab?.sessionId;
     const destination = tabsRef.current.find(tab => tab.sessionId === destinationSessionId && tab.kind === 'cluster');
     if (!destination || !path.trim()) return;
-    setActiveTabId(destination.sessionId);
+    if (publicWeb) setActiveTabId(destination.sessionId);
     setFileTransferLocation({
       sessionId: destination.sessionId,
       path: path.trim(),
       requestId: Date.now(),
     });
     setFileTransferOpen(true);
-  }, [activeClusterTab?.sessionId]);
+  }, [activeClusterTab?.sessionId, publicWeb]);
 
   // ─── 主题（白天/黑夜）───
   const [theme, setTheme] = useState<'light' | 'dark'>(() =>
-    localStorage.getItem('trace_theme') === 'light' ? 'light' : 'dark');
+    localStorage.getItem('trace_lab_theme') === 'dark' ? 'dark' : 'light');
   useEffect(() => {
     const notify = (event: Event) => window.alert((event as CustomEvent).detail || '集群设置保存失败，请重新登录后重试');
-    window.addEventListener('trace-persistence-error', notify);
-    return () => window.removeEventListener('trace-persistence-error', notify);
+    window.addEventListener('trace_lab-persistence-error', notify);
+    return () => window.removeEventListener('trace_lab-persistence-error', notify);
   }, []);
   useEffect(() => {
     document.documentElement.dataset.theme = theme === 'dark' ? 'dark' : '';
-    localStorage.setItem('trace_theme', theme);
+    localStorage.setItem('trace_lab_theme', theme);
   }, [theme]);
   const handleToggleTheme = useCallback(() => {
     setTheme(t => (t === 'dark' ? 'light' : 'dark'));
@@ -259,13 +286,13 @@ export default function App() {
   // 面板/覆盖层状态变化后把焦点还给终端，避免"输入不进去"。
   // 只有集群控制台（终端整页视图）在前台时才抢回终端焦点。
   useEffect(() => {
-    if (workspaceView === 'cluster' && !fileTransferOpen && !previewTarget && !addingCluster) {
+    if (workspaceView === 'cluster' && !clusterJobsOpen && !fileTransferOpen && !previewTarget && !addingCluster) {
       const timer = setTimeout(() => {
         if (activeTabId) terminalRefs.current.get(activeTabId)?.focus();
       }, 80);
       return () => clearTimeout(timer);
     }
-  }, [workspaceView, fileTransferOpen, previewTarget, addingCluster, activeTabId]);
+  }, [workspaceView, clusterJobsOpen, fileTransferOpen, previewTarget, addingCluster, activeTabId]);
 
   // ─── Conversation ──────────────────────────────────────────────
   const [loadingConversationId, setLoadingConversationId] = useState<string | null>(null);
@@ -287,6 +314,15 @@ export default function App() {
   const updateTab = useCallback((sessionId: string, patch: Partial<ClusterTab>) => {
     setTabs(prev => prev.map(t => (t.sessionId === sessionId ? { ...t, ...patch } : t)));
   }, []);
+
+  const selectTaskCompute = useCallback((id: string) => {
+    const current=tabsRef.current.find(tab=>tab.sessionId===activeTabIdRef.current);
+    if(!current || id===current.sessionId || !tabsRef.current.some(tab=>tab.sessionId===id)) return;
+    // Changing a resource must not expose that resource's previous task conversation.
+    if(loadAbortRef.current) loadAbortRef.current.abort();
+    updateTab(id,taskContextForResource(current));
+    setActiveTabId(id);
+  },[updateTab]);
 
   const updateConversationTab = useCallback((sessionId: string, contextId: string, patch: Partial<ClusterTab>) => {
     setTabs(prev => prev.map(t => (
@@ -472,21 +508,14 @@ export default function App() {
 
   // ─── Login ─────────────────────────────────────────────────────
   // 建立集群连接并新增标签页；返回错误信息（null = 成功）
-  const connectCluster = async (info: LoginCredentials): Promise<string | null> => {
+  const connectCluster = async (info: LoginCredentials, storageOnly = false): Promise<string | null> => {
     setLoginError('');
     setIsLoggingIn(true);
     try {
       const storedFingerprint = getStoredFingerprint(info);
       const loginInfo = storedFingerprint ? { ...info, expectedFingerprint: storedFingerprint } : info;
       const { ok, data, trustedFingerprint } = await loginWithFingerprintConfirmation(loginInfo, {
-        request: async (credentials): Promise<LoginResponse> => {
-          const res = await fetch('/api/login', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(credentials),
-          });
-          return { ok: res.ok, data: await res.json() };
-        },
+        request: requestClusterLogin,
         confirmFingerprint: fingerprint => window.confirm(
           `${t('首次连接该主机。请确认主机指纹无误后再信任：')}\n\n${fingerprint}\n\n${t('确认后将使用此指纹重试登录。')}`,
         ),
@@ -508,31 +537,31 @@ export default function App() {
           sessionId: data.sessionId,
           connInfo: { host: info.host, port: String(info.port), username: info.username },
           home: data.home || '',
-          messages: [],
-          activeConversationId: null,
-          conversationContextId: createConversationContextId(),
-          conversationSummary: '',
+          ...taskContextForResource(tabsRef.current.find(t => t.sessionId === activeTabIdRef.current) || {messages:[],conversationSummary:''}),
           scheduler: data.scheduler,
           schedulerLabel: data.schedulerLabel,
         };
         setTabs(prev => [...prev, tab]);
-        setActiveTabId(data.sessionId);
-        setWorkspaceView('chat');
+        if (!storageOnly) {
+          setActiveTabId(data.sessionId);
+          setWorkspaceView('chat');
+        }
         return null;
       }
       const error = data.error || (data.code === 'HOST_FINGERPRINT_REQUIRED' ? '未确认主机指纹，登录已取消' : '登录失败');
       setLoginError(error);
       return error;
-    } catch {
-      setLoginError('网络错误，请重试');
-      return '网络错误，请重试';
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '建立集群会话失败，请重新连接。';
+      setLoginError(message);
+      return message;
     } finally {
       setIsLoggingIn(false);
     }
   };
 
   const handleAddCluster = async (info: LoginCredentials) => {
-    const error = await connectCluster(info);
+    const error = await connectCluster(info, addingCluster === 'storage');
     if (!error) setAddingCluster(false);
     return error;
   };
@@ -565,9 +594,10 @@ export default function App() {
       return next;
     });
     setTabs(prev => {
-      const next = prev.filter(t => t.sessionId !== sessionId);
+      let next = prev.filter(t => t.sessionId !== sessionId);
       if (sessionId === activeTabId) {
-        const neighbor = next.find(item => item.kind === 'cluster') ?? next.find(item => item.kind === 'local');
+        const neighbor = next.find(item => item.kind === 'local') ?? next.find(item => item.kind === 'cluster');
+        if(neighbor) next=next.map(item=>item.sessionId===neighbor.sessionId?{...item,...taskContextForResource(tab)}:item);
         setActiveTabId(neighbor ? neighbor.sessionId : null);
       }
       return next;
@@ -627,11 +657,12 @@ export default function App() {
     const controller = new AbortController();
     loadAbortRef.current = controller;
     setLoadingConversationId(id);
-    // Immediately change the context key so an in-flight response from the old
-    // conversation can no longer write into this tab while the archive loads.
+    // Move to a temporary loading context key with activeConversationId=null while
+    // fetching so AIChat does not mount & attachToRun twice (once for saved-id, once for real contextKey).
+    const loadingContextKey = current.activeConversationId === id ? current.conversationContextId : `loading-${id}`;
     updateTab(tabId, {
-      activeConversationId: id,
-      conversationContextId: `saved-${id}`,
+      activeConversationId: current.activeConversationId === id ? id : null,
+      conversationContextId: loadingContextKey,
       conversationSummary: '',
       messages: [],
     });
@@ -677,6 +708,62 @@ export default function App() {
       setLoadingConversationId(null);
     }
   }, [updateTab]);
+
+  // A task owns its complete conversation context, independently of project metadata.
+  useEffect(() => {
+    const select = (event: Event) => {
+      const state = labStateRef.current;
+      const task = state.tasks.find(t => t.id === (event as CustomEvent<string>).detail);
+      if (!task || task.id === state.taskId) return;
+      const saved = task.snapshot;
+      const targetId = tabsRef.current.some(t => t.sessionId === saved?.sessionId)
+        ? saved!.sessionId
+        : tabsRef.current.find(t => t.kind === 'local')?.sessionId ?? activeTabIdRef.current;
+      if (!targetId) return;
+      const old = tabsRef.current.find(t => t.sessionId === activeTabIdRef.current);
+      setLabState(s => ({...s, taskId:task.id, projectId:task.projectId, tasks:s.tasks.map(t => t.id === s.taskId && old ? {...t,snapshot:{messages:old.messages,activeConversationId:old.activeConversationId,conversationContextId:old.conversationContextId,conversationSummary:old.conversationSummary,sessionId:old.sessionId}} : t)}));
+      if (loadAbortRef.current) loadAbortRef.current.abort();
+      setActiveTabId(targetId);
+      updateTab(targetId, saved
+        ? targetId === saved.sessionId ? saved : taskContextForResource(saved)
+        : {messages:[],activeConversationId:null,conversationContextId:createConversationContextId(),conversationSummary:''});
+      setWorkspaceView('chat'); setWorkbenchSidebarTab('conversations');
+      if (saved?.activeConversationId && saved.messages.length === 0 && targetId === saved.sessionId) {
+        if (targetId === activeTabIdRef.current) void handleLoadConversation(saved.activeConversationId);
+        else pendingConversationLoadRef.current = saved.activeConversationId;
+      }
+    };
+    window.addEventListener('lab-task-open',select);
+    return () => window.removeEventListener('lab-task-open',select);
+  },[setLabState,updateTab,handleLoadConversation]);
+  useEffect(() => {
+    const current = activeTab;
+    if (!current) return;
+    setLabState(s => ({...s,tasks:s.tasks.map(task => task.id===s.taskId ? {...task,snapshot:{messages:current.messages,activeConversationId:current.activeConversationId,conversationContextId:current.conversationContextId,conversationSummary:current.conversationSummary,sessionId:current.sessionId}} : task)}));
+  },[activeTab?.messages,activeTab?.activeConversationId,activeTab?.conversationContextId,activeTab?.conversationSummary,activeTab?.sessionId,setLabState]);
+  const restoredLab = useRef(false);
+  useEffect(() => {
+    if(restoredLab.current) return; restoredLab.current=true;
+    const task=labStateRef.current.tasks.find(t=>t.id===labStateRef.current.taskId);
+    if (task?.snapshot && !publicWeb) {
+      const saved = task.snapshot;
+      updateTab(LOCAL_WORKBENCH_ID, saved.sessionId === LOCAL_WORKBENCH_ID ? saved : taskContextForResource(saved));
+    }
+  },[publicWeb,updateTab]);
+
+  const forkFromMessage = useCallback((index: number) => {
+    const current = tabsRef.current.find(tab => tab.sessionId === activeTabIdRef.current);
+    const workspace = labStateRef.current;
+    const task = workspace.tasks.find(item => item.id === workspace.taskId);
+    if (!task || !current || current.messages[index]?.role !== 'assistant') return;
+    const fork = createTask(task.projectId, `${task.title || '未命名任务'} · 分支`);
+    fork.snapshot = {
+      ...taskContextForResource({ ...current, messages: current.messages.slice(0, index + 1), conversationSummary: '' }),
+      sessionId: current.sessionId,
+    };
+    setLabState(state => ({ ...state, tasks: [...state.tasks, fork] }));
+    openTask(fork.id);
+  }, [setLabState]);
 
   // ─── 作业完成 / AI 续跑提醒中枢：socket 监听 → toast + 桌面通知 + 未读角标 ───
   // toast/桌面通知的点击动作：跳到计算资源视图并展开作业面板 / 打开对应对话
@@ -758,17 +845,65 @@ export default function App() {
     setTimeout(() => setTriggerAI(prev => ({ tabId: activeTabId, count: prev.count + 1 })), 0);
   }, [activeTabId, updateTab, isEnglish]);
 
-  /** 启动流程运行：自动开一个该次运行专属的对话（标题由协议派生「流程：<名>」），
-   *  运行协议与 AI 执行过程都落在专属对话里，不串进当前聊天；每次运行各自独立。 */
+  /** 启动流程运行：在当前项目下新建专属 Lab 任务（保留原任务对话不被覆盖），
+   *  运行协议与 AI 执行过程落在独立任务中，每次运行各自清晰可追溯。 */
   const startWorkflowRunConversation = useCallback((message: string) => {
-    if (!activeTabId) return;
-    // 复用新建对话的收尾（中止挂起的自动保存/加载），直接以运行协议为首条消息
-    handleNewConversation(seedWorkflowRunConversation(message));
-    // 切到对话视图 + 对话记录导航，让用户看到新对话正在跑
+    const targetTabId = activeTabIdRef.current || LOCAL_WORKBENCH_ID;
+    const currentTab = tabsRef.current.find(tab => tab.sessionId === targetTabId);
+    if (!currentTab) return;
+    const seed = seedWorkflowRunConversation(message);
+    const title = deriveConversationTitle(seed.messages, '流程运行');
+    const task = createTask(labStateRef.current.projectId, title);
+    task.status = 'running';
+    task.snapshot = {
+      messages: seed.messages,
+      activeConversationId: seed.activeConversationId,
+      conversationContextId: seed.conversationContextId,
+      conversationSummary: seed.conversationSummary,
+      sessionId: currentTab.sessionId,
+    };
+    setLabState(state => ({ ...state, tasks: [...state.tasks, task] }));
+    openTask(task.id);
     setWorkspaceView('chat');
     setWorkbenchSidebarTab('conversations');
-    setTimeout(() => setTriggerAI(previous => ({ tabId: activeTabId, count: previous.count + 1 })), 0);
-  }, [activeTabId, handleNewConversation]);
+    setTimeout(() => setTriggerAI(previous => ({ tabId: targetTabId, count: previous.count + 1 })), 40);
+  }, [setLabState]);
+
+  /** 串行确保当前对话已有持久化 ID，与 1.2s 自动保存共享同一队列，避免竞态重复创建。 */
+  const ensureConversationSaved = useCallback(async (msgs: Message[]): Promise<string | null> => {
+    const targetTabId = activeTabIdRef.current || LOCAL_WORKBENCH_ID;
+    const tab = tabsRef.current.find(t => t.sessionId === targetTabId);
+    if (!tab) return null;
+    const storageKey = conversationStorageKey(tab);
+    const knownId = autoSaveConversationIdsRef.current.get(storageKey) ?? tab.activeConversationId;
+    if (knownId) return knownId;
+    const pendingTimer = autoSaveTimersRef.current.get(storageKey);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      autoSaveTimersRef.current.delete(storageKey);
+    }
+    const previousWrite = autoSaveQueuesRef.current.get(storageKey) || Promise.resolve();
+    let resolvedId: string | null = null;
+    const nextWrite = previousWrite
+      .catch(() => { /* 上一次失败不阻断 */ })
+      .then(async () => {
+        const latest = tabsRef.current.find(item => (
+          item.sessionId === tab.sessionId && item.conversationContextId === tab.conversationContextId
+        ));
+        const alreadySaved = autoSaveConversationIdsRef.current.get(storageKey) ?? latest?.activeConversationId ?? null;
+        if (alreadySaved) {
+          resolvedId = alreadySaved;
+          return;
+        }
+        const effectiveMessages = latest && latest.messages.length > msgs.length ? latest.messages : msgs;
+        const snapshotTab: ClusterTab = latest ? { ...latest, messages: effectiveMessages } : { ...tab, messages: effectiveMessages };
+        autoSaveSeenMessagesRef.current.set(storageKey, snapshotTab.messages);
+        resolvedId = await saveConversationSnapshot(snapshotTab);
+      });
+    autoSaveQueuesRef.current.set(storageKey, nextWrite);
+    await nextWrite;
+    return resolvedId;
+  }, [saveConversationSnapshot]);
 
   /** 流程主页面创建/恢复运行后，把执行协议交给后台 AI。
    *  dedicatedConversation=true（启动/恢复正式运行）→ 开专属对话；
@@ -805,7 +940,7 @@ export default function App() {
             ? handle.executeCommand(cmd, waitAndCapture, silent)
             : Promise.resolve(executionSessionId === LOCAL_WORKBENCH_ID ? '[提示]: 当前使用本地 AI 模式，未选择计算资源' : '[错误]: 计算资源终端未就绪');
         },
-        onMessagesChange: msgs => updateConversationTab(storageSessionId, contextId, { messages: msgs }),
+        onMessagesChange: msgs => updateConversationTab(storageSessionId, contextId, { messages: msgs.map(message => message.resourceSessionId ? message : {...message,resourceSessionId:executionSessionId}) }),
       };
       tabCallbacksRef.current.set(callbackKey, cbs);
     }
@@ -830,7 +965,7 @@ export default function App() {
   );
   // 端点列表只用到 tabs 的连接字段：依赖收敛为字段签名，
   // 消息流刷新 tabs（messages 变化）时数组引用保持稳定（tabs 数组本身每次都换引用，不能直接做依赖）
-  const endpointsKey = tabs.map(t => `${t.sessionId}\t${t.connInfo.username}\t${t.connInfo.host}\t${t.home}`).join('\n');
+  const endpointsKey = tabs.map(t => `${t.sessionId}\t${t.connInfo.username}\t${t.connInfo.host}\t${t.connInfo.port}\t${t.home}`).join('\n');
   const endpoints = useMemo<EndpointOption[]>(
     () => [
       ...(!publicWeb ? [{ id: 'local', label: '本地' }] : []),
@@ -838,10 +973,19 @@ export default function App() {
         id: t.sessionId,
         label: `${t.connInfo.username}@${t.connInfo.host}`,
         home: t.home || undefined,
+        identity: JSON.stringify([t.connInfo.host.toLowerCase(), t.connInfo.port, t.connInfo.username]),
       })),
     ],
     [endpointsKey], // eslint-disable-line react-hooks/exhaustive-deps -- 依赖已收敛为字段签名
   );
+  useEffect(() => {
+    const current = endpoints.flatMap(endpoint => endpoint.identity ? [[endpoint.id, endpoint.identity] as const] : []);
+    if (current.length === 0) return;
+    setLabState(state => {
+      if (current.every(([id, identity]) => state.storageIdentities?.[id] === identity)) return state;
+      return { ...state, storageIdentities: { ...state.storageIdentities, ...Object.fromEntries(current) } };
+    });
+  }, [endpoints, setLabState]);
 
   // ─── Render ─────────────────────────────────────────────────────
   const computeTargets = tabs.map(t => ({
@@ -856,6 +1000,42 @@ export default function App() {
     ? `${activeClusterTab.connInfo.username}@${activeClusterTab.connInfo.host}`
     : publicWeb ? '请登录自己的集群' : '本地 AI · 未使用计算资源';
   const connectedComputeCount = computeTargets.filter(target => target.kind === 'cluster').length;
+  const allClusterJobs = useAllClusterJobs({
+    enabled: connectedComputeCount > 0,
+    pollIntervalMs: 25_000,
+  });
+  const runningTasksBrief = useMemo(
+    () => labState.tasks
+      .filter(t => t.status === 'running' || t.status === 'waiting')
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .map(t => ({
+        id: t.id,
+        title: t.title,
+        status: t.status,
+        projectName: labState.projects.find(p => p.id === t.projectId)?.name,
+      })),
+    [labState.tasks, labState.projects],
+  );
+  const openClusterJobsBySession = useCallback((sid: string) => {
+    selectTaskCompute(sid);
+    setClusterJobsOpen(true);
+    setWorkspaceView('cluster');
+    setWorkbenchSidebarTab('compute');
+  }, [selectTaskCompute]);
+  const handleSelectRunningTask = useCallback((taskId: string) => {
+    setWorkspaceView('chat');
+    setWorkbenchSidebarTab('conversations');
+    openTask(taskId);
+  }, []);
+
+  // Electron <webview> 内弹窗/新标签请求转入内部 WebPanel，避免被强制踢出或拦截
+  useEffect(() => {
+    const sub = window.traceDesktop?.webPanel?.onOpenUrl?.(payload => {
+      if (payload?.url) openWebPanel({ url: payload.url, title: payload.title });
+    });
+    return () => { sub?.(); };
+  }, [openWebPanel]);
+
   const conversationTab = activeTab;
   // 对话在哪个计算目标上打开，就在哪里执行：本地工作台 = 本地模式，集群 = 该集群
   const executionSessionId = conversationTab?.sessionId ?? LOCAL_WORKBENCH_ID;
@@ -864,9 +1044,20 @@ export default function App() {
     : null;
 
   return (
-    <div className="h-[100dvh] w-screen bg-scholar-950 flex font-sans text-scholar-50 overflow-hidden">
-      <WorkbenchSidebar
+    <div className="lab-app h-[100dvh] w-screen bg-scholar-950 flex font-sans text-scholar-50 overflow-hidden">
+      <LabSidebar
+        onOpenAiSettings={() => {setWorkspaceView('chat');chatActionsRef.current?.openSettings();}}
+        onSaveTask={async () => {
+          const current=tabsRef.current.find(tab=>tab.sessionId===activeTabIdRef.current);
+          const state=labStateRef.current;
+          const snapshot=current ? {messages:current.messages,activeConversationId:current.activeConversationId,conversationContextId:current.conversationContextId,conversationSummary:current.conversationSummary,sessionId:current.sessionId} : undefined;
+          const next={...state,tasks:state.tasks.map(task=>task.id===state.taskId?{...task,...(snapshot?{snapshot}:{}),updatedAt:new Date().toISOString()}:task)};
+          localStorage.setItem(STORAGE_KEY,JSON.stringify(next));
+          setLabState(next);
+          if(current) await saveConversationSnapshot(current);
+        }}
         activeTab={workbenchSidebarTab}
+        fileTransferOpen={fileTransferOpen}
         onActiveTabChange={handleSidebarTabChange}
         connectedComputeCount={connectedComputeCount}
         unreadCounts={{
@@ -915,20 +1106,37 @@ export default function App() {
         computeTargets={computeTargets}
         activeComputeTargetId={activeComputeTab?.sessionId ?? LOCAL_WORKBENCH_ID}
         onSelectComputeTarget={id => {
-          setActiveTabId(id);
+          selectTaskCompute(id);
           // 集群目标进控制台；本地 AI 工作台回对话（与资源管理抽屉的选择语义一致）
           setWorkspaceView(id === LOCAL_WORKBENCH_ID ? 'chat' : 'cluster');
         }}
         onAddCluster={() => {
           setComputeBackendOpen(false);
-          setAddingCluster(true);
+          setAddingCluster('compute');
         }}
         onOpenComputeBackend={() => setComputeBackendOpen(true)}
+        clusterJobsBySession={allClusterJobs.bySessionId}
+        onOpenClusterJobs={openClusterJobsBySession}
       />
 
-      <main className="flex-1 min-w-0 h-full relative overflow-hidden bg-scholar-900">
+      <div className="lab-center">
+      <LabHeader
+        workspaceView={workspaceView}
+        aiModelLabel={aiProfile.model}
+        aiConfigured={isAIProfileConfigured(aiProfile)}
+        computeLabel={activeClusterTab ? `${activeClusterTab.connInfo.username}@${activeClusterTab.connInfo.host}` : '本地计算'}
+        hasCluster={!!activeClusterTab}
+        clusterJobsBySession={allClusterJobs.bySessionId}
+        onOpenAiSettings={() => { setWorkspaceView('chat'); chatActionsRef.current?.openSettings(); }}
+        onOpenCompute={() => handleSidebarTabChange('compute')}
+        onOpenClusterJobs={openClusterJobsBySession}
+        onSelectRunningTask={handleSelectRunningTask}
+        onBackToChat={() => { setWorkspaceView('chat'); setWorkbenchSidebarTab('conversations'); }}
+      />
+      <div className="lab-work-area">
+      <main className="lab-main flex-1 min-w-0 h-full relative overflow-hidden bg-scholar-900">
           {autoSaveFailure && (
-            <div role="alert" className="absolute left-1/2 top-3 z-50 flex max-w-[90%] -translate-x-1/2 items-center gap-3 rounded-lg border border-red-500/40 bg-scholar-950/95 px-3 py-2 text-xs text-red-300 shadow-lg">
+            <div role="alert" className="absolute left-1/2 top-3 z-50 flex max-w-[90%] -translate-x-1/2 items-center gap-3 rounded-lg border border-[rgb(var(--danger-rgb)/0.4)] bg-scholar-900 px-3 py-2 text-xs text-[var(--color-danger)] shadow-lg">
               <span className="break-words">自动保存失败：{autoSaveFailure.message}</span>
               <button type="button" className="btn-ghost shrink-0 !px-2 !py-1 !text-[11px]" onClick={() => void retryAutoSave()}>重试保存</button>
             </div>
@@ -937,7 +1145,7 @@ export default function App() {
             <div className="h-full flex flex-col items-center justify-center gap-4 p-6 text-center">
               <h1 className="text-xl text-scholar-100">连接你的集群，开始分析</h1>
               <p className="text-sm text-scholar-400">使用自己的集群账号和 AI API Key。对话与私人流程保存在你的集群用户目录。</p>
-              <button className="btn-primary" onClick={() => setAddingCluster(true)}>登录集群</button>
+              <button className="btn-primary" onClick={() => setAddingCluster('compute')}>登录集群</button>
             </div>
           )}
           {/* 全局对话常驻挂载；切换计算目标、流程或打开算力后台都不会中断。 */}
@@ -970,7 +1178,9 @@ export default function App() {
                 conversationSummary={conversationTab.conversationSummary}
                 onPickRemoteFolder={activeClusterTab ? requestRemotePath : undefined}
                 onOpenRemoteFolder={openRemoteFolder}
+                onForkFromMessage={forkFromMessage}
                 workspaceLayout
+                workspaceActionsRef={chatActionsRef}
                 workspaceTargetLabel={activeComputeLabel}
                 workspaceTargetConnected={!!activeClusterTab}
                 onOpenComputeBackend={() => setWorkspaceView('cluster')}
@@ -990,13 +1200,7 @@ export default function App() {
                 )}
                 onOpenWebPanel={openWebPanel}
                 onStartWorkflowRun={startWorkflowRunConversation}
-                onEnsureConversation={async (msgs) => {
-                  const targetTabId = activeTabIdRef.current || LOCAL_WORKBENCH_ID;
-                  const tab = tabsRef.current.find(t => t.sessionId === targetTabId);
-                  if (!tab) return null;
-                  if (tab.activeConversationId) return tab.activeConversationId;
-                  return saveConversation(msgs, null, tab.sessionId, tab.conversationContextId);
-                }}
+                onEnsureConversation={ensureConversationSaved}
               />
             </div>
           )}
@@ -1022,8 +1226,22 @@ export default function App() {
 
           {workspaceView === 'workflow' && !selectedWorkflow && (
             <div className="h-full flex flex-col items-center justify-center gap-3 text-center text-scholar-400 px-6">
-              <p className="text-sm text-scholar-200">从左侧“流程”选择一个正式流程</p>
-              <button type="button" className="btn-primary" onClick={() => setWorkbenchSidebarTab('workflows')}>浏览流程</button>
+              <p className="text-base font-semibold text-scholar-100">从左侧流程库选择一个正式流程</p>
+              <p className="text-xs text-scholar-400 max-w-sm">
+                选择流程后可直接填写输入目录、预览命令行参数并一键启动运行，也可以管理或用 AI 新建流程。
+              </p>
+              <div className="flex items-center gap-2 mt-1">
+                <button type="button" className="btn-primary" onClick={() => setWorkspaceView('workflowManage')}>
+                  管理 / 新建流程
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => { setWorkspaceView('chat'); setWorkbenchSidebarTab('conversations'); }}
+                >
+                  返回任务对话
+                </button>
+              </div>
             </div>
           )}
 
@@ -1057,30 +1275,35 @@ export default function App() {
               终端会话与 AI 后台执行不随视图切换中断。 */}
           <div className={workspaceView === 'cluster' ? 'h-full' : 'hidden'}>
             <ClusterConsole
+              sidebarManaged
               tabs={tabs.filter(tab => tab.kind === 'cluster').map(tab => ({
                 id: tab.sessionId,
                 label: `${tab.connInfo.username}@${tab.connInfo.host}`,
                 sublabel: `${tab.connInfo.host}:${tab.connInfo.port} · SSH`,
               }))}
               activeId={activeClusterTab?.sessionId ?? null}
-              onSelectTab={id => setActiveTabId(id)}
+              onSelectTab={selectTaskCompute}
               onReorderTabs={reorderClusterTabs}
               onCloseTab={id => void handleCloseTab(id)}
-              onAddCluster={() => setAddingCluster(true)}
+              onAddCluster={() => setAddingCluster('compute')}
               jobsOpen={clusterJobsOpen}
               onToggleJobs={() => setClusterJobsOpen(open => !open)}
               onOpenFileTransfer={() => {
                 if (activeClusterTab) setFileTransferOpen(true);
               }}
               onOpenBackend={() => setComputeBackendOpen(true)}
-              hasCluster={tabs.some(tab => tab.kind === 'cluster')}
+              hasCluster={!!activeClusterTab}
+              runningTasks={runningTasksBrief}
+              clusterJobsBySession={allClusterJobs.bySessionId}
+              onSelectTask={handleSelectRunningTask}
+              onOpenClusterJobs={openClusterJobsBySession}
               terminalContent={(
                 <>
                   {tabs.filter(tab => tab.kind === 'cluster').map(tab => (
                     <div key={`terminal-${tab.sessionId}`} className={tab.sessionId === activeClusterTab?.sessionId ? 'h-full min-w-0 flex flex-col' : 'hidden'}>
                       <TabTerminal
                         tab={tab}
-                        isActive={workspaceView === 'cluster' && tab.sessionId === activeClusterTab?.sessionId}
+                        isActive={workspaceView === 'cluster' && !clusterJobsOpen && tab.sessionId === activeClusterTab?.sessionId}
                         isSidebarOpen
                         registerTerminal={registerTerminal}
                         onSocketReady={sock => setSockets(prev => ({ ...prev, [tab.sessionId]: sock }))}
@@ -1093,7 +1316,8 @@ export default function App() {
                 </>
               )}
               jobsContent={(
-                <JobsPanel
+                <JobsPanel key={activeClusterTab?.sessionId}
+                  embedded
                   isOpen={workspaceView === 'cluster' && clusterJobsOpen}
                   onClose={() => setClusterJobsOpen(false)}
                   sessionId={activeClusterTab?.sessionId ?? null}
@@ -1102,13 +1326,31 @@ export default function App() {
             />
           </div>
 
-          {/* 数据资源页：公共生信数据库 API 目录与连通性测试。
+          {/* 数据资源页：公共生信数据库 API 目录与 AskWheat/MCP 工作台。
               始终挂载（hidden 保活），卡片展开/搜索结果不随视图切换丢失。 */}
           <div className={workspaceView === 'webapis' ? 'h-full' : 'hidden'}>
-            <WebApisPanel onAskAi={askAi} />
+            <WebApisPanel
+              onAskAi={askAi}
+              onOpenWebPanel={(url, title) => openWebPanel({ url, title })}
+            />
           </div>
 
         </main>
+      <LabPanels
+        visible={workspaceView === 'chat'}
+        sessionId={activeClusterTab?.sessionId}
+        computeLabel={activeComputeLabel}
+        storageEndpoints={endpoints}
+        clusterJobsBySession={allClusterJobs.bySessionId}
+        onOpenClusterJobs={openClusterJobsBySession}
+        onSelectRunningTask={handleSelectRunningTask}
+        onUseSkill={conversationTab && chatCallbacks ? reference => {
+          setWorkspaceView('chat');
+          chatActionsRef.current?.useSkill(reference);
+        } : undefined}
+        onFiles={() => setFileTransferOpen(true)} onOpenRemoteFolder={openRemoteFolder}
+        onCompute={() => { handleSidebarTabChange('compute'); document.documentElement.dataset.labPanelsOpen = 'false'; if (!activeClusterTab) setComputeBackendOpen(true); }} />
+      </div></div>
 
       <ComputeBackendDrawer
         open={computeBackendOpen}
@@ -1117,13 +1359,13 @@ export default function App() {
         aiClusterControl={aiClusterControl}
         onClose={() => setComputeBackendOpen(false)}
         onSelectTarget={id => {
-          setActiveTabId(id);
-          if (id !== LOCAL_WORKBENCH_ID) setWorkspaceView('cluster');
+          selectTaskCompute(id);
+          setWorkspaceView(id === LOCAL_WORKBENCH_ID ? 'chat' : 'cluster');
           setComputeBackendOpen(false);
         }}
         onAddCluster={() => {
           setComputeBackendOpen(false);
-          setAddingCluster(true);
+          setAddingCluster('compute');
         }}
         onDisconnect={id => void handleCloseTab(id)}
         onToggleAiCluster={() => setAiClusterControl(value => !value)}
@@ -1131,6 +1373,7 @@ export default function App() {
           if (activeClusterTab) setFileTransferOpen(true);
         }}
         onOpenTerminal={() => {
+          setClusterJobsOpen(false);
           setWorkspaceView('cluster');
           setComputeBackendOpen(false);
         }}
@@ -1143,7 +1386,7 @@ export default function App() {
           sessionId={activeClusterTab?.sessionId ?? null}
           connectionState={activeClusterTab ? 'connected' : 'disconnected'}
           username={activeClusterTab?.connInfo.username ?? ''}
-          socket={activeClusterTab ? (sockets[activeClusterTab.sessionId] ?? null) : null}
+          socket={(activeClusterTab && sockets[activeClusterTab.sessionId]) || Object.values(sockets)[0] || null}
           onClose={handleCloseFileTransfer}
           onToggleMaximize={handleToggleFileTransferMaximize}
           visible={fileTransferOpen}
@@ -1151,6 +1394,7 @@ export default function App() {
           endpoints={endpoints}
           openLocation={fileTransferLocation}
           onTransferIndicatorsChange={setTransferIndicators}
+          onConnectStorage={openStorageConnection}
         />
       </Suspense>}
 
@@ -1185,6 +1429,7 @@ export default function App() {
                 isLoggingIn={isLoggingIn}
                 loginError={loginError}
                 embedded
+                storageOnly={addingCluster === 'storage'}
                 onCancel={() => setAddingCluster(false)}
               />
             </motion.div>

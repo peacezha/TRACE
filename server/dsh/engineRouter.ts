@@ -9,6 +9,7 @@ export interface SelectDshEngineOptions {
   envEngine?: string;
   mode: string;
   hasWorkflowRunContext: boolean;
+  needsStructuredPlan?: boolean;
   provider: string;
   /** 用户设置：auto / native / dsh。 */
   requestedEngine?: string;
@@ -26,6 +27,7 @@ export function selectDshEngine(opts: SelectDshEngineOptions): EngineSelection {
   if (opts.envEngine === 'legacy') return { engine: 'legacy', reason: 'env override' };
   // 正式流程（workflow run）有自有关键路径与结构化状态工具，dsh 暂不接。
   if (opts.hasWorkflowRunContext) return { engine: 'legacy', reason: 'workflow run context' };
+  if (opts.needsStructuredPlan) return { engine: 'legacy', reason: 'structured plan review' };
   // 当前 dsh sidecar 只正确配置 DeepSeek 官方 provider。其他提供方必须走
   // 内置适配器；env=dsh 也不能绕过能力约束，否则会拿 DeepSeek 路由调用错误 Key。
   if (opts.provider !== 'deepseek') return { engine: 'legacy', reason: 'provider not supported by dsh' };

@@ -20,7 +20,7 @@ export interface ProfileSecrets {
   totpSecret: string;
 }
 
-const LS_KEY = 'trace_login_profiles_v1';
+const LS_KEY = 'trace_lab_login_profiles_v1';
 
 interface LocalProfileRecord {
   id: string;

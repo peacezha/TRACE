@@ -56,6 +56,35 @@ describe('workflowMatch', () => {
     const restored: Workflow = { ...pending, lifecycle: { state: 'active', origin: 'user', updatedAt: 2 } };
     expect(matchWorkflows([restored], 'rnaseq')[0]?.id).toBe('w1');
   });
+
+  it('单细胞转录组查询优先命中 scRNA-seq 流程而非空间转录组', () => {
+    const bioWorkflows: Workflow[] = [
+      {
+        id: 'bioskills-spatial-pipeline',
+        name: '空间转录组分析全流程',
+        description: 'Visium spatial transcriptomics analysis pipeline',
+        keywords: ['空间转录组', 'spatial', 'visium'],
+        params: [],
+        steps: [{ title: '空间数据质控与聚类', command: 'python spatial.py' }],
+        source: 'builtin',
+        createdAt: 0,
+        updatedAt: 0,
+      },
+      {
+        id: 'bioskills-scrnaseq-pipeline',
+        name: 'scRNA-seq 单细胞分析全流程',
+        description: 'Single-cell RNA-seq preprocessing, clustering, and marker identification',
+        keywords: ['scrna', 'single-cell', 'seurat', 'scanpy'],
+        params: [],
+        steps: [{ title: '单细胞质控与降维聚类', command: 'Rscript seurat.R' }],
+        source: 'builtin',
+        createdAt: 0,
+        updatedAt: 0,
+      },
+    ];
+    const matches = matchWorkflows(bioWorkflows, '单细胞转录组分析', 2);
+    expect(matches[0]?.id).toBe('bioskills-scrnaseq-pipeline');
+  });
 });
 
 describe('workflowTypes', () => {

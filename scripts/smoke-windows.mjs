@@ -40,6 +40,16 @@ if (Number(expectedVersion.split('.')[2]) >= 53) {
   console.log('Packaged TRACE naming, renamed update repository and legacy data compatibility verified.');
 }
 const backend = fs.readFileSync(path.join(appRoot, 'dist-electron/server.cjs'), 'utf8');
+if (expectedVersion === '0.5.19') {
+  for (const marker of ['findSchedulerSubmissions', 'submissionUnknownMessage', 'formatUserQuestionMessage']) assert(backend.includes(marker), marker);
+  const frontend = fs.readdirSync(path.join(appRoot, 'dist/assets')).filter(file => file.endsWith('.js')).map(file => fs.readFileSync(path.join(appRoot, 'dist/assets', file), 'utf8')).join('\n');
+  assert(frontend.includes('Available actions:'));
+  assert(frontend.includes('[Decision needed]'));
+  const hidog = asar.extractFile(archive, path.normalize('pipelines/hidog/hidogV11_packages.py')).toString('utf8');
+  assert(hidog.includes('seen_samples = set()'));
+  assert(hidog.includes('if sample_name not in seen_samples:'));
+  console.log('Packaged diagnostic submission detection, persistent question context/options and HiDOG sample deduplication verified.');
+}
 if (Number(expectedVersion.split('.')[2]) >= 56) {
   const frontend = fs.readdirSync(path.join(appRoot, 'dist/assets')).filter(file => file.endsWith('.js')).map(file => fs.readFileSync(path.join(appRoot, 'dist/assets', file), 'utf8')).join('\n');
   for (const marker of ['traceDesktop', 'trace_flows', 'trace_uploads', 'trace_agent_settings']) assert(frontend.includes(marker), marker);
@@ -169,7 +179,26 @@ if (Number(expectedVersion.split('.')[2]) >= 45) {
   assert(frontend.includes('basePaths'));
   console.log('Packaged report path resolution and reviewed workflow translations verified.');
 }
-const dsh = spawnSync(packagedNode, [path.join(resources, 'app.asar.unpacked/vendor/dsh/lib/bin.js'), '--help'], { encoding: 'utf8', timeout: 60000, windowsHide: true });
+const dshRoot = fs.existsSync(path.join(resources, 'trace-dsh')) ? path.join(resources, 'trace-dsh')
+  : path.join(resources, 'app.asar.unpacked/vendor/dsh');
+const dshBin = path.join(dshRoot, 'lib', 'bin.js');
+if (Number(expectedVersion.split('.')[2]) >= 39 && expectedVersion.startsWith('0.5.')) {
+  if (fs.existsSync(path.join(resources, 'trace-dsh'))) {
+    const moduleRoot = path.join(dshRoot, 'node_modules');
+    assert(!fs.existsSync(path.join(moduleRoot, 'node')));
+    const isolatedRequire = (await import('node:module')).createRequire(path.join(moduleRoot, '@deepseek-ai', 'dsh-agent-loop', 'package.json'));
+    assert.equal(isolatedRequire('zod/package.json').version, '4.4.3');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(moduleRoot, 'zod', 'package.json'), 'utf8')).version, '4.6.7');
+    const home = path.join(temporary, 'dsh-home');
+    fs.mkdirSync(home);
+    const sdk = spawnSync(packagedNode, [dshBin, '--profile', 'sdk', '--help'], {
+      env: { ...process.env, USERPROFILE: home, HOME: home }, encoding: 'utf8', timeout: 60000, windowsHide: true,
+    });
+    assert.equal(sdk.status, 0, JSON.stringify({ stderr: sdk.stderr, stdout: sdk.stdout, error: sdk.error?.message }));
+    console.log('Packaged DSH SDK profile boots and resolves the shared dependencies.');
+  }
+}
+const dsh = spawnSync(packagedNode, [dshBin, '--help'], { encoding: 'utf8', timeout: 60000, windowsHide: true });
 if (Number(expectedVersion.split('.')[2]) >= 46) {
   assert(backend.includes('acknowledgeFailedQc'));
   assert(backend.includes('qcCriteria'));
@@ -189,7 +218,8 @@ const child = spawn(packagedNode, [path.join(appRoot, 'dist-electron/server.cjs'
   cwd: appRoot, windowsHide: true, stdio: ['ignore','pipe','pipe'], env: { ...process.env, NODE_ENV: 'production',
     PORT: String(port), TRACE_APP_ROOT: appRoot, TRACE_STATIC_ROOT: appRoot, TRACE_DATA_ROOT: dataRoot,
     TRACE_HOST: '127.0.0.1', TRACE_WEB_MODE: '', TRACE_AI_ENGINE: 'legacy', TRACE_PARENT_PID: String(process.pid),
-    TRACE_DESKTOP_TOKEN: 'isolated-package-smoke-only', TRACE_PUBLIC_WORKER: '', TRACE_WEB_ACCESS_ENABLED: '' },
+    TRACE_DESKTOP_TOKEN: 'isolated-package-smoke-only', TRACE_ENCRYPTION_KEY: 'a1'.repeat(32),
+    TRACE_PUBLIC_WORKER: '', TRACE_WEB_ACCESS_ENABLED: '' },
 });
 let log = '';
 child.stdout.on('data', data => { log += data; });
@@ -371,6 +401,27 @@ try {
     assert(!events.some(event => event.type === 'done' && event.content.includes('内部思考')), JSON.stringify(events).slice(-2000));
     modelServer.closeAllConnections(); await new Promise(resolve => modelServer.close(resolve)); modelServer = undefined;
     console.log('Packaged reasoning-only turn produces a separate final summary, not internal thinking.');
+  }
+  if (expectedVersion === '0.5.37') {
+    const headers = { 'Content-Type': 'application/json', 'X-TRACE-Desktop-Token': 'isolated-package-smoke-only' };
+    const base = 'http://127.0.0.1:' + port;
+    const saveProfile = (profile, initialize = false) => fetch(base + '/api/ai-profile', {
+      method: 'POST', headers, body: JSON.stringify({ profile, initialize }),
+    });
+    assert((await saveProfile({
+      provider: 'kimi-oauth', model: 'kimi-k3.1-pro', baseUrl: 'https://wrong.example/v1', apiKey: 'isolated-legacy-token',
+    })).ok);
+    assert((await saveProfile({ provider: 'deepseek', apiKey: 'isolated-startup-key' }, true)).ok);
+    const rawProfile = fs.readFileSync(path.join(dataRoot, 'ai-profile.json'), 'utf8');
+    assert(!rawProfile.includes('isolated-legacy-token'));
+    const profile = JSON.parse(rawProfile);
+    assert.equal(profile.provider, 'kimi-oauth');
+    assert.equal(profile.model, 'k3.1-pro');
+    assert.equal(profile.baseUrl, undefined);
+    assert.match(profile.apiKey, /^enc:v1:/);
+    const status = await fetch(base + '/api/ai/kimi-oauth/status', { headers });
+    assert.deepEqual(await status.json(), { success: true, status: 'signed_out' });
+    console.log('Packaged settings persisted Kimi Code, kept stale startup settings from overwriting it, and returned login status without credentials.');
   }
   if (process.env.TRACE_SMOKE_SKIP_NETWORK === '1') {
     console.log('Live literature-metadata network probe skipped explicitly (not counted as passed).');

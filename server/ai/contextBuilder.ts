@@ -2,11 +2,15 @@ import type { AIMessage, ClusterSnapshot, ContextBuildOptions, SkillIndex, Skill
 import { SkillOrchestrator } from './skillOrchestrator';
 import { SkillGraphBuilder } from './skillGraph';
 import { buildBibleChunks, loadOrRefreshSkillIndex } from './skillIndex';
+import { buildSkillAndDataRoutingBlock } from './skillRouter';
 import { TokenBudgetManager, estimateTokens } from './tokenBudget';
 import { formatMemoryForAI } from './memoryOrchestrator';
 import { formatPlanForAI } from './agentPlanner';
 import { fileRecognizer } from './fileRecognizer';
 import { getCachedProbeAll } from '../webapis/health';
+import { buildMcpPromptSummary } from '../mcp/mcpRegistry';
+import { loadWorkflows } from '../workflows/workflowStore';
+import type { Workflow } from '../workflows/workflowTypes';
 import { clusterContext } from './clusterContext';
 import {
   planConversationCompaction,
@@ -37,6 +41,8 @@ export interface SmartContextInput {
   summary?: string;
   /** 可传入已经合并远程集群技能的索引，避免 Agent 主链路重复扫描或漏掉远程技能。 */
   skillIndex?: SkillIndex;
+  /** 可选传入已加载的正式流程列表（缺省自动从 workflowStore 读取，用于总调度抓手预匹配）。 */
+  workflows?: Workflow[];
   /** 正式流程逐步读取自己的来源，不做通用技能匹配和正文注入。 */
   skipSkills?: boolean;
   /** 会话 ID：提供后启用长对话自动压缩（摘要按会话缓存）；缺省保持旧的纯截断行为。 */
@@ -95,13 +101,17 @@ export async function buildSmartContext(input: SmartContextInput): Promise<AIMes
   const mode = input.mode ?? 'chat';
   const query = input.userQuery ?? latestUserText(input.messages);
 
-  // 1. Token budget
+  // 1. Token budget — scale section caps proportionally to the window and always
+  // reconcile each section back to its actual tokens via budget.commit() so
+  // empty/small sections never starve conversation history.
   const budget = new TokenBudgetManager(model);
-  budget.setLimits('cluster', 5000, 15000);
-  budget.setLimits('skills', 10000, 30000);
-  budget.setLimits('memory', 3000, 15000);
-  budget.setLimits('observations', 2000, 10000);
-  budget.setLimits('conversation', 30000, 70000);
+  const usableWindow = budget.available();
+  const isCompactWindow = usableWindow <= 32_000;
+  budget.setLimits('cluster', 2000, isCompactWindow ? 4000 : 12000);
+  budget.setLimits('skills', 3000, isCompactWindow ? 6000 : 20000);
+  budget.setLimits('memory', 1500, isCompactWindow ? 3000 : 8000);
+  budget.setLimits('observations', 1000, isCompactWindow ? 2000 : 6000);
+  budget.setLimits('conversation', 12000, Math.max(30000, Math.floor(usableWindow * 0.78)));
 
   // 2. Build skill knowledge pack
   const skillsDir = appPath('skills');
@@ -127,6 +137,7 @@ export async function buildSmartContext(input: SmartContextInput): Promise<AIMes
 
   const memoryHints = input.structuredMemory?.keyFacts?.map(f => f.fact) ?? [];
 
+  let routingText = '';
   if (index) {
     let graph = graphCache.get(index);
     if (!graph) {
@@ -140,14 +151,36 @@ export async function buildSmartContext(input: SmartContextInput): Promise<AIMes
       bibleCache.set(index, bibleChunks);
     }
     const orchestrator = new SkillOrchestrator(index, graph, bibleChunks);
-    const skillTokens = budget.request('skills', 28000);
+    const skillCap = budget.request('skills', isCompactWindow ? 6000 : 18000);
     skillPack = orchestrator.buildPack({
       userQuery: query,
       clusterHints: [...new Set(clusterHints)],
       planHints,
       memoryHints,
-      tokenBudget: skillTokens,
+      tokenBudget: skillCap,
     });
+    let mcpSummary = '';
+    try { mcpSummary = buildMcpPromptSummary(); } catch { /* ignore */ }
+    let workflows: Workflow[] = [];
+    if (input.workflows) {
+      workflows = input.workflows;
+    } else {
+      try { workflows = await loadWorkflows(); } catch { /* 流程库不可用时优雅跳过 */ }
+    }
+    const masterRouterSkill = index.skills.find(s => s.filename === 'trace-master-router');
+    routingText = buildSkillAndDataRoutingBlock({
+      query,
+      skillIndex: index,
+      workflows,
+      masterRouterSkill,
+      clusterHints: [...new Set(clusterHints)],
+      planHints,
+      memoryHints,
+      mcpSummary,
+      locale: input.locale,
+    });
+    const actualSkillTokens = estimateTokens(formatSkillPack(skillPack)) + estimateTokens(routingText);
+    budget.commit('skills', actualSkillTokens);
   }
 
   // 3. Format components
@@ -160,10 +193,11 @@ export async function buildSmartContext(input: SmartContextInput): Promise<AIMes
 
   // Cluster context
   if (input.clusterSnapshot) {
-    const clusterTokens = budget.request('cluster', 12000);
+    const clusterTokens = budget.request('cluster', isCompactWindow ? 4000 : 10000);
     const hints = fileRecognizer.inferPhase(input.clusterSnapshot.files);
-    const summary = clusterContext.summarizeForAI(input.clusterSnapshot, hints);
-    fragments.push(clipByTokens(summary, clusterTokens));
+    const summary = clipByTokens(clusterContext.summarizeForAI(input.clusterSnapshot, hints), clusterTokens);
+    budget.commit('cluster', estimateTokens(summary));
+    fragments.push(summary);
   }
 
   // 数据资源健康度(v0.5.10+):数据资源面板的连通探针缓存新鲜时,把当前不可达的
@@ -185,25 +219,32 @@ export async function buildSmartContext(input: SmartContextInput): Promise<AIMes
     fragments.push(planText);
   }
 
+  // Route-first skill & MCP/database guidance (reverse-skill pattern)
+  if (routingText) fragments.push(routingText);
+
   // Skills
   const skillsText = formatSkillPack(skillPack);
-  fragments.push(skillsText);
+  if (skillsText) fragments.push(skillsText);
 
   // Memory
   if (input.structuredMemory) {
-    const memTokens = budget.request('memory', 12000);
-    fragments.push(clipByTokens(formatMemoryForAI(input.structuredMemory), memTokens));
+    const memTokens = budget.request('memory', isCompactWindow ? 3000 : 8000);
+    const formattedMem = clipByTokens(formatMemoryForAI(input.structuredMemory), memTokens);
+    budget.commit('memory', estimateTokens(formattedMem));
+    fragments.push(formattedMem);
   }
 
-  // Conversation summary
-  if (input.summary) {
+  // Conversation summary (only add when structuredMemory wasn't already injected, or if distinct)
+  if (input.summary && !input.structuredMemory) {
     fragments.push(`## 历史对话摘要\n${clipByTokens(input.summary, 1200)}`);
   }
 
   // Observations
   if (input.observations) {
-    const obsTokens = budget.request('observations', 8000);
-    fragments.push(clipByTokens(input.observations, obsTokens));
+    const obsTokens = budget.request('observations', isCompactWindow ? 2000 : 6000);
+    const formattedObs = clipByTokens(input.observations, obsTokens);
+    budget.commit('observations', estimateTokens(formattedObs));
+    fragments.push(formattedObs);
   }
 
   // Selected output
@@ -211,18 +252,63 @@ export async function buildSmartContext(input: SmartContextInput): Promise<AIMes
     fragments.push(`Selected terminal output:\n\`\`\`\n${clipByTokens(input.selectedOutput, 3000)}\n\`\`\``);
   }
 
-  // 4. Conversation history - merge system messages (tool history) into adjacent messages
-  const convTokens = budget.request('conversation', 50000);
+  // 4. Conversation history:
+  // - Leading system messages (e.g., languageInstruction) are preserved in fragments, never dropped.
+  // - Mid-conversation system messages (tool calls, command outputs, plan updates) happened
+  //   during the ASSISTANT's turn, NOT typed by the user! Attach them to the subsequent
+  //   assistant message (or emit a dedicated assistant execution record) so role attribution
+  //   stays clean across multi-turn conversations.
+  const convTokens = Math.max(
+    budget.request('conversation', Math.max(50000, budget.available())),
+    Math.min(12000, Math.floor(usableWindow * 0.45)),
+  );
   const merged: AIMessage[] = [];
-  for (const msg of input.messages) {
-    if (msg.role === 'system' && msg.content && merged.length > 0) {
-      // Merge tool call/result into previous message (usually assistant)
-      const last = merged[merged.length - 1];
-      last.content = (last.content || '') + '\n' + msg.content;
-    } else if (msg.role !== 'system') {
-      merged.push({ role: msg.role, content: msg.content || '' });
+  const pendingAssistantTraces: string[] = [];
+  const pushMerged = (role: 'user' | 'assistant', content: string) => {
+    const trimmed = content.trim();
+    if (!trimmed) return;
+    const prev = merged[merged.length - 1];
+    if (prev && prev.role === role) {
+      prev.content = `${prev.content}\n\n${trimmed}`;
+    } else {
+      merged.push({ role, content: trimmed });
     }
+  };
+  const flushTracesToAssistant = () => {
+    if (pendingAssistantTraces.length === 0) return;
+    const traceBlock = `[本轮工具执行记录]\n${pendingAssistantTraces.join('\n')}`;
+    pendingAssistantTraces.length = 0;
+    pushMerged('assistant', traceBlock);
+  };
+
+  for (const msg of input.messages) {
+    const content = (msg.content || '').trim();
+    if (!content) continue;
+    if (msg.role === 'system') {
+      if (merged.length === 0 && pendingAssistantTraces.length === 0) {
+        // Leading system instruction (e.g. locale/language rule) -> preserve in system prompt
+        fragments.push(content);
+      } else {
+        pendingAssistantTraces.push(content);
+      }
+      continue;
+    }
+    if (msg.role === 'assistant') {
+      if (pendingAssistantTraces.length > 0) {
+        const traceBlock = `[本轮工具执行记录]\n${pendingAssistantTraces.join('\n')}`;
+        pendingAssistantTraces.length = 0;
+        pushMerged('assistant', `${traceBlock}\n\n${content}`);
+      } else {
+        pushMerged('assistant', content);
+      }
+      continue;
+    }
+    // New user turn: if previous turn had tool traces without a final assistant message,
+    // flush them as an assistant execution record BEFORE the new user turn.
+    flushTracesToAssistant();
+    pushMerged('user', content);
   }
+  flushTracesToAssistant();
 
   // 历史超出 conversation 段实际预算时，优先把被挤出的最旧消息压缩成摘要
   // 注入历史最前面（摘要按 conversationId 缓存、增量更新）；压缩不可用、

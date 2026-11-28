@@ -33,6 +33,7 @@
     "tmp_skills_repo",
     "**/*.test.ts",
     "**/*.test.tsx",
-    "src/features/file-transfer/syncPlanner.ts"
+    "src/features/file-transfer/syncPlanner.ts",
+    "lab-smoke-*"
   ]
 }

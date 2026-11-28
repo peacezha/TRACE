@@ -7,7 +7,6 @@ import type { Express, Request, Response } from 'express';
 import type { AIMessage, ClusterSnapshot } from './types';
 import { completeAI, extractAIText } from './providerAdapters';
 import { profileFromBody, messagesFromBody } from './contextHelpers';
-import { saveServerAiProfile } from './serverAiProfile';
 import { buildContextBlock, buildPathSuggestions, type AutocompleteSuggestion } from './autocompleteContext';
 
 /** 自动补全整体超时：必须足够短，否则拖累按键体验 */
@@ -161,7 +160,6 @@ export function registerGatewayRoutes(app: Express, deps: GatewayRoutesDeps = {}
       return;
     }
     // 同步到服务端共享配置（QQ 机器人等复用同一份 AI 设置）
-    saveServerAiProfile(profile);
 
     const { signal, cancel } = withTimeout(COMPLETE_TIMEOUT_MS);
     try {
@@ -192,7 +190,6 @@ export function registerGatewayRoutes(app: Express, deps: GatewayRoutesDeps = {}
       res.status(400).json({ error: 'Missing API Key' });
       return;
     }
-    // 每键都会触发，不做 saveServerAiProfile 磁盘写入；profile 以请求体为准
 
     const snapshot = deps.resolveSnapshot?.(req) ?? null;
     // 路径补全来自集群快照缓存，零延迟零 token
@@ -245,7 +242,6 @@ export function registerGatewayRoutes(app: Express, deps: GatewayRoutesDeps = {}
       return;
     }
     // 同步到服务端共享配置（QQ 机器人等复用同一份 AI 设置）
-    saveServerAiProfile(profile);
 
     const { signal, cancel } = withTimeout(ANALYZE_TIMEOUT_MS);
     try {

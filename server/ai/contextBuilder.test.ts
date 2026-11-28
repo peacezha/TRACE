@@ -50,7 +50,7 @@ function recordingSummarizer(calls: CompactionSummarizeRequest[], impl?: (req: C
 }
 
 async function freshBuilder() {
-  state.tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'trace-context-builder-'));
+  state.tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'trace_lab-context-builder-'));
   vi.resetModules();
   return import('./contextBuilder');
 }
@@ -242,5 +242,47 @@ describe('buildSmartContext 自动压缩', () => {
       expect(result).toHaveLength(21);
       expect(result[1].content.startsWith('10:')).toBe(true);
     }
+  });
+
+  it('does not starve conversation history on 65k models when cluster/memory/observations are small', async () => {
+    const { buildSmartContext } = await freshBuilder();
+    const messages = makeMessages(16); // ~21k tokens
+    const result = await buildSmartContext({
+      messages,
+      mode: 'agent',
+      model: 'deepseek-chat', // 65536 window
+      skipSkills: true,
+      structuredMemory: fakeMemory('RNA-seq 质控', messages.slice(0, 2)),
+      summary: '之前已经完成 FastQC',
+      observations: '## 近期观察\n- /data/a.fq.gz (2.1 GB)',
+    });
+    // Without commit() refunding unused ceilings, 65k - 15% - 12k - 8k - 6k would starve history.
+    // With commit(), all 16 messages fit comfortably.
+    expect(result.filter(m => m.role !== 'system')).toHaveLength(16);
+  });
+
+  it('preserves leading system instructions and attaches mid-turn tool traces to assistant rather than user', async () => {
+    const { buildSmartContext } = await freshBuilder();
+    const result = await buildSmartContext({
+      messages: [
+        { role: 'system', content: 'Always reply in English.' },
+        { role: 'user', content: 'Check disk usage' },
+        { role: 'system', content: '[AI 执行命令] df -h' },
+        { role: 'system', content: '[命令输出]\n/dev/sda1 80% /data' },
+        { role: 'assistant', content: '/data is 80% full.' },
+        { role: 'user', content: 'Which folder is largest?' },
+      ],
+      mode: 'agent',
+      model: TEST_MODEL,
+      skipSkills: true,
+    });
+
+    expect(result[0].role).toBe('system');
+    expect(result[0].content).toContain('Always reply in English.');
+    const userMsg = result.find(m => m.role === 'user' && m.content.includes('Check disk usage'));
+    const assistantMsg = result.find(m => m.role === 'assistant');
+    expect(userMsg?.content).toBe('Check disk usage');
+    expect(assistantMsg?.content).toContain('/data is 80% full.');
+    expect(assistantMsg?.content).toContain('df -h');
   });
 });

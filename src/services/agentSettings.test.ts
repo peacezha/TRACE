@@ -14,6 +14,7 @@ describe('agent settings', () => {
       maxCommands: 200,
       maxSteps: 10,
       planReview: 'auto',
+      answerPolish: 'auto',
     });
     expect(normalizeAgentSettings({ pathPolicy: 'full_access' }).pathPolicy).toBe('full_access');
   });
@@ -26,7 +27,7 @@ describe('agent settings', () => {
   });
 
   it('migrates the hidden legacy 50-step default without overriding a new explicit 50', () => {
-    localStorage.setItem('trace_agent_settings', JSON.stringify({ maxCommands: 40, maxSteps: 50 }));
+    localStorage.setItem('trace_lab_agent_settings', JSON.stringify({ maxCommands: 40, maxSteps: 50 }));
     expect(loadAgentSettings().maxSteps).toBe(200);
 
     saveAgentSettings({ maxCommands: 40, maxSteps: 50 });
@@ -34,7 +35,7 @@ describe('agent settings', () => {
   });
 
   it('migrates the pre-0.4.57 automatic confirmation default back to dangerous but preserves a new explicit never', () => {
-    localStorage.setItem('trace_agent_settings', JSON.stringify({
+    localStorage.setItem('trace_lab_agent_settings', JSON.stringify({
       version: 4, confirmationPolicy: 'never', maxCommands: 40, maxSteps: 200,
     }));
     expect(loadAgentSettings().confirmationPolicy).toBe('dangerous');
@@ -72,13 +73,14 @@ describe('agent settings', () => {
   });
 
   it('migrates pre-v6 storage by gaining planReview=auto without touching other choices', () => {
-    localStorage.setItem('trace_agent_settings', JSON.stringify({
+    localStorage.setItem('trace_lab_agent_settings', JSON.stringify({
       version: 5, engine: 'native', planningPolicy: 'always', confirmationPolicy: 'state_changes',
       pathPolicy: 'scoped', maxCommands: 20, maxSteps: 30,
     }));
     expect(loadAgentSettings()).toEqual({
       engine: 'native', planningPolicy: 'always', confirmationPolicy: 'state_changes',
       pathPolicy: 'scoped', maxCommands: 20, maxSteps: 30, planReview: 'auto',
+      answerPolish: 'auto',
     });
     // v6 存储保留用户主动选择的 always
     saveAgentSettings({ planReview: 'always' });

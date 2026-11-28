@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import matter from 'gray-matter';
 import type { SkillIndex, SkillMetadata } from './types';
+import { expandBioQuery, tokenizeRaw } from './bioQueryExpander';
 
 export interface SkillIndexOptions {
   skillsDir: string;
@@ -14,9 +15,12 @@ export interface SkillIndexOptions {
   clusterSkills?: SkillMetadata[];
 }
 
+const SKILL_INDEX_VERSION = 2;
+
 const TEXT_EXTENSIONS = new Set([
   '.md',
   '.markdown',
+  '.mplstyle',
   '.txt',
   '.rst',
   '.adoc',
@@ -141,6 +145,22 @@ function collectSkillFiles(root: string, sourceRoot: string, source: SkillMetada
   }
 }
 
+// Some example scripts share a stem across R and Python. Keep existing IDs and
+// add a suffix for the additional file, including indexes written by older Lab versions.
+function distinctSkillIds(skills: SkillMetadata[]): SkillMetadata[] {
+  const used = new Set<string>();
+  const reserved = new Set(skills.map(skill => skill.source + ':' + skill.filename));
+  return skills.map(skill => {
+    const prefix = skill.source + ':';
+    if (!used.has(prefix + skill.filename)) { used.add(prefix + skill.filename); return skill; }
+    const base = skill.filename + (path.extname(skill.sourcePath) || '.ref');
+    let filename = base;
+    for (let n = 2; reserved.has(prefix + filename) || used.has(prefix + filename); n++) filename = base + '-' + n;
+    used.add(prefix + filename);
+    return { ...skill, filename };
+  });
+}
+
 export function refreshSkillIndex(options: SkillIndexOptions): SkillIndex {
   const skills: SkillMetadata[] = [];
 
@@ -193,13 +213,17 @@ export function refreshSkillIndex(options: SkillIndexOptions): SkillIndex {
   }
 
   const index = {
+    catalogVersion: SKILL_INDEX_VERSION,
     generatedAt: new Date().toISOString(),
-    skills: skills.sort((a, b) => a.filename.localeCompare(b.filename)),
+    skills: distinctSkillIds(skills).sort((a, b) => a.filename.localeCompare(b.filename)),
   };
 
   const indexPath = options.indexPath || path.join(options.skillsDir, '.skill-index.json');
   try {
-    fs.writeFileSync(indexPath, JSON.stringify(index, null, 2));
+    if (!options.clusterSkills?.length) {
+      fs.writeFileSync(indexPath, JSON.stringify(index, null, 2));
+      localIndexCache.set(path.resolve(indexPath), { checkedAt: Date.now(), indexMtime: fs.statSync(indexPath).mtimeMs, index });
+    }
   } catch {
     // Index cache is an optimization; route responses can still use the in-memory index.
   }
@@ -253,7 +277,8 @@ export function loadOrRefreshSkillIndex(options: SkillIndexOptions): SkillIndex 
           localIndex = memoryCached.index;
         } else {
           const index = JSON.parse(fs.readFileSync(indexPath, 'utf-8')) as SkillIndex;
-          if (Array.isArray(index.skills)) {
+          if (index.catalogVersion === SKILL_INDEX_VERSION && Array.isArray(index.skills)) {
+            index.skills = distinctSkillIds(index.skills);
             localIndex = index;
             localIndexCache.set(cacheKey, { checkedAt: now, indexMtime: cacheMtime, index });
           }
@@ -278,45 +303,31 @@ export function loadOrRefreshSkillIndex(options: SkillIndexOptions): SkillIndex 
   const mergedCached = mergedClusterCache.get(localIndex);
   if (mergedCached?.clusterSkills === clusterSkills) return mergedCached.index;
 
-  const byFilename = new Map(localIndex.skills.map(skill => [skill.filename, skill]));
-  for (const skill of clusterSkills) byFilename.set(skill.filename, skill);
   const merged: SkillIndex = {
     generatedAt: new Date().toISOString(),
-    skills: [...byFilename.values()].sort((a, b) => a.filename.localeCompare(b.filename)),
+    skills: [...localIndex.skills, ...distinctSkillIds(clusterSkills)].sort((a, b) => a.filename.localeCompare(b.filename)),
   };
   mergedClusterCache.set(localIndex, { clusterSkills, index: merged });
   return merged;
 }
 
 function tokenize(query: string): string[] {
-  // 中文检索：连续 CJK 字符切 bigram（单字保留）；非 CJK 按分隔符切词。
-  // 旧实现把 CJK 拆成单字后又过滤掉 length<=1 的 token，导致中文查询恒为空。
-  const terms: string[] = [];
-  const cjkRun = /[一-鿿㐀-䶿぀-ヿ豈-﫿]+/g;
-  const pushLatin = (text: string) => {
-    for (const tok of text.toLowerCase().split(/[^\p{L}\p{N}_-]+/u)) {
-      const t = tok.trim();
-      if (t.length > 1) terms.push(t);
-    }
-  };
-  let last = 0;
-  for (const m of query.matchAll(cjkRun)) {
-    pushLatin(query.slice(last, m.index));
-    const run = m[0];
-    if (run.length === 1) {
-      terms.push(run);
-    } else {
-      for (let i = 0; i < run.length - 1; i++) terms.push(run.slice(i, i + 2));
-    }
-    last = (m.index ?? 0) + run.length;
-  }
-  pushLatin(query.slice(last));
-  return terms;
+  return tokenizeRaw(query);
+}
+
+const HELPER_PATH_RE = /(?:^|\/)(?:usage-guide|readme|agents\/|scripts\/|examples\/|references\/)/i;
+const NON_MARKDOWN_EXT_RE = /\.(?:py|r|sh|bash|zsh|pl|rb|jl|ya?ml|json|toml|ini|conf|cfg|csv|tsv|txt|mplstyle|lsf|sbatch|log|out|err)$/i;
+
+export function isPrimarySkillEntry(skill: SkillMetadata): boolean {
+  const srcPath = (skill.sourcePath || '').replace(/\\/g, '/');
+  if (srcPath && NON_MARKDOWN_EXT_RE.test(srcPath)) return false;
+  if (HELPER_PATH_RE.test(skill.filename)) return false;
+  return true;
 }
 
 export function scoreSkill(skill: SkillMetadata, query: string): number {
-  const terms = tokenize(query);
-  if (terms.length === 0) return 0;
+  const expanded = expandBioQuery(query);
+  if (expanded.primaryTerms.length === 0 && expanded.expandedTerms.length === 0) return 0;
 
   const filename = skill.filename.toLowerCase();
   const name = skill.name.toLowerCase();
@@ -325,23 +336,78 @@ export function scoreSkill(skill: SkillMetadata, query: string): number {
   const content = `${skill.trigger || ''}\n${skill.excerpt}`.toLowerCase();
 
   let score = 0;
-  for (const term of terms) {
+  for (const term of expanded.primaryTerms) {
     if (filename.includes(term)) score += 8;
     if (name.includes(term)) score += 7;
     if (tags.includes(term)) score += 6;
     if (desc.includes(term)) score += 4;
     if (content.includes(term)) score += 2;
   }
+
+  for (const term of expanded.expandedTerms) {
+    if (filename.includes(term)) score += 9;
+    if (name.includes(term)) score += 7;
+    if (tags.includes(term)) score += 5;
+    if (desc.includes(term)) score += 3;
+    if (content.includes(term)) score += 1;
+  }
+
+  for (const slug of expanded.blueprintSlugs) {
+    if (filename.endsWith(`/${slug}`) || filename === slug || filename.includes(`workflows/${slug}`)) {
+      score += 24;
+    }
+  }
+
+  if (score <= 0) return 0;
+
+  // Bulk RNA-seq queries should not be hijacked by small-rna-seq unless miRNA/small-RNA was asked
+  if (!expanded.wantsSmallRna && filename.includes('small-rna-seq/')) {
+    score = Math.round(score * 0.25);
+  }
+  // Single-cell queries should not be hijacked by spatial-transcriptomics unless spatial was asked
+  if (!expanded.wantsSpatial && filename.includes('spatial-transcriptomics/')) {
+    score = Math.round(score * 0.4);
+  }
+
+  // Primary SKILL.md entries rank decisively above auxiliary scripts, usage-guides, and agent manifests
+  const primary = isPrimarySkillEntry(skill);
+  if (primary) {
+    score = Math.round(score * 1.25);
+    if (expanded.wantsWorkflow && filename.startsWith('bioskills/workflows/')) {
+      score += 10;
+    }
+  } else if (!expanded.wantsCodeAsset) {
+    score = Math.max(1, Math.round(score * 0.35));
+  }
+
   if (skill.source === 'imported') score += 1;
   return score;
 }
 
-export function searchSkillIndex(index: SkillIndex, query: string, limit = 5): SkillMetadata[] {
+export function searchSkillIndex(
+  index: SkillIndex,
+  query: string,
+  limit = 5,
+  options?: { excludeFilenames?: string[] },
+): SkillMetadata[] {
+  const excluded = options?.excludeFilenames?.length ? new Set(options.excludeFilenames) : null;
   return index.skills
+    .filter(skill => !excluded || !excluded.has(skill.filename))
     .map(skill => ({ ...skill, score: scoreSkill(skill, query) }))
     .filter(skill => (skill.score || 0) > 0)
     .sort((a, b) => (b.score || 0) - (a.score || 0) || a.filename.localeCompare(b.filename))
     .slice(0, limit);
+}
+
+export function readSkillPage(index: SkillIndex, source: string, filename: string, offset = 0) {
+  const skill = index.skills.find(item => item.source === source && item.filename === filename);
+  if (!skill) throw new Error('未找到此技能，请重新搜索或刷新技能库。');
+  const end = Math.min(offset + 8000, skill.content.length);
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > end) throw new Error('技能阅读位置超出范围。');
+  const next = end < skill.content.length ? end : null;
+  const cachedExcerpt = skill.source === 'cluster' && skill.size > Buffer.byteLength(skill.content);
+  const footer = next !== null ? `继续阅读请传 offset=${next}` : cachedExcerpt ? '已到集群缓存末尾，原文件还有内容。' : '已到正文末尾。';
+  return { filename, source, content: skill.content.slice(offset, end), offset, nextOffset: next, footer };
 }
 
 export function formatSkillSearchResults(results: SkillMetadata[], maxSnippetChars = 3000): string[] {
@@ -386,7 +452,7 @@ export function skillFromContent(
       size,
       isSystem: false,
       source,
-      sourcePath: source === 'cluster' ? `cluster:~/trace_skills/${relativePath}` : relativePath,
+      sourcePath: source === 'cluster' ? `cluster:~/trace_lab_skills/${relativePath}` : relativePath,
       dependsOn: Array.isArray(parsed.data.depends_on) ? parsed.data.depends_on.map(String) : undefined,
       relatedTo: Array.isArray(parsed.data.related_to) ? parsed.data.related_to.map(String) : undefined,
       usedWith: Array.isArray(parsed.data.used_with) ? parsed.data.used_with.map(String) : undefined,

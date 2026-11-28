@@ -29,10 +29,12 @@ interface LoginFormProps {
  loginError: string;
  /** 嵌入模式（添加集群弹窗）：去掉全屏背景与居中容器，避免样式错位 */
  embedded?: boolean;
+ /** 仅添加远程存储目录，不切换计算目标 */
+ storageOnly?: boolean;
  onCancel?: () => void;
 }
 
-export default function LoginForm({ onLogin, isLoggingIn, loginError, embedded = false, onCancel }: LoginFormProps) {
+export default function LoginForm({ onLogin, isLoggingIn, loginError, embedded = false, storageOnly = false, onCancel }: LoginFormProps) {
  const { t } = useI18n();
  const [host, setHost] = useState(isPublicWeb() ? '' : localStorage.getItem("ssh_host") || "");
  const [port, setPort] = useState(isPublicWeb() ? '22' : localStorage.getItem("ssh_port") || "22");
@@ -42,7 +44,7 @@ export default function LoginForm({ onLogin, isLoggingIn, loginError, embedded =
  const [showPassword, setShowPassword] = useState(false);
  const [rememberMe, setRememberMeState] = useState(getRememberMe());
  const [autoTOTP, setAutoTOTP] = useState("");
- const [totpCountdown, setTotpCountdown] = useState(30);
+ const [totpCountdown, setTotpCountdown] = useState(() => 30 - (Math.floor(Date.now() / 1000) % 30));
  const [showSecretEditor, setShowSecretEditor] = useState(false);
  const [totpError, setTotpError] = useState("");
  // 账号档案存在时，TOTP/密码必须等待按账号解密后再填入。
@@ -140,11 +142,14 @@ export default function LoginForm({ onLogin, isLoggingIn, loginError, embedded =
 
  refreshTOTPRef.current = refresh;
  refresh();
- setTotpCountdown(30);
+ const calcRemaining = () => 30 - (Math.floor(Date.now() / 1000) % 30);
+ setTotpCountdown(calcRemaining());
 
  totpIntervalRef.current = setInterval(refresh, 30_000);
  countdownRef.current = setInterval(() => {
- setTotpCountdown(prev => (prev <= 1 ? 30 : prev - 1));
+ const rem = calcRemaining();
+ setTotpCountdown(rem);
+ if (rem === 30) void refresh();
  }, 1_000);
 
  return () => {
@@ -307,7 +312,7 @@ export default function LoginForm({ onLogin, isLoggingIn, loginError, embedded =
  <motion.div
  initial={{ opacity: 0, y: 20 }}
  animate={{ opacity: 1, y: 0 }}
- className={`w-full max-w-md bg-scholar-900 border border-scholar-700/60 rounded-lg shadow-lg overflow-hidden ${embedded ? 'mx-auto' : 'my-auto'}`}
+ className={`w-full max-w-md bg-scholar-900 border border-scholar-700/60 rounded-lg shadow-lg ${embedded ? 'mx-auto' : 'my-auto'}`}
  >
  {/* 添加集群使用紧凑标题；首次登录页保留完整品牌。 */}
  {embedded ? (
@@ -315,11 +320,11 @@ export default function LoginForm({ onLogin, isLoggingIn, loginError, embedded =
  <div className="flex items-center gap-3">
  <span className="flex h-9 w-9 items-center justify-center rounded-md bg-accent/10 text-accent"><TerminalIcon className="h-4.5 w-4.5" /></span>
  <div>
- <h2 className="text-sm font-semibold text-scholar-50">连接计算资源</h2>
- <p className="mt-0.5 text-[10px] text-scholar-500">添加为 AI 的后台计算目标</p>
+ <h2 className="text-sm font-semibold text-scholar-50">{storageOnly ? '连接集群存储' : '连接计算资源'}</h2>
+ <p className="mt-0.5 text-[10px] text-scholar-500">{storageOnly ? '仅挂载远程文件目录，不切换当前计算目标' : '添加为 AI 的后台计算目标'}</p>
  </div>
  </div>
- {onCancel && <button type="button" onClick={onCancel} className="btn-icon" aria-label="关闭计算资源登录"><X className="h-4 w-4" /></button>}
+ {onCancel && <button type="button" onClick={onCancel} className="btn-icon" aria-label={storageOnly ? '关闭集群存储登录' : '关闭计算资源登录'}><X className="h-4 w-4" /></button>}
  </div>
  ) : (
  <div className="pt-9 pb-2 px-8 flex flex-col items-center">
@@ -512,7 +517,7 @@ export default function LoginForm({ onLogin, isLoggingIn, loginError, embedded =
  <button
  type="button"
  onClick={handleConfirmSecret}
- className="flex-1 bg-accent hover:bg-accent-dark text-white text-xs font-medium py-1.5 rounded transition-colors"
+ className="flex-1 bg-accent hover:bg-accent-dark text-[var(--lab-on-primary,#fff)] text-xs font-medium py-1.5 rounded transition-colors"
  >
  {t('Confirm')}
  </button>

@@ -108,7 +108,7 @@ export interface PreflightRunReport {
 
 /** 流程在集群上的家目录（不含 run 层） */
 export function flowHome(slug: string): string {
-  return `~/trace_flows/${slug}`;
+  return `~/trace_lab_flows/${slug}`;
 }
 
 /** 简单字符串 hash（djb2 → 6 位 hex），用于中文名折叠后的去重后缀 */

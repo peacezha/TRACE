@@ -1,10 +1,19 @@
 import type { ReactNode } from 'react';
-import { Activity, Cpu, HardDrive, Plus, Server } from 'lucide-react';
+import { Activity, ArrowUpRight, Cpu, HardDrive, Plus, Server, TerminalSquare } from 'lucide-react';
 import ClusterTabStrip, { type ClusterTabItem } from './ClusterTabStrip';
+import type { AllClusterJobsEntry } from '../hooks/useAllClusterJobs';
+
+export interface RunningTaskBrief {
+  id: string;
+  title: string;
+  status: 'running' | 'waiting' | string;
+  projectName?: string;
+}
 
 interface ClusterConsoleProps {
   /** 集群标签（仅集群，不含本地工作台） */
   tabs: ClusterTabItem[];
+  sidebarManaged?: boolean;
   activeId: string | null;
   onSelectTab: (id: string) => void;
   onReorderTabs: (fromIndex: number, toIndex: number) => void;
@@ -20,11 +29,16 @@ interface ClusterConsoleProps {
   /** 打开算力后台抽屉（资源管理） */
   onOpenBackend: () => void;
   hasCluster: boolean;
+  runningTasks?: RunningTaskBrief[];
+  clusterJobsBySession?: Record<string, AllClusterJobsEntry>;
+  onSelectTask?: (taskId: string) => void;
+  onOpenClusterJobs?: (sessionId: string) => void;
 }
 
-/** 集群控制台：主区整页视图，终端占据主区域，作业面板在右侧可开合 */
+/** 作业监控与终端共用主区，切换视图保留各集群终端会话。 */
 export default function ClusterConsole({
   tabs,
+  sidebarManaged = false,
   activeId,
   onSelectTab,
   onReorderTabs,
@@ -37,12 +51,21 @@ export default function ClusterConsole({
   onOpenFileTransfer,
   onOpenBackend,
   hasCluster,
+  runningTasks = [],
+  clusterJobsBySession,
+  onSelectTask,
+  onOpenClusterJobs,
 }: ClusterConsoleProps) {
+  const clusterSummaries = Object.values(clusterJobsBySession || {});
+  const totalRunningJobs = clusterSummaries.reduce((sum, item) => sum + item.running, 0);
+  const totalPendingJobs = clusterSummaries.reduce((sum, item) => sum + item.pending, 0);
+  const showActiveBanner = runningTasks.length > 0 || clusterSummaries.length > 0;
+
   return (
     <div className="flex h-full flex-col">
       {/* 顶部工具条：集群标签 + 作业/文件传输/资源管理 */}
       <div className="flex h-12 shrink-0 items-center gap-2 border-b border-scholar-700 bg-scholar-950/60 px-3">
-        {hasCluster && (
+        {hasCluster && !sidebarManaged && (
           <ClusterTabStrip
             tabs={tabs}
             activeId={activeId}
@@ -53,20 +76,16 @@ export default function ClusterConsole({
             size="md"
           />
         )}
+        {sidebarManaged && <span className="truncate text-xs text-scholar-300">{hasCluster ? tabs.find(t => t.id === activeId)?.label : '计算资源'}</span>}
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
-          <button
-            type="button"
-            onClick={onToggleJobs}
-            disabled={!hasCluster}
-            aria-pressed={jobsOpen}
-            className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
-              jobsOpen && hasCluster
-                ? 'bg-scholar-800 text-scholar-50'
-                : 'text-scholar-400 hover:bg-scholar-800/60 hover:text-scholar-200'
-            }`}
-          >
-            <Activity className="h-3.5 w-3.5" /> 作业
-          </button>
+          {hasCluster && <div className="monitor-switch" role="group" aria-label="计算视图">
+            <button type="button" aria-pressed={jobsOpen} onClick={() => { if (!jobsOpen) onToggleJobs(); }}>
+              <Activity size={15} />作业监控
+            </button>
+            <button type="button" aria-pressed={!jobsOpen} onClick={() => { if (jobsOpen) onToggleJobs(); }}>
+              <TerminalSquare size={15} />终端
+            </button>
+          </div>}
           <button
             type="button"
             onClick={onOpenFileTransfer}
@@ -85,9 +104,56 @@ export default function ClusterConsole({
         </div>
       </div>
 
-      {/* 主体：终端 + 可选作业面板（relative：窄屏下面板改为遮罩式绝对定位） */}
+      {/* 正在运行的任务与集群作业速览条 */}
+      {showActiveBanner && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-scholar-700/70 bg-scholar-950/40 px-3 py-1.5 text-[11px]">
+          <span className="inline-flex items-center gap-1.5 font-medium text-scholar-200">
+            <Activity className="h-3.5 w-3.5 text-accent" />
+            实时运行概览：
+          </span>
+          {runningTasks.length > 0 ? (
+            runningTasks.slice(0, 4).map(task => (
+              <button
+                key={task.id}
+                type="button"
+                onClick={() => onSelectTask?.(task.id)}
+                className="inline-flex max-w-[200px] items-center gap-1.5 rounded-full border border-accent/35 bg-accent/10 px-2.5 py-0.5 text-[11px] text-scholar-100 hover:bg-accent/20"
+                title={`跳转到任务：${task.title}`}
+              >
+                <span className={`h-1.5 w-1.5 rounded-full ${task.status === 'running' ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`} />
+                <span className="truncate">{task.title || '未命名任务'}</span>
+                <ArrowUpRight className="h-3 w-3 shrink-0 opacity-75" />
+              </button>
+            ))
+          ) : (
+            <span className="text-scholar-400">暂无进行中的分析任务</span>
+          )}
+          {clusterSummaries.length > 0 && (
+            <div className="ml-auto flex flex-wrap items-center gap-1.5">
+              {clusterSummaries.map(cluster => (
+                <button
+                  key={cluster.sessionId}
+                  type="button"
+                  onClick={() => onOpenClusterJobs?.(cluster.sessionId)}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-scholar-700 bg-scholar-900 px-2 py-0.5 text-[10px] text-scholar-200 hover:border-accent/50"
+                >
+                  <span className="font-mono">{cluster.username}@{cluster.host}</span>
+                  <span className="text-emerald-400">运行 {cluster.running}</span>
+                  <span className="text-amber-400">排队 {cluster.pending}</span>
+                </button>
+              ))}
+              {clusterSummaries.length > 1 && (
+                <span className="text-[10px] text-scholar-400">
+                  合计 {totalRunningJobs} 运行 / {totalPendingJobs} 排队
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       <div className="relative flex min-h-0 flex-1">
-        <div className="min-w-0 flex-1">
+        <div className={hasCluster && jobsOpen ? 'hidden' : 'min-w-0 flex-1'}>
           {hasCluster ? terminalContent : (
             <div className="flex h-full flex-col items-center justify-center gap-4 px-6 text-center">
               <div className="flex h-14 w-14 items-center justify-center rounded-lg bg-scholar-800 text-scholar-400">
@@ -100,14 +166,33 @@ export default function ClusterConsole({
               <button type="button" onClick={onAddCluster} className="btn-primary">
                 <Plus className="h-3.5 w-3.5" /> 添加计算资源
               </button>
+              {runningTasks.length > 0 && (
+                <div className="mt-2 w-full max-w-md rounded-xl border border-scholar-700/80 bg-scholar-950/70 p-3 text-left">
+                  <div className="mb-2 text-xs font-medium text-scholar-200">当前本地运行中的任务 ({runningTasks.length})</div>
+                  <div className="space-y-1.5">
+                    {runningTasks.map(task => (
+                      <button
+                        key={task.id}
+                        type="button"
+                        onClick={() => onSelectTask?.(task.id)}
+                        className="flex w-full items-center justify-between rounded-lg border border-scholar-700/60 bg-scholar-900/70 px-2.5 py-1.5 text-xs text-scholar-100 hover:border-accent/50"
+                      >
+                        <span className="truncate">{task.title || '未命名任务'}</span>
+                        <span className="ml-2 shrink-0 text-[10px] text-accent">
+                          {task.status === 'running' ? '进行中' : '等待输入'} →
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
         {jobsOpen && hasCluster && (
-          // 窄屏（max-lg）下面板改为遮罩式浮层，避免固定 340px 把终端压没；宽屏保持并排
-          <aside className="w-[340px] shrink-0 xl:w-[380px] max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:z-30 max-lg:shadow-2xl">
+          <section className="min-h-0 min-w-0 flex-1" aria-label="作业监控">
             {jobsContent}
-          </aside>
+          </section>
         )}
       </div>
     </div>

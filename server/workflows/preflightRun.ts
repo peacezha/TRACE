@@ -215,7 +215,7 @@ export async function runPreflightForConfig(
   }
 
   // ── 4. 逐步渲染脚本，汇总所有未解析占位符（复用正式建运行的同一渲染管线）──
-  const probeRunDir = `~/trace_flows/${workflowSlug(workflow.name)}/03_workspace/runs/preflight-scan`;
+  const probeRunDir = `~/trace_lab_flows/${workflowSlug(workflow.name)}/03_workspace/runs/preflight-scan`;
   workflow.steps.forEach((step, index) => {
     const n = index + 1;
     if (config.skippedSteps.includes(n)) return;

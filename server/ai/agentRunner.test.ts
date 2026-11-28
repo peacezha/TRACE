@@ -5,8 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable, Writable } from 'node:stream';
 
-const { mockStreamText, mockInvokeWebApi, mockSearchWebApis, mockSpawn } = vi.hoisted(() => ({
+const { mockStreamText, mockGenerateText, mockInvokeWebApi, mockSearchWebApis, mockSpawn } = vi.hoisted(() => ({
   mockStreamText: vi.fn(),
+  mockGenerateText: vi.fn(),
   mockInvokeWebApi: vi.fn(),
   mockSearchWebApis: vi.fn(),
   mockSpawn: vi.fn(),
@@ -18,7 +19,7 @@ vi.mock('@ai-sdk/openai', () => ({
 
 vi.mock('@ai-sdk/openai-compatible', () => ({
   createOpenAICompatible: () => ({
-    chatModel: () => 'compatible-model',
+    chatModel: (modelId: string) => ({ modelId }),
   }),
 }));
 
@@ -28,6 +29,7 @@ vi.mock('@ai-sdk/google', () => ({
 
 vi.mock('ai', () => ({
   streamText: mockStreamText,
+  generateText: mockGenerateText,
   tool: (definition: any) => definition,
   stepCountIs: () => () => false,
   zodSchema: (schema: any) => schema,
@@ -55,8 +57,10 @@ import {
   buildWorkflowExecutorPrompt,
   buildWorkflowInspectorPrompt,
   extractUserAuthorizedPaths,
+  needsAnswerPolish,
   normalizeAgentRuntimeConfig,
   planNeedsReview,
+  polishFinalAnswer,
   runAgent,
   selectCurrentWorkflowRunStep,
   workflowRuntimeConfig,
@@ -83,6 +87,18 @@ beforeEach(() => {
   mockStreamText.mockReset();
   mockSpawn.mockReset();
   mockSpawn.mockImplementation(() => makeFakeChild('', '', 0));
+});
+
+describe('provider/model 匹配校验（buildModel）', () => {
+  it('deepseek 通道传 kimi 模型名时改用 deepseek 默认模型而不是原样发出', async () => {
+    const { buildModel } = await import('./agentRunner');
+    expect(buildModel({ provider: 'deepseek', model: 'kimi-k3.1-pro', apiKey: 'k' }).modelId).toBe('deepseek-v4-pro');
+  });
+
+  it('匹配的模型名不受影响', async () => {
+    const { buildModel } = await import('./agentRunner');
+    expect(buildModel({ provider: 'deepseek', model: 'deepseek-flash', apiKey: 'k' }).modelId).toBe('deepseek-flash');
+  });
 });
 
 describe('agent runtime limits', () => {
@@ -157,7 +173,7 @@ describe('lightweight workflow execution mode', () => {
   const config = normalizeAgentRuntimeConfig({});
   const workflowRun = {
     workflowId: 'wf-1', runId: 'run-1',
-    runDir: '/home/u/trace_flows/w/03_workspace/runs/run-1',
+    runDir: '/home/u/trace_lab_flows/w/03_workspace/runs/run-1',
     policy: 'isolated-run-v1' as const,
   };
 
@@ -409,6 +425,24 @@ describe('runAgent ask_user handling', () => {
     expect(onDone.mock.calls[0][0]).not.toContain('继续分析');
   });
 
+  it('offers model-provided decisions together and waits for the user', async () => {
+    const questions = [
+      { header: '格式', question: '导出哪个格式？', options: [{ label: 'CSV', description: '便于在表格中筛选', recommended: true }] },
+      { question: '标题是什么？', options: [] },
+    ];
+    mockStreamText.mockImplementation((config: any) => ({
+      fullStream: (async function* () { await config.tools.ask_user.execute({ context: '已整理好记录。', questions }); })(),
+    }));
+    const onAsk = vi.fn(), onDone = vi.fn();
+    await runAgent({ sid: 'group-test', run: vi.fn(), profile: { provider: 'deepseek', model: 'deepseek-chat', apiKey: 'test' } },
+      { onText: vi.fn(), onReason: vi.fn(), onToolCall: vi.fn(), onToolResult: vi.fn(), onStep: vi.fn(), onAsk, onDone, onErr: vi.fn(), sig: () => undefined },
+      [{ role: 'user', content: '整理成一份报告' }]);
+    expect(onAsk).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('已整理好记录。'), [], [
+      { ...questions[0], id: '1' }, { ...questions[1], id: '2' },
+    ]);
+    expect(onDone).toHaveBeenCalledExactlyOnceWith('__ASK__');
+  });
+
   it('finishes the turn as an ask when ask_user is called without provider aborting the stream', async () => {
     mockStreamText.mockImplementation((options: any) => ({
       fullStream: (async function* () {
@@ -571,7 +605,7 @@ describe('runAgent ask_user handling', () => {
   });
 
   it('binds a formal workflow to its RUN directory and blocks state-changing unauthorized scans without a duplicate plan', async () => {
-    const runDir = '/public/home/u/trace_flows/rna/03_workspace/runs/run-1';
+    const runDir = '/public/home/u/trace_lab_flows/rna/03_workspace/runs/run-1';
     let authoritativeRun: any = {
       runId: 'run-1', workflowId: 'wf-rna', workflowName: 'RNA', workflowVersion: 1,
       runDir, workspacePolicy: 'isolated-run-v1', status: 'running', startedAt: 1,
@@ -633,7 +667,7 @@ describe('runAgent ask_user handling', () => {
   });
 
   it('answers a workflow status question once with read-only tools and cannot ask, submit, or update', async () => {
-    const runDir = '/public/home/u/trace_flows/rna/03_workspace/runs/run-inspect';
+    const runDir = '/public/home/u/trace_lab_flows/rna/03_workspace/runs/run-inspect';
     const authoritativeRun = {
       runId: 'run-inspect', workflowId: 'wf-rna', workflowName: 'RNA', workflowVersion: 1,
       runDir, workspacePolicy: 'isolated-run-v1', status: 'waiting_jobs', startedAt: 1,
@@ -687,7 +721,7 @@ describe('runAgent ask_user handling', () => {
   });
 
   it('detaches the conversation instead of erroring forever when RUN/run.json is gone on the cluster', async () => {
-    const runDir = '/public/home/u/trace_flows/atac/03_workspace/runs/run-deleted';
+    const runDir = '/public/home/u/trace_lab_flows/atac/03_workspace/runs/run-deleted';
     const clusterRun = vi.fn(async (_sid: string, command: string) => {
       if (command.startsWith(`cat '${runDir}/run.json'`)) {
         throw new Error(`cat: ${runDir}/run.json: No such file or directory`);
@@ -720,7 +754,7 @@ describe('runAgent ask_user handling', () => {
   });
 
   it('keeps a formal workflow in the same request when the model tries to finish early', async () => {
-    const runDir = '/public/home/u/trace_flows/troubleshoot/03_workspace/runs/run-early';
+    const runDir = '/public/home/u/trace_lab_flows/troubleshoot/03_workspace/runs/run-early';
     let authoritativeRun: any = {
       runId: 'run-early', workflowId: 'wf-troubleshoot', workflowName: '排查', workflowVersion: 1,
       runDir, workspacePolicy: 'isolated-run-v1', status: 'running', startedAt: 1,
@@ -848,6 +882,36 @@ describe('runAgent ask_user handling', () => {
     expect(planStatuses).toContain('waiting');
     expect(dones).toEqual([expect.stringContaining('已交给后台监控')]);
     expect(dones[0]).not.toContain('不应继续循环查询');
+  });
+
+  it('does not stop a diagnostic command merely because its heading mentions bsub', async () => {
+    mockStreamText.mockImplementation((options: any) => ({ fullStream: (async function* () {
+      await options.tools.run_command.execute({ command: 'echo "=== is there a bsub wrapper? ==="; ls code/step-03*.lsf; head -5 code/step-03.sh' });
+      yield {type:'text-delta',text:'已核实：当前步骤脚本存在，尚未执行提交。'};
+    })() }));
+    const guard={prepare:vi.fn(),markUnknown:vi.fn(),complete:vi.fn()} as any;
+    const run=vi.fn(async()=> 'step-03.R18.lsf\nstep-03.R24.lsf\n#!/usr/bin/env bash');
+    const onDone=vi.fn();
+    await runAgent({sid:'diagnostic-heading',run,jobSubmissionGuard:guard,profile:{provider:'deepseek',model:'test',apiKey:'test'}},
+      {onText:vi.fn(),onReason:vi.fn(),onToolCall:vi.fn(),onToolResult:vi.fn(),onStep:vi.fn(),onAsk:vi.fn(),onErr:vi.fn(),onDone,sig:()=>undefined},
+      [{role:'user',content:'只读检查当前步骤脚本'}]);
+    expect(run).toHaveBeenCalledOnce();expect(guard.prepare).not.toHaveBeenCalled();expect(guard.markUnknown).not.toHaveBeenCalled();
+    expect(onDone).toHaveBeenCalledWith('已核实：当前步骤脚本存在，尚未执行提交。');
+  });
+
+  it('gives an actionable submission pause without dumping tool output or internal tags', async () => {
+    mockStreamText.mockImplementation((options: any) => ({fullStream:(async function* () {
+      await options.tools.set_plan.execute({goal:'提交测试作业',steps:[{title:'提交',verification:'核实作业号'}]});
+      await options.tools.update_plan_step.execute({id:'1',status:'running'});
+      await options.tools.run_command.execute({command:'bsub -q normal "sleep 30"'});
+    })()}));
+    const onDone=vi.fn();const guard={prepare:vi.fn(async()=>({kind:'execute',claim:{key:'k',claimId:'c'}})),markUnknown:vi.fn()} as any;
+    await runAgent({sid:'missing-receipt',run:vi.fn(async()=> 'RAW_DIRECTORY_DUMP_WITHOUT_RECEIPT'),jobSubmissionGuard:guard,profile:{provider:'deepseek',model:'test',apiKey:'test'}},
+      {onText:vi.fn(),onReason:vi.fn(),onToolCall:vi.fn(),onToolResult:vi.fn(),onStep:vi.fn(),onAsk:vi.fn(),onErr:vi.fn(),onDone,sig:()=>undefined},
+      [{role:'user',content:'提交此测试作业'}]);
+    expect(guard.markUnknown).toHaveBeenCalledOnce();
+    expect(onDone).toHaveBeenCalledWith(expect.stringContaining('核查这次提交并恢复监控'));
+    expect(onDone.mock.calls[0][0]).not.toContain('RAW_DIRECTORY_DUMP');expect(onDone.mock.calls[0][0]).not.toContain('[SUBMISSION_UNKNOWN]');
   });
 
   it('does not treat an LSF not-found query as a newly submitted job', async () => {
@@ -1086,7 +1150,7 @@ describe('runAgent ask_user handling', () => {
 });
 
 describe('formal workflow command budget', () => {
-  const runDir = '/public/home/u/trace_flows/rna/03_workspace/runs/run-budget';
+  const runDir = '/public/home/u/trace_lab_flows/rna/03_workspace/runs/run-budget';
 
   function setup(
     rounds: (round: number, options: any) => AsyncGenerator<unknown, void, unknown>,
@@ -1262,7 +1326,7 @@ describe('formal workflow command budget', () => {
 describe('formal workflow environment repair turn (blocked_env at turn start)', () => {
   // v0.4.25 根因回归：run 以 blocked_env 进入本轮时，停止门不得把“仍是 blocked_env”
   // 当结束信号（修复要多轮），只有 Agent 重新断言 blocked_env 或翻回 running 才收尾。
-  const runDir = '/public/home/u/trace_flows/chip/03_workspace/runs/run-repair';
+  const runDir = '/public/home/u/trace_lab_flows/chip/03_workspace/runs/run-repair';
 
   function setup(rounds: (round: number, options: any) => AsyncGenerator<unknown, void, unknown>) {
     let authoritativeRun: any = {
@@ -1360,7 +1424,7 @@ describe('formal workflow environment repair turn (blocked_env at turn start)', 
 describe('waiting_jobs reconcile on turn start (v0.4.30)', () => {
   // 监控器错过作业终态时 run 永远卡在 waiting_jobs（用户问什么都只收到罐头回复）。
   // 每轮对话开始必须先向调度器核实真实状态，全部终态就翻回 running 继续执行。
-  const runDir = '/public/home/u/trace_flows/dap/03_workspace/runs/run-stuck';
+  const runDir = '/public/home/u/trace_lab_flows/dap/03_workspace/runs/run-stuck';
 
   function setup(
     bjobsAnswer: string,
@@ -1452,7 +1516,7 @@ describe('waiting_jobs reconcile on turn start (v0.4.30)', () => {
 describe('failed run recovery turn (v0.4.34)', () => {
   // run 判 failed 后停止门把它当永久终态：用户说「继续」也只收到罐头句。
   // 修复：failed + 存活作业 → 翻回 waiting_jobs；failed + 全终态 → 恢复轮可多轮续跑。
-  const runDir = '/public/home/u/trace_flows/dap/03_workspace/runs/run-failed';
+  const runDir = '/public/home/u/trace_lab_flows/dap/03_workspace/runs/run-failed';
 
   function setup(
     bjobsAnswer: string,
@@ -1912,8 +1976,8 @@ describe('ported dsh tools (cluster_fs / wheatomics_query / github_mirror_scout)
   });
 
   it('cluster_fs push uploads a workspace file and refuses paths outside the workspaces', async () => {
-    const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'trace-agent-fs-')));
-    const outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'trace-agent-fs-out-')));
+    const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'trace_lab-agent-fs-')));
+    const outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'trace_lab-agent-fs-out-')));
     try {
       fs.writeFileSync(path.join(tmp, 'in.txt'), 'LOCAL');
       fs.writeFileSync(path.join(outside, 'evil.txt'), 'NOPE');
@@ -1943,7 +2007,7 @@ describe('ported dsh tools (cluster_fs / wheatomics_query / github_mirror_scout)
   });
 
   it('cluster_fs pull refuses to overwrite an existing local file unless overwrite=true', async () => {
-    const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'trace-agent-fs-')));
+    const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'trace_lab-agent-fs-')));
     try {
       fs.writeFileSync(path.join(tmp, 'out.txt'), 'OLD');
       const { sftp } = makeFakeSftp();
@@ -1988,7 +2052,7 @@ describe('ported dsh tools (cluster_fs / wheatomics_query / github_mirror_scout)
   });
 
   it('wheatomics_query reports honestly when the bundled script is missing', async () => {
-    const empty = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'trace-agent-noskills-')));
+    const empty = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'trace_lab-agent-noskills-')));
     try {
       const { sftp } = makeFakeSftp();
       const ctx = clusterCtx(sftp, { skillsDir: empty, userSkillsDir: empty, lsfSkillDir: empty });
@@ -2026,7 +2090,7 @@ describe('local mode (no cluster session)', () => {
   let tmpWorkspace = '';
 
   beforeEach(() => {
-    tmpWorkspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'trace-agent-local-')));
+    tmpWorkspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'trace_lab-agent-local-')));
   });
 
   afterEach(() => {
@@ -2069,12 +2133,19 @@ describe('local mode (no cluster session)', () => {
 
     expect(Object.keys(capturedTools).sort()).toEqual([
       'ask_user',
+      'call_mcp_tool',
       'call_web_api',
       'list_local_files',
       'read_local_file',
+      'read_skill',
+      'read_web_page',
       'reset_plan',
       'run_local_command',
+      'save_skill',
+      'search_mcp_tools',
+      'search_public_resources',
       'search_skills',
+      'search_web',
       'search_web_apis',
       'set_plan',
       'update_plan_step',
@@ -2083,12 +2154,41 @@ describe('local mode (no cluster session)', () => {
     // 集群工具一律不可用
     expect(capturedTools.run_command).toBeUndefined();
     expect(capturedTools.get_workflow_run).toBeUndefined();
-    expect(capturedTools.save_skill).toBeUndefined();
     // 系统提示含本地工作区约束段与真实工作区路径
     expect(capturedSystem).toContain('LOCAL MODE');
     expect(capturedSystem).toContain(tmpWorkspace);
     expect(capturedSystem).toContain('已配置工作区根目录');
     expect(capturedSystem).toContain('write_local_file');
+  });
+
+  it('reads a selected skill into the actual conversation and can search, save and reuse a new skill', async () => {
+    const builtins = path.join(tmpWorkspace, 'lib');
+    const personal = path.join(tmpWorkspace, 'personal');
+    fs.mkdirSync(path.join(builtins, 'example'), { recursive: true });
+    fs.mkdirSync(personal);
+    fs.writeFileSync(path.join(builtins, 'example', 'SKILL.md'), '# Sorting\n' + 'x'.repeat(8100) + ' final check');
+    const confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    let captured: any;
+    mockStreamText.mockImplementation((options: any) => {
+      captured = options;
+      return { fullStream: (async function* () {})() };
+    });
+    await runAgent({ ...localCtx(undefined, confirm), skillsDir: builtins, userSkillsDir: personal, lsfSkillDir: builtins, donauSkillDir: builtins } as any,
+      localCbs([]) as any, [{ role: 'user', content: '参考技能「system:example」\n帮我整理这次的统计方法' }]);
+    expect(captured.messages.some((msg: any) => msg.content.includes('[REFERENCE ONLY] system:example'))).toBe(true);
+    const t = captured.tools;
+    expect(await t.search_skills.execute({ query: 'Sorting' })).toContain('filename=example');
+    expect(await t.read_skill.execute({ source: 'system', filename: 'example', offset: 8000 })).toContain('final check');
+    expect(await t.read_skill.execute({ source: 'user', filename: 'example' })).toContain('未找到');
+    const newSkill = { filename: '排序检查', content: '# 排序检查\nUse stable sorting and verify order.' };
+    expect(await t.save_skill.execute(newSkill)).toContain('not authorized');
+    expect(await t.search_skills.execute({ query: '排序检查' })).toContain('No skills');
+    const saved = await t.save_skill.execute(newSkill);
+    expect(saved).toContain('已保存技能 user:');
+    const filename = saved.split('user:')[1];
+    expect(await t.search_skills.execute({ query: '排序检查' })).toContain(filename);
+    expect(await t.read_skill.execute({ source: 'user', filename })).toContain('verify order');
+    expect(confirm.mock.calls[1][0]).toContain(newSkill.content);
   });
 
   it('write_local_file creates a new file, then refuses to overwrite it', async () => {
@@ -2109,7 +2209,7 @@ describe('local mode (no cluster session)', () => {
   });
 
   it('full access can select another configured root, overwrite files, and clean task outputs without prompting', async () => {
-    const secondWorkspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'trace-agent-local-second-')));
+    const secondWorkspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'trace_lab-agent-local-second-')));
     const confirmCommand = vi.fn();
     fs.writeFileSync(path.join(secondWorkspace, 'result.txt'), 'old');
     fs.writeFileSync(path.join(secondWorkspace, 'cleanup.txt'), 'remove me');
@@ -2248,6 +2348,51 @@ describe('plan review gate', () => {
     { title: '生成并提交 bsub 作业', verification: '调度器返回 Job ID' },
     { title: '核实输出文件', verification: '结果文件存在且非空' },
   ];
+
+  it('gates local execution before and during review and uses the final edited brief', async () => {
+    const steps = [{ title: '统计行数', verification: '核对汇总表行数' }];
+    const brief = { summary: '汇总季度表', deliverables: ['summary.tsv'], assumptions: [], compute: '本地计算，耗时待估' };
+    const edited = { ...brief, compute: '单核本地执行' };
+    let approve!: () => void;
+    const reviewPlan = vi.fn(() => new Promise(resolve => {
+      approve = () => resolve({ action: 'edit', reason: 'edited', steps, brief: edited });
+    }));
+    const results: string[] = [];
+    mockStreamText.mockImplementation((options: any) => ({
+      fullStream: (async function* () {
+        results.push(await options.tools.write_local_file.execute({ path: 'data.txt', content: 'x' }));
+        results.push(await options.tools.set_plan.execute({ goal: '季度报告', steps }));
+        const reviewed = options.tools.set_plan.execute({ goal: '季度报告', brief, steps });
+        results.push(await options.tools.run_local_command.execute({ command: 'dummy' }));
+        approve();
+        results.push(await reviewed);
+        await options.tools.update_plan_step.execute({ id: '1', status: 'running' });
+        await options.tools.update_plan_step.execute({ id: '1', status: 'done', summary: 'test' });
+        yield { type: 'text-delta', text: '完成' };
+      })(),
+    }));
+    const collected = { plans: [] as any[], dones: [] as string[], toolResults: [] as string[] };
+    await runAgent({ ...reviewCtx(reviewPlan), localOnly: true } as any, reviewCbs(collected) as any,
+      [{ role: 'user', content: '完整分析这些季度数据' }]);
+    expect(results[0]).toContain('set_plan first');
+    expect(results[1]).toContain('Complete the structured brief');
+    expect(results[2]).toContain('not been approved');
+    expect(results[3]).toContain(edited.compute);
+    expect(reviewPlan).toHaveBeenCalledTimes(1);
+    expect(collected.plans.map(p => p.reviewStatus)).toEqual(['pending', 'edited']);
+    expect(collected.plans[0].createdAt).toBe(collected.plans[1].createdAt);
+  });
+
+  it('asks for approval again when reopening an expired plan, before invoking the model', async () => {
+    const reviewPlan = vi.fn(async () => ({ action: 'cancel', reason: 'cancelled' }));
+    const collected = { plans: [] as any[], dones: [] as string[], toolResults: [] as string[] };
+    await runAgent({ ...reviewCtx(reviewPlan), resumePlan: {
+      goal: '汇总', steps: [{ id: '1', title: '整理', verification: '核对', status: 'pending' }], reviewStatus: 'expired',
+    } } as any, reviewCbs(collected) as any, [{ role: 'user', content: '继续' }]);
+    expect(reviewPlan).toHaveBeenCalledTimes(1);
+    expect(mockStreamText).not.toHaveBeenCalled();
+    expect(collected.plans.at(-1)?.status).toBe('cancelled');
+  });
 
   it('approve continues with the original plan', async () => {
     mockStreamText.mockImplementation((options: any) => ({
@@ -2433,5 +2578,132 @@ describe('steering injection', () => {
       { onText: vi.fn(), onReason: vi.fn(), onToolCall: vi.fn(), onToolResult: vi.fn(), onStep: vi.fn(), onAsk: vi.fn(), onDone: vi.fn(), onErr: vi.fn(), sig: () => undefined } as any,
       [{ role: 'user', content: 'x' }],
     );
+  });
+});
+
+describe('answer polish layer（回答汇总排版）', () => {
+  it('needsAnswerPolish: 短文本与无独白痕迹的长文本不打磨', () => {
+    expect(needsAnswerPolish('')).toBe(false);
+    expect(needsAnswerPolish('已完成。结果在 /data/out.csv')).toBe(false);
+    const clean = '结果：比对率 92.3%。'.repeat(60); // >500 字但无独白标记
+    expect(needsAnswerPolish(clean)).toBe(false);
+  });
+
+  it('needsAnswerPolish: 长文本且自言自语痕迹 ≥2 处才打磨', () => {
+    const monologue = `当前未解决阻碍：① 映射还需约 2.5–3 h。${'过程描述。'.repeat(150)}趁等待，我先把后续脚本准备好。我会立刻读输出再继续。`;
+    expect(needsAnswerPolish(monologue)).toBe(true);
+    const oneMark = `我先查一次状态。${'过程描述。'.repeat(80)}`;
+    expect(needsAnswerPolish(oneMark)).toBe(false);
+  });
+
+  it('polishFinalAnswer: 模型失败时回退原文，绝不吞掉真实回答', async () => {
+    mockGenerateText.mockRejectedValueOnce(new Error('provider down'));
+    const raw = `当前未解决阻碍：① 映射 46%。${'证据若干。'.repeat(150)}趁等待我先准备脚本。我会立刻继续。`;
+    const out = await polishFinalAnswer('any-model', raw, 'zh-CN');
+    expect(out).toBe(raw.trim());
+  });
+
+  it('polishFinalAnswer: 触发打磨时用改写结果，且保留真实数据', async () => {
+    const polished = '结果：映射完成 46%（2.30M/5M reads），预计 2.5–3 h 后完成。\n\n需要你决定：是否扩到 36 核。';
+    mockGenerateText.mockResolvedValueOnce({ text: polished } as never);
+    const raw = `当前未解决阻碍：① 映射还需约 2.5–3 h。${'过程描述。'.repeat(150)}趁等待，我先准备脚本。我会立刻继续。`;
+    const out = await polishFinalAnswer('any-model', raw, 'zh-CN');
+    expect(mockGenerateText).toHaveBeenCalled();
+    expect(out).toBe(polished);
+  });
+
+  it('polishFinalAnswer: 短文本不调用模型', async () => {
+    const before = mockGenerateText.mock.calls.length;
+    const out = await polishFinalAnswer('any-model', '已完成。', 'zh-CN');
+    expect(out).toBe('已完成。');
+    expect(mockGenerateText.mock.calls.length).toBe(before);
+  });
+
+  it('runtimeConfig: answerPolish 默认 auto，off 原样保留', () => {
+    expect(normalizeAgentRuntimeConfig({}).answerPolish).toBe('auto');
+    expect(normalizeAgentRuntimeConfig({ answerPolish: 'off' }).answerPolish).toBe('off');
+    expect(normalizeAgentRuntimeConfig({ answerPolish: 'bogus' }).answerPolish).toBe('auto');
+  });
+});
+
+describe('waiting-plan turn end (v0.5.22)', () => {
+  it('ends after one report when every unfinished plan step is waiting on background jobs', async () => {
+    mockStreamText.mockImplementation((options: any) => ({
+      fullStream: (async function* () {
+        // 复刻用户实测场景：步骤2 等作业（waiting），步骤3/4 是被它阻塞的下游（pending）
+        await options.tools.set_plan.execute({
+          goal: '提交作业并验证结果',
+          steps: [
+            { title: '提交作业', verification: '拿到作业号' },
+            { title: '等待作业终态', verification: '作业到 DONE/EXIT' },
+            { title: '验证产物', verification: '读取输出文件' },
+            { title: '汇总报告', verification: '给出统计表' },
+          ],
+        });
+        await options.tools.update_plan_step.execute({ id: '1', status: 'running' });
+        await options.tools.update_plan_step.execute({ id: '1', status: 'done', summary: '作业 12345 已提交' });
+        await options.tools.update_plan_step.execute({ id: '2', status: 'running' });
+        await options.tools.update_plan_step.execute({ id: '2', status: 'waiting', summary: '等作业 12345 到终态' });
+        yield { type: 'text-delta', text: '作业 12345 已提交，到终态后后台监控会自动唤醒我继续。' };
+      })(),
+    }));
+    const dones: string[] = [];
+    await runAgent(
+      {
+        sid: 'session-waiting',
+        run: vi.fn().mockResolvedValue(''),
+        profile: { provider: 'deepseek', model: 'deepseek-chat', apiKey: 'test-key' },
+      },
+      {
+        onText: vi.fn(), onReason: vi.fn(), onToolCall: vi.fn(), onToolResult: vi.fn(),
+        onStep: vi.fn(), onAsk: vi.fn(), onErr: vi.fn(),
+        onDone: text => dones.push(text), sig: () => undefined,
+      },
+      [{ role: 'user', content: '提交作业并验证' }],
+    );
+    // 关键回归：全部 waiting 时一轮就结束，不再强制续跑两轮、给三遍结论
+    expect(mockStreamText).toHaveBeenCalledTimes(1);
+    expect(dones).toHaveLength(1);
+    expect(dones[0]).toContain('12345');
+    expect(dones[0]).not.toContain('安全上限');
+  });
+
+  it('still continues when a plan step is pending (not waiting)', async () => {
+    mockStreamText.mockImplementation((options: any) => ({
+      fullStream: (async function* () {
+        const tools = options.tools;
+        if (!options.messages.some((m: any) => typeof m.content === 'string' && m.content.includes('服务端计划推进校验'))) {
+          await tools.set_plan.execute({ goal: '两件小事', steps: [
+            { title: '读个文件', verification: '看到内容' },
+            { title: '再读一个', verification: '看到内容' },
+          ] });
+          await tools.update_plan_step.execute({ id: '1', status: 'running' });
+          await tools.update_plan_step.execute({ id: '1', status: 'done', summary: '读完' });
+          yield { type: 'text-delta', text: '第一步完成了。' };
+          return;
+        }
+        await tools.update_plan_step.execute({ id: '2', status: 'running' });
+        await tools.update_plan_step.execute({ id: '2', status: 'done', summary: '读完' });
+        yield { type: 'text-delta', text: '全部完成。' };
+      })(),
+    }));
+    const dones: string[] = [];
+    await runAgent(
+      {
+        sid: 'session-pending',
+        run: vi.fn().mockResolvedValue(''),
+        profile: { provider: 'deepseek', model: 'deepseek-chat', apiKey: 'test-key' },
+      },
+      {
+        onText: vi.fn(), onReason: vi.fn(), onToolCall: vi.fn(), onToolResult: vi.fn(),
+        onStep: vi.fn(), onAsk: vi.fn(), onErr: vi.fn(),
+        onDone: text => dones.push(text), sig: () => undefined,
+      },
+      [{ role: 'user', content: '做两件小事' }],
+    );
+    // 初始轮 + 续跑轮 +（续跑后的最终归纳轮）；关键是 pending 步骤确实触发了续跑
+    expect(mockStreamText.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(mockStreamText.mock.calls[1][0].messages.at(-1).content).toContain('服务端计划推进校验');
+    expect(dones.at(-1)).toContain('全部完成');
   });
 });

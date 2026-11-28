@@ -1,107 +1,94 @@
-<p align="right">
-  <a href="./README.md"><img src="https://img.shields.io/badge/语言-简体中文-0969da" alt="简体中文"></a>
-  <a href="./README.en.md"><img src="https://img.shields.io/badge/Language-English-lightgrey" alt="English"></a>
-</p>
+# TRACE Lab 1.7.0
 
-<div align="center">
+参考 Biomni Lab 项目/任务工作台重新设计的独立桌面产品。原 TRACE v0.5.40 源码与已安装软件不受影响。
 
-# TRACE
+1.6.1 修复了 SSH 认证通过后，登录节点读取主目录较慢会导致桌面后台退出的问题。
 
-**有人监督的 HPC 与生物信息科研辅助工作台**
+1.7.0 改进了对话表格的主题配色，固定左栏导航，在计算主区提供可切换的作业、进程和完成记录。
 
-将 AI Agent、集群作业、文件传输与可复用分析流程集中在同一个工作台。
+技能库新增“科研绘图”入口，内置 Scientific Agent Skills 的 scientific-visualization、Matplotlib 与 Seaborn 模块。可在当前对话选用，也可直接描述图形需求。执行绘图的本地或集群环境需要对应的 Python 库。[上游绘图模块](https://github.com/K-Dense-AI/scientific-agent-skills/tree/ec59a29a03d5c40f73ab40878df04860bc00e876/skills/scientific-visualization)
 
-[![Version](https://img.shields.io/badge/version-v0.5.18-0969da)](https://github.com/peacezha/TRACE/releases/tag/v0.5.18)
-[![Platforms](https://img.shields.io/badge/Windows%20%C2%B7%20macOS%20%C2%B7%20Linux%20%C2%B7%20Web-supported-2ea44f)](https://github.com/peacezha/TRACE/releases/tag/v0.5.18)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Tests](https://github.com/peacezha/TRACE/actions/workflows/package-windows.yml/badge.svg)](https://github.com/peacezha/TRACE/actions/workflows/package-windows.yml)
+## 使用
 
-**Windows 和 macOS 均提供直接安装的桌面软件，无需配置开发环境。**
+运行 `release-lab-1.7.0/TRACE Lab-Setup-1.7.0-x64.exe` 安装。也可运行 `release-lab-1.7.0/win-unpacked/TRACE Lab.exe`。
+TRACE Lab 同系列版本使用独立的 Lab 数据目录。从原 TRACE 首次进入 Lab 时需要单独配置 AI 服务和集群账号。
 
-[![Windows Installer](https://img.shields.io/badge/Windows_直装版-下载-0078D4?logo=windows&logoColor=white)](https://github.com/peacezha/TRACE/releases/download/v0.5.18/TRACE-Setup-0.5.18-x64.exe)
-[![macOS Installer](https://img.shields.io/badge/macOS_直装版-下载-24292F?logo=apple&logoColor=white)](https://github.com/peacezha/TRACE/releases/tag/v0.5.18#桌面直装版推荐)
+## 功能对应
 
-**[全部下载](https://github.com/peacezha/TRACE/releases/tag/v0.5.18)** · [功能介绍](#功能介绍) · [快速开始](#快速开始) · [部署文档](#开发与文档)
+| [Biomni 任务页](https://biomni.phylo.bio/projects/proj_97162143e3/tasks/sess_c90859a20f30) | TRACE Lab 1.7.0 |
+| --- | --- |
+| 项目与任务总览 | 新建和重命名项目，按名称、状态筛选任务 |
+| 对话工作台 | 模型配置、附件、执行轨迹与富内容渲染。断开计算集群后仍可打开本地保存的任务对话 |
+| 大任务计划 | AI 先提出任务概述、可验证步骤、交付物、假设与算力预估。可在对话中修改并批准或取消；待办面板同步显示执行进度。 |
+| 从对话新建任务 | 在指定回复处派生新的任务和对话。侧边设置可派生整项任务，包括笔记和待办 |
+| 待办 | 显示智能体实际计划和步骤状态，也可以添加手动待办 |
+| 结果 | 按当前任务或整个项目查看对话中引用的文件，支持搜索、排序、预览、下载和定位集群目录 |
+| 文件存储 | 双窗格选择本地与连接的集群，支持上传、下载、集群互传、目录比较和传输队列 |
+| 计算 | 已连接集群的作业面板、后台进程、日志和终端 |
+| 笔记 | 按任务保存，提供 Markdown 编辑和预览 |
+| 布局 | 全部面板、专注对话、对话与结果。支持折叠与浅色/深色主题 |
+| 技能、流程 | 搜索技能、展开正文并添加到当前对话。流程库可配置和执行流程 |
+| 分享 | 本地导出任务 JSON |
 
-</div>
+Biomni 的托管云盘、按需云机器、公开回放链接与团队协作依赖平台服务。当前 Lab 使用本地与 SSH 集群资源，任务记录可本地导出。
 
-<p align="center">
-  <img src="docs/figures/preset_and_custom_workflows_en.png" alt="TRACE 预置流程与自定义流程工作台" width="960">
-</p>
+## 对话里的建议选项
 
-## 桌面直装版（推荐）
+AI 需要确认几个相关选择时，会在对话中列出问题、选项和说明。可以点选建议、填写其他答案，或展开“补充说明”。每道题都答完后点击“提交回答”，AI 会收到与各题对应的选择并继续任务。“稍后回答”会在当前对话保持打开期间保留草稿。“先解释选项”可以单独请求解释。
 
-下载后按常规桌面软件方式安装或打开，**无需另装 Node.js，也无需先配置 Git、npm 等开发环境**。
+## 联网查证与技能复用
 
-| 系统 | 适用设备 | 直接下载 |
-| --- | --- | --- |
-| Windows 10/11 x64 | 普通 Windows 电脑，安装包为 `.exe` | [下载 Windows 安装程序](https://github.com/peacezha/TRACE/releases/download/v0.5.18/TRACE-Setup-0.5.18-x64.exe) |
-| macOS Apple silicon | M1、M2、M3、M4 等 ARM 芯片 Mac，安装包为 `.dmg` | [下载 Apple silicon 版](https://github.com/peacezha/TRACE/releases/download/v0.5.18/TRACE-0.5.18-mac-arm64.dmg) |
-| macOS Intel | Intel 芯片 Mac，安装包为 `.dmg` | [下载 Intel 版](https://github.com/peacezha/TRACE/releases/download/v0.5.18/TRACE-0.5.18-mac-x64.dmg) |
+在本地或集群的默认 AI 对话中，可以让 AI 查论文、打开官方网页并列出依据。Crossref 支持按 DOI 核对作者与年份，Europe PMC 可提供摘要摘录和开放全文入口。长网页可继续向后阅读。技能库中展开技能，点击“用于当前对话”，再输入想完成的任务。AI 也可以按任务搜索技能并读取具体步骤。要跨对话复用已验证的方法，可以说“把这次的方法保存为技能”，确认保存后即可在技能库查找。
 
-macOS 包**未经 Apple Developer ID 签名和公证**，首次打开需按系统提示确认，当前通过 Releases 手动更新。安装与部署说明见 [macOS / 私有网页指南](docs/MAC_WEB_DEPLOYMENT.md)。
+## 文件传输
 
-## 网页部署版
+1. 在侧边打开“文件存储”。“连接集群存储”可添加文件端点，任务继续使用原先选定的算力。
+2. 在左、右窗格分别打开目录。选中文件后用“发送至右侧”或“发送至左侧”入队。
+3. 只需补齐缺少的文件时，打开“比较目录”，选择方向，确认文件后加入传输队列。比较使用当前目录一级的普通文件。遇到同名目标时保留已有文件。
+4. 在队列中查看传输状态、暂停和继续，或使用“重试失败项”。新版上传与下载在应用重启后可通过同一集群账号恢复队列。集群间互传目前依赖两端会话。
 
-| 版本 | 适用场景 | 下载 |
-| --- | --- | --- |
-| 私有网页 | Linux x64，Docker，单用户可信环境 | [TRACE-0.5.18-web-linux-x64.tar.gz](https://github.com/peacezha/TRACE/releases/download/v0.5.18/TRACE-0.5.18-web-linux-x64.tar.gz) |
-| 公共网页 | Linux x64，Node.js/npm，多访客 | [TRACE-0.5.18-public-web-linux-x64-node20.tar.gz](https://github.com/peacezha/TRACE/releases/download/v0.5.18/TRACE-0.5.18-public-web-linux-x64-node20.tar.gz) |
+安全补传需要目标文件系统支持硬链接。SSH 目标还需提供 OpenSSH 的 SFTP 硬链接扩展。如果目标无法安全创建新文件，队列会显示失败原因。
 
-两种网页包的部署方式和安全边界不同，请分别阅读 [私有网页](docs/MAC_WEB_DEPLOYMENT.md) 与 [公共网页](docs/PUBLIC_WEB_DEPLOYMENT.md) 指南。SHA-256 校验文件与历史版本见 [Releases](https://github.com/peacezha/TRACE/releases)。
+项目与任务元数据、笔记及当前上下文保存在本产品浏览器存储中，桌面端归属于独立 userData。对话仍会沿用后端存档机制自动保存。存储失败时显示错误，请使用导出备份。导出的 JSON 含对话文本，交给他人前应自行检查内容。
 
-## 功能介绍
+## 独立版本与不兼容约定
 
-TRACE 面向使用学术计算集群的科研人员：用自然语言辅助准备、提交和跟踪分析任务，同时保留命令审查、人工确认、QC 和可复现记录。
+- package: `trace-lab@1.7.0`，产品名 `TRACE Lab`。
+- appId: `bio.trace.lab.desktop`，独立安装 GUID 与快捷方式。
+- 桌面数据: `%APPDATA%/TRACE Lab`，运行数据在其 `runtime/` 下。
+- 源码启动数据: `.lab-data/`，默认端口 3017。
+- 集群路径: `trace_lab_conversations`、`trace_lab_flows`、`trace_lab_uploads`、`trace_lab_skills`、`trace_lab_web`。
+- 新工作台格式: `trace-lab/1`；不读取旧 TRACE/HPClaw 的偏好、账号、对话目录或历史流程索引。
+- 不启用旧 TRACE 的 GitHub 自动更新，也不接受其离线更新包。以后应为 Lab 配置单独发布渠道。
 
-- **AI 科研助手**：对话式提问、命令与工具调用、结果整理、作业监控和断点恢复；关键操作保留人工确认，不把模型回答直接当作科学结论。
-- **可复用分析流程**：内置 ENCODE 参考流程和 BioSkills，支持自定义流程、参数检查、流程资产部署、步骤状态、运行代码和 QC 记录。
-- **学术集群作业**：通过 SSH 连接集群，支持 LSF、Slurm、PBS、Donau 等调度环境的作业提交、状态监控和日志查看，连接时校验主机指纹。
-- **文件传输与远程编辑**：浏览本地和集群文件，进行双向传输、断点续传、远程文本编辑，并在文件工作区定位流程产物。
-- **科研数据与报告**：查询公共生物数据资源，集中查看流程日志、QC 指标、图表和报告，保留可追溯的执行记录。
-- **桌面与网页协同**：Windows/macOS 桌面端提供原生文件和系统能力；网页端便于服务器部署，公共网页按访客隔离集群连接。
+## 开发
 
-## 快速开始
+Node.js 22 或更新版本。完整源码包含独立 vendor 运行资源。
 
-1. 下载上方 Windows 或 macOS 直装版，或按部署指南启动网页服务。
-2. 使用自己的集群 SSH 账号连接，核对并接受主机指纹；配置自己的模型 API 地址与 API Key。
-3. 从流程库选择流程，检查输入数据、软件、参考数据和参数，再确认执行。
-4. 持续监督命令、作业与资源消耗；完成后检查日志、QC 和产物，不以 `DONE` 替代科学验收。
-
-## 支持矩阵
-
-| 形态 | 平台与运行时 | 使用边界 |
-| --- | --- | --- |
-| Windows 桌面 | Windows 10/11 x64 | 当前系统用户；本地文件与命令具有桌面应用权限 |
-| macOS 桌面 | Apple silicon / Intel | 未签名、未公证；手动下载更新 |
-| 私有网页 | Linux x64；Docker Engine + Compose 插件 | **单用户、单实例**；不可提供给不互信用户 |
-| 公共网页 | Linux x64；Node.js 20.19.5+ 与 npm | 多访客；用户自带集群账号和 API Key，无统一网站口令 |
-
-## 安全边界
-
-TRACE 是**有人监督的科研辅助工具**，不是无人值守的科学结论生成器。用户须审查命令、流程来源、输入、参考数据、QC 与最终结果。
-
-- 集群权限来自用户自己的 SSH 账号；TRACE 不绕过集群授权，也不提供通用命令沙箱。
-- 私有网页可执行部署容器内的本地操作，仅限可信单用户；公共网页禁用部署机本地文件/命令和 DSH。
-- 网页后端执行请求时需要接触凭据。公共网页的个人状态保存在用户集群中，其文件权限不能防住集群管理员或网站运维方。
-- 公网部署必须使用 HTTPS、限制后端端口并妥善备份；不要把网页服务直接暴露为明文 HTTP。
-
-## 开发与文档
-
-```bash
+```powershell
 npm ci
 npm run dev
-npm run lint
-npm test
 ```
 
-CI 使用 Node.js 22.17.1 构建桌面安装包。技术栈为 Electron、React、TypeScript 与 Express。
+发布构建：`npm run electron:dist`。前端检查：`npx tsc --noEmit`。
+现有 node_modules 为本地构建依赖；若不包含依赖目录，先执行 `npm ci`。
 
-- [开发总说明](docs/DEVELOPMENT_GUIDE.md)
-- [macOS 安装与私有网页 Docker 部署](docs/MAC_WEB_DEPLOYMENT.md)
-- [公共网页 npm 部署](docs/PUBLIC_WEB_DEPLOYMENT.md)
-- [流程自动化约定](docs/FLOW_AUTOMATION.md)
+## 验证范围
 
-## License
+浏览器走查了任务总览、筛选、笔记预览、技能正文与文件存储入口。自动化测试覆盖队列读取、目录补传入队、批量部分失败和目标文件保护。
+未连接真实集群测量大文件吞吐量，也未提交真实集群作业。
 
-[MIT](LICENSE) © 2026 peacezha
+## 1.1.0 侧边操作与资源管理调整
+
+- 顶部只显示项目、任务名称和任务状态，移除了对话工具栏与集群标签切换。
+- 侧边可直接新建任务、打开技能库/流程库/计算资源/文件存储/公共数据库，并保存当前任务。
+- 侧边“设置”统一提供 AI 设置、通知、主题、语言、工作台布局、导出和任务派生。
+- 集群按计算与存储用途呈现；切换算力保留当前任务文本，独立创建运行上下文；历史文件继续指向来源资源。
+- 首次 AI 配置默认只展示必要字段，执行策略收进可选设置。
+- TRACE Lab 1.0.0 的独立安装包仍保留；本次仍使用 Lab 的独立安装标识与数据目录，不涉及原 TRACE 产品。
+
+## 1.2.0 工作台界面重做
+
+- 窄导航、项目任务与文件分区、中央对话、右侧贴边工作面板。
+- 项目文件可直接打开文件存储或定位到当前任务的结果面板。
+- 未配置 AI 时可先填写任务草稿，打开配置后草稿继续保留。

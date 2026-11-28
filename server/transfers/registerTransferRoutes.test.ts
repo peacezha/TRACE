@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,7 +16,7 @@ vi.mock('./transferStore', () => ({
 const tempDirs: string[] = [];
 
 async function makeTempDir(): Promise<string> {
-  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'trace-transfer-routes-'));
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'trace_lab-transfer-routes-'));
   tempDirs.push(dir);
   return dir;
 }
@@ -26,6 +27,23 @@ afterEach(async () => {
 });
 
 describe('createTransferAdapter', () => {
+  it('keeps a new destination safe even when its name is taken after the plan', async () => {
+    const dir = await makeTempDir();
+    const temporary = path.join(dir, 'report.part');
+    const destination = path.join(dir, 'report.txt');
+    const adapter = createTransferAdapter(() => undefined);
+    await fs.promises.writeFile(temporary, 'new report');
+    await fs.promises.writeFile(destination, 'existing report');
+
+    await expect(adapter.localCommitNew!(temporary, destination)).rejects.toMatchObject({ code: 'EEXIST' });
+    expect(await fs.promises.readFile(destination, 'utf8')).toBe('existing report');
+    expect(await fs.promises.readFile(temporary, 'utf8')).toBe('new report');
+    await fs.promises.unlink(destination);
+    await adapter.localCommitNew!(temporary, destination);
+    expect(await fs.promises.readFile(destination, 'utf8')).toBe('new report');
+    expect(fs.existsSync(temporary)).toBe(false);
+  });
+
   it('verifies downloaded temporary files against remote SFTP size', async () => {
     const dir = await makeTempDir();
     const localTemp = path.join(dir, 'filecan.out.part');
@@ -178,6 +196,39 @@ describe('registerTransferRoutes', () => {
 });
 
 describe('registerTransferRoutes restart rebind', () => {
+  it('returns a recovered task only to the matching storage account', async () => {
+    const info = { host: 'hpc.example.test', port: 22, username: 'alice' };
+    const destinationIdentity = createHash('sha256')
+      .update(JSON.stringify([info.host, info.port, info.username]))
+      .digest('hex');
+    vi.mocked(loadTasks).mockResolvedValueOnce([{
+      id: 'restored-upload', profileId: 'profile-a', destinationIdentity, protectExisting: true,
+      direction: 'upload', localPath: 'report.tsv', remotePath: '/results/report.tsv',
+      temporaryPath: '/results/.report.tsv.part', totalBytes: 20, transferredBytes: 10,
+      bytesPerSecond: 0, state: 'paused', conflictPolicy: 'resume', verificationMode: 'size',
+      retryCount: 0, createdAt: 1, updatedAt: 1,
+    }]);
+    const handlers = new Map<string, (req: any, res: any) => unknown>();
+    const app = {
+      get: vi.fn((route: string, handler: (req: any, res: any) => unknown) => handlers.set(route, handler)),
+      post: vi.fn(), put: vi.fn(), delete: vi.fn(),
+    };
+    await registerTransferRoutes(app as any, { emit: vi.fn() } as any, id => ({
+      info: { ...info, username: id === 'matching' ? info.username : 'other' },
+      home: '/home', cluster: {} as any,
+    }));
+    const list = handlers.get('/api/transfers')!;
+    const fetchQueue = (id: string) => {
+      const response = { json: vi.fn() };
+      list({ get: (name: string) => name === 'X-SSH-Session-Id' ? id : undefined }, response);
+      return response.json;
+    };
+    expect(fetchQueue('other')).toHaveBeenCalledWith({ transfers: [] });
+    expect(fetchQueue('matching')).toHaveBeenCalledWith({
+      transfers: [expect.objectContaining({ id: 'restored-upload', sessionId: 'matching', state: 'paused', protectExisting: true })],
+    });
+  });
+
   it('rebinds a session-less restored task only through an explicit resume', async () => {
     const localPath = fileURLToPath(import.meta.url);
     const stat = await fs.promises.stat(localPath);
@@ -351,6 +402,20 @@ describe('registerTransferRoutes batch enqueue', () => {
       'transfer:summary',
       expect.objectContaining({ total: expect.any(Number) }),
     );
+  });
+
+  it('continues the batch when one source disappears before enqueue', async () => {
+    const { batch } = await setup();
+    const res = makeRes();
+    await batch(makeReq([
+      { ...validItem, localPath: `${validItem.localPath}.missing` },
+      { ...validItem, protectExisting: true },
+    ]), res);
+    expect(res.status).toHaveBeenCalledWith(201);
+    expect(res.json).toHaveBeenCalledWith({
+      transfers: [expect.objectContaining({ protectExisting: true })],
+      failures: [expect.objectContaining({ index: 0 })],
+    });
   });
 
   it('accepts concurrency up to 8 and rejects higher values', async () => {

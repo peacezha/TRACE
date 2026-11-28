@@ -293,7 +293,7 @@ describe('FilePane', () => {
     expect(nameColumn).toHaveStyle({ width: '540px' });
     expect(screen.getByText(longName).closest('td')).toHaveAttribute('title', longName);
     expect(JSON.parse(
-      window.localStorage.getItem('trace:file-table-column-widths:v1:remote') || '{}',
+      window.localStorage.getItem('trace_lab:file-table-column-widths:v1:remote') || '{}',
     )).toMatchObject({ name: 540 });
   });
 

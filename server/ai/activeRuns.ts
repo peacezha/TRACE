@@ -11,8 +11,11 @@ export interface ActiveRun {
   requestId: string;
   conversationId?: string;
   sessionId?: string;
+  engine?: 'native' | 'dsh' | 'langgraph';
   abort: AbortController;
   events: ActiveRunEvent[];
+  latestPlan?: ActiveRunEvent;
+  latestAsk?: ActiveRunEvent;
   pendingInteractions: Map<string, ActiveRunEvent>;
   text: string;
   startedAt: number;
@@ -64,6 +67,8 @@ export function findActiveRunByConversation(conversationId: string): ActiveRun |
 
 /** 事件先落缓冲（供 attach 重放），再推给当前 attach 的订阅者。 */
 export function pushRunEvent(run: ActiveRun, event: ActiveRunEvent): void {
+  if ((event.type === 'plan' || event.type === 'plan_update') && event.plan) run.latestPlan = event;
+  if (event.type === 'ask') run.latestAsk = event;
   if ((event.type === 'confirm' || event.type === 'ask' || event.type === 'plan_review') && typeof event.id === 'string')
     run.pendingInteractions.set(event.id, event);
   if (event.type === 'confirm_resolved' && typeof event.id === 'string')
@@ -73,7 +78,10 @@ export function pushRunEvent(run: ActiveRun, event: ActiveRunEvent): void {
   if (event.type === 'plan_review_resolved' && typeof event.id === 'string')
     run.pendingInteractions.delete(event.id);
   if (event.type === 'content' && typeof event.content === 'string') run.text += event.content;
-  if (event.type === 'done' && event.authoritative === true && typeof event.content === 'string') run.text = event.content;
+  if (event.type === 'done' && event.authoritative === true && typeof event.content === 'string'
+    && event.content !== '__ASK__' && event.content !== '__CANCELLED__') {
+    run.text = event.content;
+  }
   run.events.push(event);
   if (run.events.length > MAX_BUFFERED_EVENTS) {
     run.events.splice(0, run.events.length - MAX_BUFFERED_EVENTS);
@@ -85,7 +93,8 @@ export function pushRunEvent(run: ActiveRun, event: ActiveRunEvent): void {
 export function replayRunEvents(run: ActiveRun): ActiveRunEvent[] {
   const visible = run.events.filter(event => !['confirm', 'ask', 'plan_review'].includes(event.type) || run.pendingInteractions.has(String(event.id)));
   const included = new Set(visible.map(event => String(event.id || '')));
-  return [...[...run.pendingInteractions.values()].filter(event => !included.has(String(event.id))), ...visible];
+  const plan = run.latestPlan && !visible.includes(run.latestPlan) ? [run.latestPlan] : [];
+  return [...plan, ...[...run.pendingInteractions.values()].filter(event => !included.has(String(event.id))), ...visible];
 }
 
 export function markRunDetached(run: ActiveRun): void {

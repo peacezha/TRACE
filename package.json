@@ -1,8 +1,8 @@
 {
-  "name": "trace",
+  "name": "trace-lab",
   "private": true,
-  "version": "0.5.18",
-  "productName": "TRACE",
+  "version": "1.9.2",
+  "productName": "TRACE Lab",
   "type": "module",
   "main": "electron/main.cjs",
   "scripts": {
@@ -17,7 +17,7 @@
     "prepare:platform": "node scripts/prepare-platform-runtime.mjs",
     "electron:mac": "npm run build && npm run build:electron-server && node scripts/build-macos-installer.mjs",
     "electron:dev": "electron .",
-    "electron:dist": "npm run build && npm run build:electron-server && node scripts/build-windows-installer.mjs",
+    "electron:dist": "npm run build && npm run build:electron-server && node scripts/build-lab-installer.mjs",
     "electron:competition": "node scripts/build-competition-installer.mjs",
     "electron:portable": "npm run build && npm run build:electron-server && electron-builder --win portable",
     "preview": "vite preview",
@@ -26,10 +26,10 @@
     "test": "vitest run --pool threads --maxWorkers 1 --minWorkers 1"
   },
   "build": {
-    "appId": "com.trace.desktop",
-    "productName": "TRACE",
+    "appId": "bio.trace.lab.desktop",
+    "productName": "TRACE Lab",
     "directories": {
-      "output": "release"
+      "output": "release-lab-1.9.2"
     },
     "npmRebuild": false,
     "files": [
@@ -69,18 +69,17 @@
       "artifactName": "${productName}-Setup-${version}-${arch}.${ext}"
     },
     "nsis": {
-      "guid": "89cfe10e-df55-5d54-bd62-1401b68111e1",
+      "guid": "c02c5fb7-5e55-46e8-a59a-e01bb62755f9",
       "installerLanguages": [
         "en_US",
         "zh_CN"
       ],
       "oneClick": false,
-      "include": "build/installer.nsh",
       "allowToChangeInstallationDirectory": true,
       "perMachine": false,
       "createDesktopShortcut": "always",
       "createStartMenuShortcut": true,
-      "shortcutName": "TRACE",
+      "shortcutName": "TRACE Lab",
       "deleteAppDataOnUninstall": false,
       "runAfterFinish": false
     },
@@ -88,20 +87,17 @@
       "vendor/**/*",
       "skills/**/*",
       "demo-assets/**/*"
-    ],
-    "publish": [
-      {
-        "provider": "github",
-        "owner": "peacezha",
-        "repo": "TRACE"
-      }
     ]
   },
   "dependencies": {
+    "@ai-sdk/anthropic": "3.0.142",
     "@ai-sdk/google": "^3.0.82",
     "@ai-sdk/openai": "^3.0.71",
     "@ai-sdk/openai-compatible": "^2.0.50",
     "@google/genai": "^1.29.0",
+    "@langchain/core": "^1.4.0",
+    "@langchain/langgraph": "^1.7.4",
+    "@langchain/openai": "^1.8.4",
     "@tailwindcss/vite": "^4.1.14",
     "@types/ssh2": "^1.15.5",
     "@vitejs/plugin-react": "^5.0.4",

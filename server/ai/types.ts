@@ -1,10 +1,6 @@
-export type AIProvider =
-  | 'gemini'
-  | 'openai'
-  | 'deepseek'
-  | 'grok'
-  | 'moonshot'
-  | 'custom-openai';
+import type { AIProvider } from '../../shared/aiProviderConfig';
+
+export type { AIProvider } from '../../shared/aiProviderConfig';
 
 export type LegacyAIProvider = AIProvider | 'kimi';
 
@@ -46,6 +42,7 @@ export interface SkillMetadata {
 }
 
 export interface SkillIndex {
+  catalogVersion?: number;
   generatedAt: string;
   skills: SkillMetadata[];
 }

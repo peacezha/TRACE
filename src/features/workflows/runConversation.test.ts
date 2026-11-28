@@ -25,12 +25,12 @@ function makeWorkflow(overrides: Partial<Workflow> = {}): Workflow {
 const runMessage = composeRunMessage(makeWorkflow(), {
   inputs: ['/data/fastq'],
   paramValues: {},
-  run: { runId: 'run-001', runDir: '/home/u/trace_flows/x/03_workspace/runs/run-001' },
+  run: { runId: 'run-001', runDir: '/home/u/trace_lab_flows/x/03_workspace/runs/run-001' },
 });
 
 const resumeMessage = composeResumeRunMessage(makeWorkflow(), {
   runId: 'run-001',
-  runDir: '/home/u/trace_flows/x/03_workspace/runs/run-001',
+  runDir: '/home/u/trace_lab_flows/x/03_workspace/runs/run-001',
   status: 'failed',
   currentStep: 1,
   totalSteps: 2,

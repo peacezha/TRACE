@@ -18,14 +18,14 @@ export function formatMemoryForAI(memory: StructuredMemory | null): string {
 
   if (memory.keyFacts.length > 0) {
     lines.push('\n### 关键事实');
-    for (const f of memory.keyFacts.slice(0, 12)) {
+    for (const f of memory.keyFacts.slice(-20)) {
       lines.push(`- [${f.category}] ${f.fact}`);
     }
   }
 
   if (memory.decisions.length > 0) {
     lines.push('\n### 决策记录');
-    for (const d of memory.decisions.slice(0, 5)) {
+    for (const d of memory.decisions.slice(-8)) {
       lines.push(`- ${d.what}: ${d.why}`);
     }
   }
@@ -36,7 +36,7 @@ export function formatMemoryForAI(memory: StructuredMemory | null): string {
 
   if (memory.errors.length > 0) {
     lines.push('\n### 遇到的错误');
-    for (const e of memory.errors.slice(0, 3)) {
+    for (const e of memory.errors.slice(-5)) {
       lines.push(`- ${e.error} → ${e.resolution}`);
     }
   }

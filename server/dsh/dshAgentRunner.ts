@@ -17,7 +17,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { bindDshSession, setDshSessionReadOnly, registerDshInteractionHandler, type DshConfirmationPolicy } from './bridgeState';
 import { isClarificationRequest, normalizeQuestionAnswer, clarificationInstruction } from '../../shared/questionIntent';
-import { ensureUserChoiceOptions } from '../../shared/askOptions';
+import { questionOptionDetails } from '../../shared/userQuestionMessage';
 import { getQuestionLoopGuard } from '../ai/questionLoopGuard';
 import { classifyCommandRisk } from '../ai/commandSafety';
 import { ensureSidecar, getSidecarClient } from './dshSidecar';
@@ -52,6 +52,8 @@ export interface DshAgentOptions {
   conversationId?: string;
   /** TRACE 会话标识 → dsh sessionId 的持久化映射键 */
   conversationKey: string;
+  /** 可选注入的 TRACE 总调度路由卡（预匹配的正式流程、主技能与数据库/MCP 指引） */
+  routingGuide?: string;
   /** 与内置 Agent 相同的命令/文件确认策略。 */
   confirmationPolicy?: DshConfirmationPolicy;
   dataRoot: string;
@@ -99,7 +101,7 @@ function readSessionMap(file: string): Record<string, string> {
 }
 
 function newSessionId(): string {
-  return `trace-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
+  return `trace_lab-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
 }
 
 /**
@@ -220,7 +222,7 @@ export async function runDshAgent(opts: DshAgentOptions): Promise<DshAgentOutcom
       : 'End with a concise result summary: what completed, the evidence and any blocker. Never use internal reasoning, intermediate analysis or repeated thinking as the final answer.';
     const text = languageInstruction
       + '\n' + finalInstruction
-      + '\nQUESTION POLICY: Explain user follow-up questions before requesting a decision. Use concrete options for real choices. Never repeat a question already answered unless a materially new input is missing. A request to explain is not authorization; approvals remain separate. After a valid answer, continue the existing safe task rather than asking the same permission again.'
+      + '\nQUESTION POLICY: For one or more decisions needed from the user, call ask_user_question with all independent questions together in one request. Give each question a concise header and concrete options with short descriptions. Where there is a justified recommendation for a single-choice decision, put it first, mark its label as 推荐 (or Recommended in English), and explain why in its description. Reuse answers already given. Explain user follow-up questions before requesting a decision. Before asking, present a short public diagnosis with verified evidence, completed actions, remaining blocker and recommended next action, never private reasoning. Use concrete options naming the action and its effect, with a description of each option. Do not replace an explanation or repair plan with a question. Never repeat a question already answered unless a materially new input is missing. A request to explain is not authorization; approvals remain separate. After a valid answer, continue the existing safe task rather than asking the same permission again.'
       + (isClarificationRequest(opts.userText) ? '\n' + clarificationInstruction(opts.userText) : '')
       + `\n${zh ? '在流程质控步骤中，必须读取真实指标并按该流程已声明的标准记录 pass/warn/fail，命令执行成功不等于质控通过。fail 时明确提醒“质量不佳，不建议继续下游分析”，列出未达标指标、标准及来源，暂停自动推进，不提交下游作业；仅用户明确确认风险后才能继续，且保留失败记录。warn 只作警告，不误报失败。不得凭空归因为测序深度不足、擅自降低阈值或把失败改成通过。' : 'For workflow QC, read real metrics and record pass/warn/fail against the declared assay-specific criteria; command success is not QC pass. On failure, warn "QC failed: poor quality; downstream analysis is not recommended", cite the failed metrics, criteria and sources, and pause automatic progression without submitting downstream jobs. Continue only after explicit user acknowledgement, retaining the failed QC record. A warning alone is not a failure. Never invent a sequencing-depth explanation, lower scientific cutoffs without approval, or relabel failed QC as passed.'}`
       + `\n${displayInstruction}`
@@ -228,6 +230,7 @@ export async function runDshAgent(opts: DshAgentOptions): Promise<DshAgentOutcom
       + `\n${evidenceInstruction}`
       + `\n${zh ? '定量指标必须注明来源、样本、处理阶段和 reads/fragments 单位；表格与正文数值冲突时先复核，不可直接判通过。BAM 完整且比对率高只证明比对阶段结果，不能代替文库复杂度、富集、对照适用性和重复一致性质控。未获得相应指标时不得宣称文库全部合格。样本名不能证明对照适用性；基因组版本和有效基因组大小要用核实过的参考证据，不能套用 hs 或未经验证的组装长度比例。SSUSP、137、Killed 本身不能确定为内存不足；先查 bjobs -l/-s、历史和错误日志，再按当前站点核实的资源政策处理；#BSUB -n 是处理器 slots，不是物理节点数。' : 'For every quantitative metric identify its source, sample, processing stage and reads/fragments unit. Reconcile conflicting table and narrative values before a QC conclusion. A valid BAM and high alignment rate do not establish overall library quality; separately evaluate assay-appropriate complexity, enrichment, control suitability and replicate reproducibility. Missing QC is not a pass. A sample name does not establish control suitability. Verify the genome build and effective genome size; do not use hs or an unverified fraction of assembly length. SSUSP, exit 137 or Killed alone does not establish out-of-memory: inspect scheduler reasons, history and stderr, then follow the verified site resource policy. #BSUB -n specifies processor slots, not physical node count.'}`
       + `\n${zh ? '审批结果必须精确区分用户主动拒绝、策略自动拦截、超时、取消和通道故障，禁止猜测用户犹豫或点了拒绝。只在收到执行结果并核验状态后说操作已完成。PEND 是待调度，USUSP/SSUSP/PSUSP 是挂起，不等于 RUN；挂起作业可能保留资源，以调度器实测为准。bjobs 中作业消失/not found 不证明 DONE，需 bhist/bacct 或其他终态证据及产物验收。取消待调度作业不会删除已有结果，也不证明某路线的结果全部放弃；说明实际影响和仍存在的产物。未提交执行的命令应称“已尝试请求执行，未执行”，不可称“已经执行”。' : 'Distinguish explicit user rejection, policy denial, expiry, cancellation and transport failure; never speculate about user hesitation. Claim an operation completed only after execution evidence and state verification. PEND is pending; USUSP/SSUSP/PSUSP are suspended, not RUN, and may retain allocations. A job disappearing from bjobs or returning not found does not prove DONE: inspect bhist/bacct or equivalent terminal evidence and validate outputs. Cancelling a pending job does not delete existing outputs or prove all results of a route are abandoned. A blocked command was requested, not executed.'}`
+      + (opts.routingGuide ? `\n\n${opts.routingGuide}` : '')
       + (opts.summary ? `\n\n${zh ? '对话摘要：' : 'Conversation summary: '}${opts.summary}` : '')
       + `\n\n${opts.userText}`;
     return await runEventLoop(opts, client, sessionId, zh, text);
@@ -308,14 +311,7 @@ function runEventLoop(opts: DshAgentOptions, client: DshSdkClient, sessionId: st
           for (const question of questions) {
             const decision = questionGuard.decide(String(question.question || ''), question.options, explainOnly);
             if (decision.allowed) {
-              // dsh 插件的提问可能没有选项:先过守卫(空泛提问仍被拦截),
-              // 再按内置引擎同一兜底规则补齐可点选项,保证提问卡永远带建议。
-              const ensuredLabels = ensureUserChoiceOptions(
-                String(question.question || ''),
-                (question.options || []).map(option => option.label),
-                zh ? 'zh-CN' : 'en-US',
-              );
-              forwarded.push({ ...question, options: ensuredLabels.map(label => ({ label })) });
+              forwarded.push({ ...question, options: questionOptionDetails(question.options) });
             } else {
               corrections.push({ id: String(question.id || ''), selected: [], custom: decision.feedback });
             }

@@ -50,6 +50,8 @@ files.push('!vendor/node-runtime/node.exe', '!vendor/**/*.exe', '!vendor/**/*.dl
   `!vendor/dsh/node_modules/node-pty/prebuilds/darwin-${arch === 'arm64' ? 'x64' : 'arm64'}/**/*`,
   '!vendor/dsh/node_modules/**/*win32*/**/*');
 const signed = Boolean(process.env.CSC_LINK);
+const productName = pkg.build?.productName || pkg.productName || 'TRACE';
+const productSlug = productName.replace(/\s+/g, '-');
 await build({
   targets: Platform.MAC.createTarget(['dmg', 'zip'], arch === 'arm64' ? Arch.arm64 : Arch.x64),
   config: {
@@ -57,13 +59,13 @@ await build({
     directories: { output: `release-mac-${arch}` },
     mac: {
       category: 'public.app-category.productivity',
-      artifactName: 'TRACE-${version}-mac-${arch}.${ext}',
+      artifactName: `${productSlug}-\${version}-mac-\${arch}.\${ext}`,
       // An ad-hoc signature preserves Apple Silicon executable integrity, but is not Developer ID / notarization.
       ...(signed ? {} : { identity: '-', sign: signAdHocWithoutDsh }),
       hardenedRuntime: signed,
       notarize: signed && Boolean(process.env.APPLE_API_KEY || process.env.APPLE_ID),
     },
-    dmg: { title: `TRACE ${pkg.version}` },
+    dmg: { title: `${productName} ${pkg.version}` },
     publish: null,
   },
 });

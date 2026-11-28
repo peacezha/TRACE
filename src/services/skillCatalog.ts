@@ -1,4 +1,4 @@
-export type SkillSource = 'system' | 'imported' | 'user' | 'lsf' | 'cluster';
+export type SkillSource = 'system' | 'imported' | 'user' | 'lsf' | 'donau' | 'cluster';
 
 export interface Skill {
   filename: string;

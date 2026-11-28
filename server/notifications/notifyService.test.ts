@@ -23,7 +23,7 @@ async function loadService() {
 }
 
 beforeEach(async () => {
-  dataRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'trace-notify-'));
+  dataRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'trace_lab-notify-'));
   previousKey = process.env.TRACE_ENCRYPTION_KEY;
   previousDataRoot = process.env.TRACE_DATA_ROOT;
   process.env.TRACE_ENCRYPTION_KEY = ENCRYPTION_KEY;

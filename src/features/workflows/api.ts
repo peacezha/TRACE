@@ -66,7 +66,7 @@ export async function setWorkflowLifecycle(id: string, state: 'active' | 'pendin
   return data.workflow;
 }
 
-export async function draftWorkflow(description: string, profile: { provider: string; model: string; apiKey: string }): Promise<Partial<Workflow>> {
+export async function draftWorkflow(description: string, profile: { provider: string; model: string; apiKey: string; baseUrl?: string }): Promise<Partial<Workflow>> {
   const data = await request('/api/workflows/draft', {
     method: 'POST',
     body: JSON.stringify({ description, profile, locale: getStoredLocale() }),
@@ -77,7 +77,7 @@ export async function draftWorkflow(description: string, profile: { provider: st
 /** 从文献学习流程：DOI 或 PDF 提取的论文文本 → AI 提取为流程草稿 */
 export async function learnFromPaper(
   input: { doi?: string; paperText?: string; pasteSource?: 'paste' },
-  profile: { provider: string; model: string; apiKey: string },
+  profile: { provider: string; model: string; apiKey: string; baseUrl?: string },
 ): Promise<{
   draft: Partial<Workflow>;
   /** 草稿箱条目 id：学习内容已持久化，可找回、可继续修订 */
@@ -154,7 +154,7 @@ export async function deleteLearnDraftApi(id: string): Promise<void> {
 export async function reviseLearnDraft(
   id: string,
   feedback: string,
-  profile: { provider: string; model: string; apiKey: string },
+  profile: { provider: string; model: string; apiKey: string; baseUrl?: string },
 ): Promise<{
   draft: Partial<Workflow>;
   revisionNote: string;
@@ -427,7 +427,7 @@ export function runBelongsToWorkflow(run: WorkflowRun, workflow: Workflow): bool
     if (slugs.has(runNameSlug) || slugs.has(runNameLegacy)) return true;
   }
   for (const slug of slugs) {
-    if (run.runDir && ['trace_flows', 'hpclaw_flows'].some(root => run.runDir.includes(`/${root}/${slug}/`))) return true;
+    if (run.runDir && ['trace_lab_flows'].some(root => run.runDir.includes(`/${root}/${slug}/`))) return true;
   }
   return false;
 }

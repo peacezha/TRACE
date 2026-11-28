@@ -1,6 +1,6 @@
 // 流程预检服务：通过 SSH 在集群上核查流程的必要软件与参考数据是否就绪。
 // 所有检查命令均为只读。module load 仅在隔离子 shell 中验证可加载性，不修改登录环境、不安装。
-// 目录约定：~/trace_flows/<slug>/{01_software,02_reference,03_workspace,04_results}
+// 目录约定：~/trace_lab_flows/<slug>/{01_software,02_reference,03_workspace,04_results}
 import type { Workflow } from './workflowTypes';
 import { createHash } from 'node:crypto';
 import type {
@@ -259,7 +259,7 @@ export async function runPreflight(
 ): Promise<PreflightResult> {
   const persist = options?.persist !== false;
   const slug = workflowSlug(workflow.name);
-  const home = `~/trace_flows/${slug}`;
+  const home = `~/trace_lab_flows/${slug}`;
   const rawManifest: FlowManifest = workflow.manifest ?? { software: [], references: [], qcGates: [] };
   // {{FLOW_HOME}} 模板变量：参考数据可声明位于流程家目录内的路径（如随包分发的管线代码）
   const manifest: FlowManifest = {
@@ -356,7 +356,7 @@ export function parsePreflightOutput(raw: string, workflow: Workflow, manifest: 
 export async function readCachedPreflight(exec: ExecFn, workflow: Workflow): Promise<PreflightResult | null> {
   const slug = workflowSlug(workflow.name);
   try {
-    const raw = await exec(`cat ~/trace_flows/${slug}/01_software/env-check.json 2>/dev/null || true`, 15_000);
+    const raw = await exec(`cat ~/trace_lab_flows/${slug}/01_software/env-check.json 2>/dev/null || true`, 15_000);
     const text = raw.trim();
     if (!text) return null;
     const parsed = JSON.parse(text) as PreflightResult;

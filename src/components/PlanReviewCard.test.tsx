@@ -21,6 +21,20 @@ function renderCard(onDecide = vi.fn(async () => {})) {
 }
 
 describe('PlanReviewCard', () => {
+  it('shows the five sections and submits the edited compute and deliverables', () => {
+    const onDecide = vi.fn(async () => {});
+    const brief = { summary: '整理样本表', deliverables: ['summary.tsv'], assumptions: ['已确认分组'], compute: '本地计算' };
+    render(<PlanReviewCard review={{ ...review, brief }} english={false} busy={false} error="" onDecide={onDecide} />);
+    for (const name of ['任务概述', '执行步骤', '交付物', '假设与限制', '算力与耗时']) expect(screen.getByRole('heading', { name })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '修改计划' }));
+    fireEvent.change(screen.getByRole('textbox', { name: '交付物' }), { target: { value: 'report.csv' } });
+    fireEvent.change(screen.getByRole('textbox', { name: '算力与耗时' }), { target: { value: '4 核，时长待测' } });
+    fireEvent.click(screen.getByRole('button', { name: '预览计划' }));
+    expect(screen.getByText('report.csv')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: '批准修改后的计划' }));
+    expect(onDecide).toHaveBeenCalledWith(review.id, 'edit', review.steps, { ...brief, deliverables: ['report.csv'], compute: '4 核，时长待测' });
+  });
+
   it('renders the goal and every step with editable text', () => {
     renderCard();
     expect(screen.getByTestId('plan-review-card')).toBeTruthy();

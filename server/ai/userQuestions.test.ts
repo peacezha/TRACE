@@ -11,6 +11,40 @@ function fixture(extra = {}) {
 }
 
 describe('one-shot user questions', () => {
+  const questions = [
+    { id: 'format', question: 'Format?', options: [{ label: 'A' }, { label: 'B' }] },
+    { id: 'notes', question: 'Notes?', options: [] },
+  ];
+
+  it('validates each field and resolves the whole group once in its original order', async () => {
+    const { manager, promise, events } = fixture({ questions });
+    const format = { id: 'format', selected: ['A'] };
+    const notes = { id: 'notes', selected: [], custom: 'Summary' };
+    for (const answers of [[format], [format, format], [{ ...format, selected: ['A', 'B'] }, notes],
+      [format, { ...notes, selected: ['A'] }]]) {
+      expect(manager.respond('q1', { selected: [], answers }).error).toBe('invalid_question_answer');
+    }
+    expect(events).toHaveLength(1);
+    expect(manager.respond('q1', { selected: [], answers: [notes, format] }).success).toBe(true);
+    expect(await promise).toEqual({ selected: [], answers: [format, notes] });
+    expect(manager.respond('q1', 'late').success).toBe(false);
+    expect(events).toHaveLength(2);
+  });
+
+  it('can answer a one-field form using the existing text entry point', async () => {
+    const { manager, promise } = fixture({ questions: questions.slice(0, 1), requestId: 'single' });
+    expect(manager.respondForRequest('single', 'B').success).toBe(true);
+    expect(await promise).toEqual({ selected: [], answers: [{ id: 'format', selected: ['B'] }] });
+  });
+
+  it('treats a request for explanation in any field as a clarification of the whole group', async () => {
+    const { manager, promise } = fixture({ questions });
+    manager.respond('q1', { selected: [], answers: [
+      { id: 'format', selected: ['A'] }, { id: 'notes', selected: [], custom: 'Please explain the choices.' },
+    ] });
+    expect(await promise).toEqual({ selected: [], intent: 'clarification', custom: 'Please explain the choices. (Notes?)' });
+  });
+
   it('records clarification separately and never preserves an execution selection', async () => {
     const { manager, promise, events } = fixture();
     expect(manager.respond('q1', { selected: ['A'], custom: '有哪些修复方案？' }).success).toBe(true);

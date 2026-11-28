@@ -6,7 +6,7 @@ afterEach(() => { vi.unstubAllGlobals(); window.localStorage.clear(); });
 
 describe('workflow submission language', () => {
   it.each(['zh-CN', 'en-US'])('captures %s at submission without changing input data', async locale => {
-    window.localStorage.setItem('trace_language', locale);
+    window.localStorage.setItem('trace_lab_language', locale);
     const fetch = vi.fn(async () => ({ ok: true, json: async () => ({ run: { runId: 'fixture' } }) }));
     vi.stubGlobal('fetch', fetch);
     const config = { inputs: ['/data/样本'], params: { TARGET: '中文样本名' }, stepParams: {},

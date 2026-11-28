@@ -333,6 +333,100 @@ describe('TransferEngine', () => {
       await engine.waitForIdle();
       expect(engine.list()[0].state).toBe('completed');
     });
+
+    it('switches manual retry to resume and consults the .part offset instead of restarting blindly', async () => {
+      const adapter = defaultAdapter();
+      adapter.openRemoteWrite = vi.fn(() => new Writable({
+        write(_chunk, _encoding, cb) { cb(new Error('connection reset')); },
+      }));
+
+      const engine = new TransferEngine(adapter as any, { concurrency: 1, emit: () => {} });
+      const task = enqueueFixture(engine); // conflictPolicy: 'overwrite'
+      await engine.resume(task.id, 'session-1');
+      await engine.waitForIdle();
+      expect(engine.list()[0].state).toBe('failed');
+      // v0.5.27 起自动重试也按 resume 续传（不再用最初的 overwrite 从零截断 .part）
+      expect(engine.list()[0].conflictPolicy).toBe('resume');
+
+      // 修复通道后手动重试：应转成 resume，并以 .part 实际大小作为续传起点
+      adapter.openRemoteWrite = vi.fn(() => new Writable({
+        write(chunk, _encoding, cb) { cb(); },
+      }));
+      adapter.remoteSize = vi.fn(async () => 2048);
+
+      await engine.retry(task.id, 'session-1');
+      await engine.waitForIdle();
+      expect(engine.list()[0].conflictPolicy).toBe('resume');
+      expect(adapter.remoteSize).toHaveBeenCalledWith(task.temporaryPath, 'session-1');
+      expect(engine.list()[0].state).toBe('completed');
+    });
+  });
+
+  describe('stall watchdog', () => {
+    it('aborts a hung stream, reconnects and resumes from the .part offset instead of hanging forever', async () => {
+      const adapter = defaultAdapter();
+      let firstAttempt = true;
+      // 第一次尝试：推 10 字节后永远挂起（SFTP 假死，不报错也不出数据）
+      adapter.openLocalRead = vi.fn(() => {
+        if (firstAttempt) {
+          firstAttempt = false;
+          let pushed = false;
+          return new Readable({
+            read() {
+              if (!pushed) { pushed = true; this.push(Buffer.alloc(10)); }
+              // 永不 push(null)：模拟挂起的连接
+            },
+          });
+        }
+        return Readable.from(Buffer.alloc(4096));
+      });
+      adapter.remoteSize = vi.fn(async () => 10); // 重试时 .part 已有 10 字节
+
+      const engine = new TransferEngine(adapter as any, { concurrency: 1, emit: () => {} });
+      engine.stallTimeoutMs = 300; // 测试用短超时
+      const task = engine.enqueue({
+        profileId: 'p1',
+        direction: 'upload',
+        localPath: 'D:\\a.bin',
+        remotePath: '/data/a.bin',
+        temporaryPath: '/data/.a.bin.trace-t1.part',
+        totalBytes: 4096,
+        transferredBytes: 0,
+        conflictPolicy: 'resume',
+        verificationMode: 'size',
+        retryCount: 0,
+      });
+      await engine.resume(task.id, 'session-1');
+      await engine.waitForIdle();
+
+      const finalTask = engine.list()[0];
+      expect(finalTask.state).toBe('completed');
+      expect(finalTask.retryCount).toBe(1); // 停滞被判定为可重试错误并完成了一次续传
+      expect(adapter.openLocalRead).toHaveBeenCalledTimes(2);
+      // 第二次尝试从 offset 10 续传
+      expect(adapter.openLocalRead).toHaveBeenLastCalledWith('D:\\a.bin', 10);
+    });
+  });
+
+  describe('record removal cleans up .part residue', () => {
+    it('removing a failed task best-effort deletes its remote .part (inode hygiene)', async () => {
+      const adapter = defaultAdapter();
+      adapter.openRemoteWrite = vi.fn(() => new Writable({
+        write(_chunk, _encoding, cb) { cb(new Error('Permission denied')); },
+      }));
+      adapter.remoteUnlink = vi.fn(async () => {});
+
+      const engine = new TransferEngine(adapter as any, { concurrency: 1, emit: () => {} });
+      const task = enqueueFixture(engine);
+      await engine.resume(task.id, 'session-1');
+      await engine.waitForIdle();
+      expect(engine.list()[0].state).toBe('failed');
+
+      engine.remove(task.id);
+      await new Promise(r => setTimeout(r, 10));
+      expect(adapter.remoteUnlink).toHaveBeenCalledWith(task.temporaryPath, 'session-1');
+      expect(engine.list()).toHaveLength(0);
+    });
   });
 
   describe('concurrency', () => {
@@ -574,7 +668,7 @@ describe('remote-copy direct rsync (集群直连)', () => {
   it('probes link, runs rsync on source cluster, verifies and renames on dest', async () => {
     const adapter = defaultAdapter();
     adapter.execRemote = async (cmd: string) => {
-      if (cmd.includes('echo trace-ok')) return 'trace-ok';
+      if (cmd.includes('echo trace-ok')) return 'trace_lab-ok';
       if (cmd.includes('nohup')) return '12345';
       if (cmd.includes('kill -0')) return ''; // 进程已结束
       return '';
@@ -609,7 +703,7 @@ describe('remote-copy direct rsync (集群直连)', () => {
   it('does not rename the destination when cancelled during verification', async () => {
     const adapter = defaultAdapter();
     adapter.execRemote = async (cmd: string) => {
-      if (cmd.includes('echo trace-ok')) return 'trace-ok';
+      if (cmd.includes('echo trace-ok')) return 'trace_lab-ok';
       if (cmd.includes('nohup')) return '12345';
       if (cmd.includes('kill -0')) return '';
       return '';
@@ -917,6 +1011,75 @@ describe('transfer reliability', () => {
   it('reports bandwidth limiting as unsupported instead of acknowledging it', () => {
     const engine = new TransferEngine(defaultAdapter(), { concurrency: 1, emit: () => {} });
     expect(() => engine.setBandwidthLimit(1024)).toThrow('not implemented');
+  });
+
+  it('switches paused overwrite task to resume policy and continues from .part byte offset', async () => {
+    const adapter = defaultAdapter();
+    let openOffsets: number[] = [];
+    let allowFirstChunkFinish: (() => void) | null = null;
+    let firstAttempt = true;
+
+    adapter.remoteSize = vi.fn(async () => 4096);
+    adapter.openLocalRead = vi.fn((_path, offset) => {
+      openOffsets.push(offset);
+      if (firstAttempt) {
+        firstAttempt = false;
+        return new Readable({
+          read() {
+            if (!allowFirstChunkFinish) {
+              this.push(Buffer.alloc(4096));
+              allowFirstChunkFinish = () => this.push(null);
+            }
+          },
+        });
+      }
+      return Readable.from(Buffer.alloc(4096));
+    });
+
+    const engine = new TransferEngine(adapter, { concurrency: 1, emit: () => {} });
+    const task = engine.enqueue({
+      profileId: 'p1', direction: 'upload', localPath: 'D:\\big.bam', remotePath: '/data/big.bam',
+      temporaryPath: '/data/.big.bam.part', totalBytes: 8192, transferredBytes: 0,
+      conflictPolicy: 'overwrite', verificationMode: 'size', retryCount: 0,
+    });
+
+    await engine.resume(task.id, 'session-1');
+    await new Promise(r => setTimeout(r, 30));
+    await engine.pause(task.id);
+
+    expect(engine.getTask(task.id)?.state).toBe('paused');
+    expect(engine.getTask(task.id)?.conflictPolicy).toBe('resume');
+
+    await engine.resume(task.id, 'session-1');
+    await engine.waitForIdle();
+
+    expect(openOffsets).toEqual([0, 4096]);
+    expect(engine.getTask(task.id)?.state).toBe('completed');
+  });
+
+  it('forceRemove cancels and removes a running transfer in one call', async () => {
+    const adapter = defaultAdapter();
+    const unlinkSpy = vi.fn(async () => {});
+    adapter.remoteUnlink = unlinkSpy;
+    adapter.openLocalRead = () => new Readable({ read() { /* stays open */ } });
+    const events: string[] = [];
+    const engine = new TransferEngine(adapter, {
+      concurrency: 1,
+      emit: (ev) => events.push(ev),
+    });
+
+    const task = engine.enqueue({
+      profileId: 'p1', direction: 'upload', localPath: 'D:\\hang.bam', remotePath: '/data/hang.bam',
+      temporaryPath: '/data/.hang.bam.part', totalBytes: 4096, transferredBytes: 0,
+      conflictPolicy: 'overwrite', verificationMode: 'size', retryCount: 0,
+    });
+    await engine.resume(task.id, 'session-1');
+    expect(engine.getTask(task.id)?.state).toBe('running');
+
+    await engine.forceRemove(task.id);
+    expect(engine.getTask(task.id)).toBeUndefined();
+    expect(unlinkSpy).toHaveBeenCalledWith('/data/.hang.bam.part', 'session-1');
+    expect(events).toContain('transfer:removed');
   });
 });
 

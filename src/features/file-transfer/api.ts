@@ -197,7 +197,8 @@ export async function listTransfers(
   sessionId: string,
 ): Promise<TransferTask[]> {
   const res = await request('/api/transfers', sessionId);
-  return handleResponse(res);
+  const data: { transfers: TransferTask[] } = await handleResponse(res);
+  return data.transfers;
 }
 
 export async function enqueueTransfer(
@@ -222,12 +223,14 @@ export async function enqueueTransfersBatch(
     TransferTask,
     'id' | 'state' | 'createdAt' | 'updatedAt' | 'bytesPerSecond'
   >[],
+  onFailure?: (failures: Array<{ index: number; message: string }>) => void,
 ): Promise<TransferTask[]> {
   const res = await request('/api/transfers/batch', sessionId, {
     method: 'POST',
     body: JSON.stringify(inputs),
   });
   const data = await handleResponse(res);
+  if (data.failures?.length) onFailure?.(data.failures);
   return data.transfers || data;
 }
 
@@ -287,8 +290,10 @@ export async function retryTransfer(
 export async function removeTransfer(
   sessionId: string,
   taskId: string,
+  options?: { force?: boolean },
 ): Promise<void> {
-  const res = await request(`/api/transfers/${taskId}`, sessionId, {
+  const qs = options?.force ? '?force=1' : '';
+  const res = await request(`/api/transfers/${taskId}${qs}`, sessionId, {
     method: 'DELETE',
   });
   await handleResponse(res);

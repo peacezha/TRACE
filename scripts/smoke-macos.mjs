@@ -6,8 +6,10 @@ import assert from 'node:assert/strict';
 import * as asar from '@electron/asar';
 
 if (process.platform !== 'darwin' || !process.env.CI) throw new Error('Run the Mac package smoke test only on the isolated CI runner');
+const pkgMeta = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8'));
+const productName = pkgMeta.build?.productName || pkgMeta.productName || 'TRACE';
 const output = path.resolve(`release-mac-${process.arch}`);
-const app = path.join(output, process.arch === 'arm64' ? 'mac-arm64' : 'mac', 'TRACE.app');
+const app = path.join(output, process.arch === 'arm64' ? 'mac-arm64' : 'mac', `${productName}.app`);
 const resources = path.join(app, 'Contents', 'Resources');
 const bundledNode = path.join(resources, 'app.asar.unpacked', 'vendor', 'node-runtime', 'node');
 const dshBin = path.join(resources, 'app.asar.unpacked', 'vendor', 'dsh', 'lib', 'bin.js');
@@ -30,7 +32,7 @@ const port = await new Promise(resolve => {
 });
 const appEnv = { ...process.env, PORT: String(port), TRACE_WEB_MODE: '', TRACE_HOST: '' };
 delete appEnv.ELECTRON_RUN_AS_NODE;
-const child = spawn(path.join(app, 'Contents', 'MacOS', 'TRACE'), [], {
+const child = spawn(path.join(app, 'Contents', 'MacOS', productName), [], {
   env: appEnv,
   stdio: ['ignore', 'pipe', 'pipe'],
 });

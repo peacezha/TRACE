@@ -301,33 +301,51 @@ export const clusterContext = new ClusterContextProvider();
 // 状态机（按技能文档）：WAITING 等待调度 / PENDING 排队 / RUNNING 运行 /
 // STOPPED 已停止 / SSTOPPED 系统停止 / FAILED 失败 / SUCCEEDED 成功。
 // SSTOPPED 含子串 STOPPED，交替匹配必须把长词放前面（\b 已保证不互串，顺序是双保险）。
-const DONAU_STATUS_RE = /\b(SSTOPPED|WAITING|PENDING|RUNNING|STOPPED|FAILED|SUCCEEDED)\b/i;
+// Donau 官方状态：WAITING/PENDING/RUNNING/STOPPED/SSTOPPED/FAILED/SUCCEEDED；
+// 另收常见短别名（RUN/PEND/DONE/EXIT/SUSP*）与大小写变体，防止版本差异导致整表为空。
+const DONAU_STATUS_RE = /\b(SSTOPPED|SUSPENDED|SSUSPENDED|USUSPENDED|WAITING|PENDING|RUNNING|STOPPED|FAILED|SUCCEEDED|RUN|PEND|DONE|EXIT|SUSP)\b/i;
 
 export function normalizeDonauStatus(raw: string): JobEntry['status'] {
   switch (raw.trim().toUpperCase()) {
-    case 'RUNNING': return 'RUN';
+    case 'RUNNING':
+    case 'RUN': return 'RUN';
     case 'WAITING':
-    case 'PENDING': return 'PEND';
-    case 'SUCCEEDED': return 'DONE';
+    case 'PENDING':
+    case 'PEND':
+    case 'QUEUED': return 'PEND';
+    case 'SUCCEEDED':
+    case 'DONE': return 'DONE';
     case 'FAILED':
     case 'STOPPED':
-    case 'SSTOPPED': return 'EXIT';
+    case 'SSTOPPED':
+    case 'EXIT': return 'EXIT';
+    case 'SUSPENDED':
+    case 'SSUSPENDED':
+    case 'USUSPENDED':
+    case 'SUSP': return 'PEND';
     default: return 'UNKNOWN';
   }
 }
 
+/** djob 输出里常见的鉴权/配置失败话术：token 缺失、未 dconfig、权限不足等。 */
+const DONAU_AUTH_ERROR_RE = /dconfig|token|unauthori[sz]ed|permission denied|认证|密码|鉴权|登录/i;
+
 /**
- * 容错解析 `djob` 列表输出。没有真实 djob 输出样例可参照（文档只给出状态名与
- * --output 可用列名），因此不写死列位置：
- * 1. 优先按文档 alias 的列序 `jobId name user state queue …` 整行匹配；
- * 2. 否则退化为"行内含状态关键词 + 首个纯数字 token 作为作业号"。
+ * 容错解析 `djob` 列表输出。列序以华为官方文档为准（JOB_ID JOB_NAME USER JOB_STATE QUEUE …），
+ * 但不写死列位置：
+ * 1. 优先按文档列序 `jobId name user state queue …` 整行匹配；
+ * 2. 否则退化为"行内含状态关键词 + 首个纯数字 token 作为作业号"；
+ * 3. 仍解析不出但输出非空：若是鉴权/配置类话术则抛错（让界面显示真实原因，
+ *    比如"djob 需要先 dconfig 获取 token"）；其余内容行作为 UNKNOWN 行原样展示——
+ *    绝不静默返回空表让用户以为"没有任务"。
  */
 export function parseDjobOutput(raw: string): JobEntry[] {
   const out: JobEntry[] = [];
   const seen = new Set<string>();
+  const unparsed: string[] = [];
   for (const line of raw.split(/\r?\n/)) {
     if (!line.trim()) continue;
-    const row = line.match(/^\s*(\d+)\s+(\S+)\s+\S+\s+(SSTOPPED|WAITING|PENDING|RUNNING|STOPPED|FAILED|SUCCEEDED)\s+(\S+)/i);
+    const row = line.match(/^\s*(\d+)\s+(\S+)\s+\S+\s+(SSTOPPED|SUSPENDED|SSUSPENDED|USUSPENDED|WAITING|PENDING|RUNNING|STOPPED|FAILED|SUCCEEDED|RUN|PEND|DONE|EXIT|SUSP)\s+(\S+)/i);
     if (row) {
       if (seen.has(row[1])) continue;
       seen.add(row[1]);
@@ -335,16 +353,30 @@ export function parseDjobOutput(raw: string): JobEntry[] {
       continue;
     }
     const statusMatch = line.match(DONAU_STATUS_RE);
-    if (!statusMatch) continue;
+    if (!statusMatch) {
+      // 表头/分隔线跳过；其余内容行记入兜底候选
+      if (!/^\s*(JOB_?ID|JOBID)\b/i.test(line) && !/^[-—\s=]+$/.test(line)) unparsed.push(line.trim());
+      continue;
+    }
     const tokens = line.trim().split(/\s+/);
     const idIdx = tokens.findIndex(t => /^\d+$/.test(t));
-    if (idIdx < 0) continue;
+    if (idIdx < 0) { unparsed.push(line.trim()); continue; }
     const jobId = tokens[idIdx];
     if (seen.has(jobId)) continue;
     seen.add(jobId);
     const statusToken = statusMatch[1].toUpperCase();
     const name = tokens.slice(idIdx + 1).find(t => t.toUpperCase() !== statusToken && !/^\d+$/.test(t) && !/[:=]/.test(t));
     out.push({ jobId, name: name || `Job ${jobId}`, status: normalizeDonauStatus(statusToken), cores: 0, queue: '', runtime: '' });
+  }
+  if (out.length === 0 && unparsed.length > 0) {
+    const joined = unparsed.join('\n');
+    if (DONAU_AUTH_ERROR_RE.test(joined)) {
+      throw new Error(`djob 未返回作业列表，疑似鉴权/配置问题（在多瑙集群上通常需要先执行 dconfig 获取 token）。原始输出：${joined.slice(0, 300)}`);
+    }
+    // 未知但确有内容的输出：原样展示，避免"空列表"假象
+    unparsed.slice(0, 100).forEach((line, i) => {
+      out.push({ jobId: `raw-${i + 1}`, name: line.slice(0, 120), status: 'UNKNOWN', cores: 0, queue: '', runtime: '' });
+    });
   }
   return out;
 }
