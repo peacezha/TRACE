@@ -10,6 +10,10 @@ on:
         description: Also build the optional single-user private web package
         type: boolean
         default: false
+      reuse_run_id:
+        description: Optional existing run ID to publish already-built Mac artifacts without rebuilding
+        type: string
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -17,6 +21,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   mac:
+    if: ${{ inputs.reuse_run_id == '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -59,7 +64,7 @@ jobs:
           if-no-files-found: error
           compression-level: 0
   web:
-    if: inputs.include_private_web
+    if: ${{ inputs.include_private_web && inputs.reuse_run_id == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -93,7 +98,7 @@ jobs:
           compression-level: 0
   publish:
     needs: [mac, web]
-    if: always() && inputs.publish && needs.mac.result == 'success' && (needs.web.result == 'success' || needs.web.result == 'skipped')
+    if: always() && inputs.publish && ((inputs.reuse_run_id != '') || (needs.mac.result == 'success' && (needs.web.result == 'success' || needs.web.result == 'skipped')))
     concurrency:
       group: trace-release-assets-${{ github.ref }}
       cancel-in-progress: false
@@ -101,15 +106,26 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22.17.1
       - uses: actions/download-artifact@v4
+        if: ${{ inputs.reuse_run_id == '' }}
         with:
           path: platform-artifacts
           merge-multiple: true
+      - name: Download artifacts from existing run
+        if: ${{ inputs.reuse_run_id != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p platform-artifacts
+          gh run download "${{ inputs.reuse_run_id }}" -n mac-arm64 -n mac-x64 -D platform-artifacts
+          find platform-artifacts -mindepth 2 -type f -exec mv -t platform-artifacts {} +
+          ls -lh platform-artifacts
       - run: node scripts/publish-platform-assets.mjs platform-artifacts
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
