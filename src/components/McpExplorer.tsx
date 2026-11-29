@@ -75,13 +75,13 @@ export interface McpExplorerProps {
 }
 
 const PRESET_BADGE_STYLE: Record<string, string> = {
-  gene: 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300',
-  pangenome: 'border-violet-500/35 bg-violet-500/10 text-violet-300',
-  variant: 'border-amber-500/35 bg-amber-500/10 text-amber-300',
-  trait: 'border-sky-500/35 bg-sky-500/10 text-sky-300',
-  sequence: 'border-pink-500/35 bg-pink-500/10 text-pink-300',
-  literature: 'border-indigo-500/35 bg-indigo-500/10 text-indigo-300',
-  overview: 'border-teal-500/35 bg-teal-500/10 text-teal-300',
+  gene: 'bio-pill-emerald',
+  pangenome: 'bio-pill-violet',
+  variant: 'bio-pill-amber',
+  trait: 'bio-pill-sky',
+  sequence: 'bio-pill-rose',
+  literature: 'bio-pill-indigo',
+  overview: 'bio-pill-teal',
 };
 
 export default function McpExplorer({
@@ -535,13 +535,13 @@ export default function McpExplorer({
         )}
       </div>
 
-      {/* AskWheat-style Federated Quick Query & Visual Presets */}
+      {/* Federated Quick Query & Visual Presets */}
       {activeServer?.presets && activeServer.presets.length > 0 && (
         <div className="rounded-xl border border-scholar-700/80 bg-scholar-950/75 p-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <Dna className="h-4 w-4 text-emerald-400" />
-              <span className="text-xs font-semibold text-scholar-50">AskWheat 快捷查询与可视化场景</span>
+              <Dna className="h-4 w-4 text-[var(--color-ok)]" />
+              <span className="text-xs font-semibold text-scholar-50">{activeServer.name} 快捷查询与可视化场景</span>
               <span className="text-[11px] text-scholar-400">输入基因名 / Traes ID / 性状，再点击任意场景卡片立即出图</span>
             </div>
           </div>

@@ -254,11 +254,13 @@ describe('WebApisPanel 端点折叠与试一下', () => {
       expect(body).toEqual({ service: 'ncbi-eutils', endpoint: 'esearch', params: { db: 'pubmed', term: 'cancer', retmode: 'json' } });
     });
 
-    // 结果区：状态码 / 耗时 / JSON 美化
+    // 结果区：默认直接进入结构化可视化（含状态码 / 耗时 / 结构化卡片，而非裸 JSON <pre>）
     const result = await within(card).findByTestId('webapi-try-result-ncbi-eutils-esearch');
     expect(result.textContent).toContain('200');
     expect(result.textContent).toContain('87ms');
     expect(result.textContent).toContain('esearchresult');
+    expect(within(result).getByTestId('data-result-visualizer')).toBeInTheDocument();
+    expect(result.querySelector('pre')).toBeNull();
   });
 });
 
@@ -288,13 +290,15 @@ describe('WebApisPanel 全部测试', () => {
   });
 });
 
-describe('WebApisPanel 仿 askWheat 联邦可视化中心与自定义参数调试', () => {
+describe('WebApisPanel 生信多库可视化检索与自定义参数调试', () => {
   it('联邦检索展示跨库结果分布图、分面筛选侧栏，勾选数据库分面可精确过滤命中条目', async () => {
     const impl = mockFetch();
     render(<WebApisPanel />);
     await screen.findByTestId('webapi-card-ncbi-eutils');
 
     const hub = screen.getByTestId('bio-federated-hub');
+    expect(hub.textContent).not.toContain('仿 askWheat');
+    expect(hub.textContent).not.toContain('8 大生信功能集合');
     const searchInput = within(hub).getByLabelText('生信全库联邦检索');
     fireEvent.change(searchInput, { target: { value: 'TP53' } });
     fireEvent.click(within(hub).getByTestId('federated-search-submit'));

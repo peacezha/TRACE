@@ -60,16 +60,17 @@ for (const name of files) {
   console.log('uploaded and verified:', name, size);
 }
 const heading = '## Mac 安装包与 Linux 网页部署（扩展发布）';
-if (!release.body?.includes(heading)) {
+const armDmgName = prefix + 'mac-arm64.dmg';
+if (!release.body?.includes(heading) && !release.body?.includes(armDmgName)) {
   const body = (release.body || '') + '\n\n' + heading + '\n\n'
     + '- Apple 芯片：' + prefix + 'mac-arm64.dmg；Intel：' + prefix + 'mac-x64.dmg。未配置 Apple 签名/公证；首次打开须按系统提示确认，当前手动更新。\n'
     + (files.includes(prefix + 'web-linux-x64.tar.gz') ? '- Linux 私有网页部署：' + prefix + 'web-linux-x64.tar.gz，单用户工作台；面向大众请用 public-web 包。\n' : '')
-    + '- Linux 公共网页部署：' + prefix + 'public-web-linux-x64-node20.tar.gz，Node.js 20 部署包。\n'
+    + (files.includes(prefix + 'public-web-linux-x64-node20.tar.gz') ? '- Linux 公共网页部署：' + prefix + 'public-web-linux-x64-node20.tar.gz，Node.js 20 部署包。\n' : '')
     + '- [安装与部署说明](https://github.com/peacezha/TRACE/blob/main/docs/MAC_WEB_DEPLOYMENT.md)。公网须使用 HTTPS 或 SSH 隧道。\n'
     + '- Windows 安装包和 latest.yml 保持不变；附平台产物 SHA-256 与构建来源。\n';
   const updated = await fetch(`https://api.github.com/repos/${repository}/releases/${release.id}`, {
-    method: 'PATCH', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ body, tag_name: tag, target_commitish: release.target_commitish }),
+    method: 'PATCH', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ body }),
   });
-  if (!updated.ok) throw new Error('Release notes update failed: ' + updated.status);
+  if (!updated.ok) console.warn('Release notes update skipped: HTTP ' + updated.status);
 }
 console.log('Platform release completed:', release.html_url);

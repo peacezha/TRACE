@@ -51,6 +51,29 @@
   --color-ok: #1f7a4a;
   --color-warn: #a15c07;
   --login-bg: linear-gradient(150deg, #fcfaf6 0%, #f3f0eb 55%, #eae6de 100%);
+
+  /* ── Code Block & Syntax Palette (Light: Soft Warm-Stone Paper, high readability) ── */
+  --code-bg: #f3efe7;
+  --code-header-bg: #e9e3d8;
+  --code-border: #dad2c5;
+  --code-header-border: #ddd6c9;
+  --code-ink: #231f1b;
+  --code-muted: #696057;
+  --code-copy-bg: rgb(75 65 107 / 0.07);
+  --code-copy-hover-bg: rgb(75 65 107 / 0.14);
+  --code-copy-hover-ink: #392f53;
+  --inline-code-bg: #efeae1;
+  --inline-code-border: #ded7ca;
+  --inline-code-ink: #5a2d6b;
+  --syn-comment: #7c746a;
+  --syn-keyword: #6d28d9;
+  --syn-string: #0f766e;
+  --syn-number: #b45309;
+  --syn-fn: #1d4ed8;
+  --syn-flag: #9a3412;
+  --syn-var: #be185d;
+  --syn-operator: #57534e;
+  --syn-tag: #0369a1;
 }
 
 /* ── 深色模式：暖炭黑 + 柔和紫丁香（文字按钮采用深色前景色，确保 > 8:1 对比度）── */
@@ -94,6 +117,29 @@
   --color-ok: #4ade80;
   --color-warn: #fbbf24;
   --login-bg: linear-gradient(150deg, #1a191c 0%, #222125 55%, #1a191c 100%);
+
+  /* ── Code Block & Syntax Palette (Dark: Deep Recessed Plum-Obsidian, distinct from #1c1b1f) ── */
+  --code-bg: #131218;
+  --code-header-bg: #1b1923;
+  --code-border: #322e3d;
+  --code-header-border: #2a2634;
+  --code-ink: #ebe7f2;
+  --code-muted: #9f96ad;
+  --code-copy-bg: rgb(196 178 236 / 0.1);
+  --code-copy-hover-bg: rgb(196 178 236 / 0.2);
+  --code-copy-hover-ink: #f5f2fb;
+  --inline-code-bg: #2a2635;
+  --inline-code-border: #3e384e;
+  --inline-code-ink: #d9c8ff;
+  --syn-comment: #8c849c;
+  --syn-keyword: #c4b5fd;
+  --syn-string: #6ee7b7;
+  --syn-number: #fcd34d;
+  --syn-fn: #93c5fd;
+  --syn-flag: #fdba74;
+  --syn-var: #f9a8d4;
+  --syn-operator: #aba4b8;
+  --syn-tag: #7dd3fc;
 }
 
 /* ---- Base ---- */
@@ -279,7 +325,7 @@ body {
 .rich-card pre code {
   font-family: "JetBrains Mono", ui-monospace, monospace;
   tab-size: 2;
-  color: var(--color-scholar-100);
+  color: var(--code-ink);
 }
 /* ── Conversation Markdown ─────────────────────────────────── */
 .trace-markdown { min-width: 0; overflow-wrap: anywhere; }
@@ -412,68 +458,124 @@ body {
   border: 1px solid rgb(var(--accent-rgb) / 0.2);
 }
 .trace-markdown a.trace-link-web:hover { background: rgb(var(--accent-rgb) / 0.16); }
-.trace-markdown .trace-code-block {
-  margin: 0.65rem 0;
-  border: 1px solid var(--color-scholar-600);
-  border-radius: 0.45rem;
+.trace-markdown .trace-code-block,
+.trace-code-block {
+  margin: 0.7rem 0;
+  border: 1px solid var(--code-border);
+  border-radius: 0.6rem;
   overflow: hidden;
-  background: var(--color-scholar-900);
+  background: var(--code-bg);
+  box-shadow: 0 1px 2px rgb(var(--scrim-rgb) / 0.05);
 }
-.trace-markdown .trace-code-header {
+.trace-markdown .trace-code-header,
+.trace-code-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0.28rem 0.65rem;
-  background: var(--color-scholar-800);
-  border-bottom: 1px solid var(--color-scholar-700);
-  font-size: 0.7rem;
-  color: var(--color-scholar-400);
+  gap: 0.5rem;
+  padding: 0.4rem 0.75rem;
+  background: var(--code-header-bg);
+  border-bottom: 1px solid var(--code-header-border);
+  font-size: 0.72rem;
+  color: var(--code-muted);
 }
-.trace-markdown .trace-code-lang {
-  font-family: "JetBrains Mono", ui-monospace, monospace;
-  text-transform: lowercase;
-  font-weight: 500;
-}
-.trace-markdown .trace-code-copy {
+.trace-markdown .trace-code-lang,
+.trace-code-lang {
   display: inline-flex;
   align-items: center;
-  gap: 0.25rem;
-  padding: 0.1rem 0.35rem;
-  border-radius: 0.25rem;
-  color: var(--color-scholar-300);
-  transition: background-color 0.12s ease, color 0.12s ease;
+  gap: 0.35rem;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  text-transform: lowercase;
+  font-weight: 600;
+  letter-spacing: 0.015em;
+  color: var(--code-muted);
 }
-.trace-markdown .trace-code-copy:hover {
-  background: var(--color-scholar-700);
-  color: var(--color-scholar-50);
+.trace-markdown .trace-code-copy,
+.trace-code-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  padding: 0.16rem 0.48rem;
+  border-radius: 0.32rem;
+  border: 1px solid transparent;
+  background: var(--code-copy-bg);
+  color: var(--code-muted);
+  font-size: 0.72rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
-.trace-markdown .trace-code-block pre {
+.trace-markdown .trace-code-copy:hover,
+.trace-code-copy:hover {
+  background: var(--code-copy-hover-bg);
+  border-color: var(--code-border);
+  color: var(--code-copy-hover-ink);
+}
+.trace-markdown .trace-code-copy[data-copied="true"],
+.trace-code-copy[data-copied="true"] {
+  color: var(--color-ok);
+}
+.trace-markdown .trace-code-block pre,
+.trace-code-block pre {
   margin: 0;
   border: 0;
   border-radius: 0;
+  background: var(--code-bg);
+  color: var(--code-ink);
+  padding: 0.85rem 1rem;
+  overflow-x: auto;
+  line-height: 1.62;
+  tab-size: 2;
+}
+.trace-code-surface {
+  background: var(--code-bg);
+  border: 1px solid var(--code-border);
+  color: var(--code-ink);
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  tab-size: 2;
 }
 .trace-markdown pre {
   max-width: 100%;
-  margin: 0.65rem 0;
-  padding: 0.75rem;
+  margin: 0.7rem 0;
+  padding: 0.85rem 1rem;
   overflow: auto;
-  /* 代码块要和页面底色拉开：面板底 + 可见边框 + 亮文字，不再灰蒙蒙 */
-  border: 1px solid var(--color-scholar-600);
-  border-radius: 0.375rem;
-  background: var(--color-scholar-900);
-  color: var(--color-scholar-100);
+  border: 1px solid var(--code-border);
+  border-radius: 0.55rem;
+  background: var(--code-bg);
+  color: var(--code-ink);
+  line-height: 1.62;
+  tab-size: 2;
 }
 .trace-markdown code {
-  border-radius: 0.25rem;
-  /* 行内代码：亮一档的底 + 细边 + 亮文字 */
-  background: var(--color-scholar-800);
-  border: 1px solid var(--color-scholar-700);
-  color: var(--color-scholar-100);
-  padding: 0.08rem 0.3rem;
+  border-radius: 0.3rem;
+  background: var(--inline-code-bg);
+  border: 1px solid var(--inline-code-border);
+  color: var(--inline-code-ink);
+  padding: 0.08rem 0.34rem;
   font-family: "JetBrains Mono", ui-monospace, monospace;
-  font-size: 0.82em;
+  font-size: 0.84em;
+  font-weight: 450;
 }
-.trace-markdown pre code { padding: 0; background: transparent; border: none; color: inherit; font-size: 0.78rem; }
+.trace-markdown pre code,
+.trace-code-block pre code {
+  padding: 0;
+  background: transparent;
+  border: none;
+  color: inherit;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 0.8125rem;
+  font-weight: 400;
+}
+/* ── Syntax Highlighting Tokens (Theme-Aware) ──────────────── */
+.trace-syn-comment  { color: var(--syn-comment); font-style: italic; }
+.trace-syn-keyword  { color: var(--syn-keyword); font-weight: 550; }
+.trace-syn-string   { color: var(--syn-string); }
+.trace-syn-number   { color: var(--syn-number); }
+.trace-syn-fn       { color: var(--syn-fn); }
+.trace-syn-flag     { color: var(--syn-flag); }
+.trace-syn-var      { color: var(--syn-var); }
+.trace-syn-operator { color: var(--syn-operator); }
+.trace-syn-tag      { color: var(--syn-tag); font-weight: 550; }
 /* Shared by Markdown replies, CSV previews and structured result tables. */
 .trace-table-scroll {
   max-width: 100%; overflow: auto; overscroll-behavior-x: contain;
@@ -523,3 +625,26 @@ body {
   background-size: 200% 100%;
   animation: card-shimmer 1.5s infinite;
 }
+
+/* ── Theme-Aware Bio Visualization Pills (WCAG AA+ in Light & Dark) ── */
+.bio-pill-emerald { border-color: rgb(16 185 129 / 0.35); background: rgb(16 185 129 / 0.12); color: #047857; }
+.bio-pill-sky     { border-color: rgb(14 165 233 / 0.35); background: rgb(14 165 233 / 0.12); color: #0369a1; }
+.bio-pill-amber   { border-color: rgb(245 158 11 / 0.38); background: rgb(245 158 11 / 0.13); color: #b45309; }
+.bio-pill-violet  { border-color: rgb(139 92 246 / 0.35); background: rgb(139 92 246 / 0.12); color: #6d28d9; }
+.bio-pill-rose    { border-color: rgb(244 63 94 / 0.35);  background: rgb(244 63 94 / 0.11);  color: #be123c; }
+.bio-pill-indigo  { border-color: rgb(99 102 241 / 0.35); background: rgb(99 102 241 / 0.12); color: #4338ca; }
+.bio-pill-teal    { border-color: rgb(20 184 166 / 0.35); background: rgb(20 184 166 / 0.12); color: #0f766e; }
+.bio-pill-cyan    { border-color: rgb(6 182 212 / 0.35);  background: rgb(6 182 212 / 0.12);  color: #0e7490; }
+.bio-pill-fuchsia { border-color: rgb(217 70 239 / 0.35); background: rgb(217 70 239 / 0.11); color: #a21caf; }
+.bio-pill-lime    { border-color: rgb(132 204 22 / 0.38); background: rgb(132 204 22 / 0.14); color: #4d7c0f; }
+
+[data-theme='dark'] .bio-pill-emerald { color: #6ee7b7; }
+[data-theme='dark'] .bio-pill-sky     { color: #7dd3fc; }
+[data-theme='dark'] .bio-pill-amber   { color: #fcd34d; }
+[data-theme='dark'] .bio-pill-violet  { color: #c4b5fd; }
+[data-theme='dark'] .bio-pill-rose    { color: #fda4af; }
+[data-theme='dark'] .bio-pill-indigo  { color: #a5b4fc; }
+[data-theme='dark'] .bio-pill-teal    { color: #5eead4; }
+[data-theme='dark'] .bio-pill-cyan    { color: #67e8f9; }
+[data-theme='dark'] .bio-pill-fuchsia { color: #f0abfc; }
+[data-theme='dark'] .bio-pill-lime    { color: #bef264; }

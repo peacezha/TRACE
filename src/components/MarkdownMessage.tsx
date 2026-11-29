@@ -21,6 +21,7 @@ import type { WebPanelRequest } from './WebPanelDrawer';
 import { buildChatFileViewUrls } from './rich-content/ContentFetcher';
 import HtmlArtifactCard from './rich-content/HtmlArtifactCard';
 import ImageLightbox from './ImageLightbox';
+import { highlightCode } from './codeHighlight';
 import { stripDsmlMarkup } from '../../shared/dsml';
 
 /** Agent 协议标签转 Markdown：<execute>→代码块，<done>/<ask>→加粗摘要；
@@ -218,7 +219,7 @@ function HtmlFenceLauncher({ html }: { html: string }) {
   );
 }
 
-/** 代码块渲染：带语言标签与一键复制栏，```html 完整页面围栏追加交互渲染入口 */
+/** 代码块渲染：主题自适应配色 + 轻量语法高亮 + 语言标签与一键复制栏，```html 完整页面围栏追加交互渲染入口 */
 function ChatPre({ node, children }: { node?: unknown; children?: React.ReactNode }) {
   const { lang, text, fullPageHtml } = extractCodeMeta(node);
   const [copied, setCopied] = useState(false);
@@ -231,25 +232,35 @@ function ChatPre({ node, children }: { node?: unknown; children?: React.ReactNod
   };
 
   return (
-    <div className="trace-code-block">
+    <div className="trace-code-block" data-code-lang={lang || 'text'}>
       {(lang || text.length > 0) && (
         <div className="trace-code-header">
-          <span className="trace-code-lang">{lang || 'text'}</span>
+          <span className="trace-code-lang">
+            <Code2 className="w-3.5 h-3.5 opacity-75 shrink-0" aria-hidden="true" />
+            <span>{lang || 'text'}</span>
+          </span>
           {text.length > 0 && (
             <button
               type="button"
               onClick={handleCopy}
               className="trace-code-copy"
+              data-copied={copied ? 'true' : undefined}
               title="复制代码"
               aria-label="复制代码"
             >
-              {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+              {copied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
               <span>{copied ? '已复制' : '复制'}</span>
             </button>
           )}
         </div>
       )}
-      <pre>{children}</pre>
+      <pre>
+        {text.length > 0 ? (
+          <code className={lang ? `language-${lang}` : undefined}>{highlightCode(text, lang)}</code>
+        ) : (
+          children
+        )}
+      </pre>
       {fullPageHtml !== null && <HtmlFenceLauncher html={fullPageHtml} />}
     </div>
   );

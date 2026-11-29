@@ -2778,7 +2778,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
                   {pendingCommandDirWarning && (
                     <p className="text-[10px] text-[var(--color-danger)] mt-1">⚠ 命令可能访问工作目录以外的路径</p>
                   )}
-                  <pre data-user-content="true" className="mt-1.5 p-2 bg-scholar-950 border border-scholar-700 rounded-md text-xs font-mono text-scholar-200 overflow-x-auto max-h-28 overflow-y-auto whitespace-pre-wrap break-all">
+                  <pre data-user-content="true" className="trace-code-surface mt-1.5 p-2.5 rounded-md text-xs overflow-x-auto max-h-28 overflow-y-auto whitespace-pre-wrap break-all leading-relaxed">
                     {pendingCommand}
                   </pre>
                 </div>

@@ -222,4 +222,38 @@ describe('MarkdownMessage html fences', () => {
     expect(callout?.textContent).toContain('建议');
     expect(callout?.textContent).toContain('Watkins');
   });
+
+  it('applies syntax highlighting tokens to fenced code blocks while preserving exact text', () => {
+    const bashSnippet = [
+      '#SBATCH --cpus-per-task=8',
+      '# Run alignment',
+      'bwa mem -t 8 "$REF" sample_R1.fq.gz > out.sam',
+    ].join('\n');
+    const pythonSnippet = [
+      '# Load counts',
+      'def filter_genes(df, min_tpm=1.5):',
+      '    return df[df["tpm"] >= min_tpm]',
+    ].join('\n');
+
+    const { container } = render(
+      <MarkdownMessage
+        content={`\`\`\`bash\n${bashSnippet}\n\`\`\`\n\n\`\`\`python\n${pythonSnippet}\n\`\`\``}
+      />,
+    );
+
+    const bashCode = container.querySelector('pre code.language-bash');
+    expect(bashCode?.textContent).toBe(bashSnippet);
+    expect(bashCode?.querySelector('.trace-syn-var')?.textContent).toContain('#SBATCH');
+    expect(bashCode?.querySelector('.trace-syn-comment')?.textContent).toContain('# Run alignment');
+    expect(bashCode?.querySelector('.trace-syn-keyword')?.textContent).toBe('bwa');
+    expect(bashCode?.querySelector('.trace-syn-flag')?.textContent).toBe('-t');
+    expect(bashCode?.querySelector('.trace-syn-string')?.textContent).toBe('"$REF"');
+
+    const pyCode = container.querySelector('pre code.language-python');
+    expect(pyCode?.textContent).toBe(pythonSnippet);
+    expect(pyCode?.querySelector('.trace-syn-keyword')?.textContent).toBe('def');
+    expect(pyCode?.querySelector('.trace-syn-fn')?.textContent).toBe('filter_genes');
+    expect(pyCode?.querySelector('.trace-syn-number')?.textContent).toBe('1.5');
+    expect(pyCode?.querySelector('.trace-syn-string')?.textContent).toBe('"tpm"');
+  });
 });

@@ -60,47 +60,48 @@ export default function FastaCard({ content }: CardProps) {
   const avgGC = records.length > 0 ? records.reduce((sum, r) => sum + r.gcContent, 0) / records.length : 0;
 
   return (
-    <div className="rich-card bg-zinc-900 border border-zinc-800 rounded-lg overflow-hidden">
-      <div className="flex items-center justify-between px-3 py-2 bg-zinc-800/50 border-b border-zinc-800">
-        <span className="text-xs text-zinc-300 flex items-center gap-1.5">
-          <Dna className="w-3.5 h-3.5 text-emerald-400" />
-          {content.fileName}
-          <span className="text-[10px] text-zinc-400">
+    <div className="rich-card rounded-lg overflow-hidden">
+      <div className="trace-code-header">
+        <span className="text-xs font-medium text-scholar-100 flex items-center gap-1.5 min-w-0">
+          <Dna className="w-3.5 h-3.5 text-[var(--color-ok)] shrink-0" />
+          <span className="truncate">{content.fileName}</span>
+          <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-[var(--inline-code-bg)] border border-[var(--inline-code-border)] text-[var(--inline-code-ink)]">
             {isFastqFile ? 'FASTQ' : 'FASTA'}
           </span>
         </span>
         <button
+          type="button"
           onClick={() => {
             const a = document.createElement('a');
             a.href = `/api/files/download?path=${encodeURIComponent(content.filePath)}`;
             a.download = content.fileName;
             a.click();
           }}
-          className="p-1 text-zinc-500 hover:text-zinc-300"
+          className="trace-code-copy"
           aria-label="下载文件"
         >
           <Download className="w-3 h-3" />
         </button>
       </div>
 
-      <div className="px-3 py-2 grid grid-cols-4 gap-2 text-center bg-zinc-950/50">
+      <div className="px-3 py-2 grid grid-cols-4 gap-2 text-center bg-scholar-950/60 border-b border-scholar-700/60">
         <div>
-          <div className="text-sm font-semibold text-emerald-400">{records.length}</div>
-          <div className="text-[10px] text-zinc-400">Sequences</div>
+          <div className="text-sm font-semibold text-[var(--color-ok)]">{records.length}</div>
+          <div className="text-[10px] text-scholar-400">Sequences</div>
         </div>
         <div>
-          <div className="text-sm font-semibold text-blue-400">{(totalBp / 1000).toFixed(1)}k</div>
-          <div className="text-[10px] text-zinc-400">Total bp</div>
+          <div className="text-sm font-semibold text-accent">{(totalBp / 1000).toFixed(1)}k</div>
+          <div className="text-[10px] text-scholar-400">Total bp</div>
         </div>
         <div>
-          <div className="text-sm font-semibold text-amber-400">{avgGC.toFixed(1)}%</div>
-          <div className="text-[10px] text-zinc-400">Avg GC</div>
+          <div className="text-sm font-semibold text-[var(--color-warn)]">{avgGC.toFixed(1)}%</div>
+          <div className="text-[10px] text-scholar-400">Avg GC</div>
         </div>
         <div>
-          <div className="text-sm font-semibold text-zinc-300">
+          <div className="text-sm font-semibold text-scholar-100">
             {records.length > 0 ? (totalBp / records.length).toFixed(0) : 0}
           </div>
-          <div className="text-[10px] text-zinc-400">Avg Length</div>
+          <div className="text-[10px] text-scholar-400">Avg Length</div>
         </div>
       </div>
 
@@ -108,23 +109,24 @@ export default function FastaCard({ content }: CardProps) {
         {records.slice(0, 20).map((rec, i) => (
           <div key={i} className="text-xs">
             <button
+              type="button"
               onClick={() => setExpandedIdx(expandedIdx === i ? null : i)}
-              className="w-full flex items-center gap-1.5 p-1.5 rounded hover:bg-zinc-800/50 text-left"
+              className="w-full flex items-center gap-1.5 p-1.5 rounded hover:bg-scholar-800/70 text-left"
             >
-              <ChevronDown className={`w-3 h-3 text-zinc-500 transition-transform ${expandedIdx === i ? '' : '-rotate-90'}`} />
-              <span className="text-zinc-300 truncate flex-1">{rec.header.slice(0, 60)}</span>
-              <span className="text-[10px] text-zinc-400 shrink-0">{rec.length}bp</span>
+              <ChevronDown className={`w-3 h-3 text-scholar-400 transition-transform ${expandedIdx === i ? '' : '-rotate-90'}`} />
+              <span className="text-scholar-100 truncate flex-1">{rec.header.slice(0, 60)}</span>
+              <span className="text-[10px] text-scholar-400 shrink-0">{rec.length}bp</span>
             </button>
             {expandedIdx === i && (
-              <div className="ml-5 mt-1 p-2 bg-zinc-950 rounded font-mono text-[11px] text-emerald-400 break-all max-h-32 overflow-y-auto">
+              <div className="ml-5 mt-1 p-2 trace-code-surface rounded text-[11px] text-[var(--syn-string)] break-all max-h-32 overflow-y-auto">
                 {rec.sequence.slice(0, 1000)}
-                {rec.sequence.length > 1000 && <span className="text-zinc-500"> ... ({rec.sequence.length - 1000} more bp)</span>}
+                {rec.sequence.length > 1000 && <span className="text-scholar-400"> ... ({rec.sequence.length - 1000} more bp)</span>}
               </div>
             )}
           </div>
         ))}
         {records.length > 20 && (
-          <div className="text-center text-[10px] text-zinc-400 py-1">
+          <div className="text-center text-[10px] text-scholar-400 py-1">
             ... 还有 {records.length - 20} 条序列
           </div>
         )}

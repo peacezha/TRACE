@@ -1,5 +1,5 @@
-// AskWheat-inspired Federated Bioinformatics Search & Functional Workbench Hub.
-// Brings all 55+ public bio WebAPIs + askWheat MCP together into one visual
+// Federated Bioinformatics Search & Functional Workbench Hub.
+// Brings all 55+ public bio WebAPIs + integrated MCP tools together into one visual
 // search bar, 8 curated functional tool tiles, faceted sidebar filters, live
 // cross-database SVG distribution charts, and expandable DataResultVisualizer cards.
 
@@ -17,6 +17,7 @@ import {
   FlaskConical,
   GitBranch,
   Globe,
+  LayoutGrid,
   Leaf,
   Loader2,
   MessageSquare,
@@ -24,6 +25,7 @@ import {
   Plug,
   Search,
   Sparkles,
+  Table2,
   X,
   XCircle,
 } from 'lucide-react';
@@ -165,19 +167,19 @@ interface FederatedSearchResult {
 }
 
 const DATA_TYPE_COLORS: Record<string, string> = {
-  '基因': 'border-emerald-500/35 bg-emerald-500/12 text-emerald-300',
-  '蛋白': 'border-sky-500/35 bg-sky-500/12 text-sky-300',
-  '通路': 'border-violet-500/35 bg-violet-500/12 text-violet-300',
-  '化合物': 'border-amber-500/35 bg-amber-500/12 text-amber-300',
-  '变异': 'border-rose-500/35 bg-rose-500/12 text-rose-300',
-  '文献': 'border-indigo-500/35 bg-indigo-500/12 text-indigo-300',
-  '结构域': 'border-cyan-500/35 bg-cyan-500/12 text-cyan-300',
-  '结构模型': 'border-fuchsia-500/35 bg-fuchsia-500/12 text-fuchsia-300',
-  '植物/作物': 'border-teal-500/35 bg-teal-500/12 text-teal-300',
-  '微生物': 'border-lime-500/35 bg-lime-500/12 text-lime-300',
+  '基因': 'bio-pill-emerald',
+  '蛋白': 'bio-pill-sky',
+  '通路': 'bio-pill-violet',
+  '化合物': 'bio-pill-amber',
+  '变异': 'bio-pill-rose',
+  '文献': 'bio-pill-indigo',
+  '结构域': 'bio-pill-cyan',
+  '结构模型': 'bio-pill-fuchsia',
+  '植物/作物': 'bio-pill-teal',
+  '微生物': 'bio-pill-lime',
 };
 
-const SOURCE_BAR_COLORS = ['#10b981', '#8b5cf6', '#38bdf8', '#f59e0b', '#ec4899', '#6366f1', '#14b8a6'];
+const SOURCE_BAR_COLORS = ['#059669', '#7c3aed', '#0284c7', '#d97706', '#db2777', '#4f46e5', '#0d9488'];
 
 function highlightMatch(text: string, query: string) {
   const q = query.trim();
@@ -214,6 +216,7 @@ export default function BioFederatedHub({
   const [selectedSpecies, setSelectedSpecies] = useState<string[]>([]);
   const [expandedHitIds, setExpandedHitIds] = useState<Record<string, boolean>>({});
   const [showBatchVisualizer, setShowBatchVisualizer] = useState(false);
+  const [hitViewMode, setHitViewMode] = useState<'cards' | 'table'>('cards');
 
   const currentToolMeta = useMemo(
     () => BIO_FUNCTION_TOOLS.find(t => t.id === activeTool) ?? BIO_FUNCTION_TOOLS[0],
@@ -292,19 +295,16 @@ export default function BioFederatedHub({
       className="flex flex-col gap-3.5 rounded-2xl border border-scholar-700/80 bg-gradient-to-b from-scholar-950/95 via-scholar-950/80 to-scholar-900/70 p-4"
       data-testid="bio-federated-hub"
     >
-      {/* Hero AskWheat-style Federated Search Bar */}
+      {/* Hero Federated Search Bar */}
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-sm font-semibold text-scholar-50">
-              生信联邦可视化检索中心 <span className="text-accent">· BioHub</span>
+              生信数据检索中心 <span className="text-accent">· BioHub</span>
             </h2>
-            <span className="rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
-              仿 askWheat 联邦检索 + 8 大生信功能集合
-            </span>
           </div>
           <p className="mt-0.5 text-[11px] text-scholar-400">
-            一次输入，并发检索基因、蛋白、3D 结构、代谢通路、化合物、变异、文献及 askWheat 小麦数据库，自动生成分面筛选与可视化视图
+            一次输入，并发检索基因、蛋白、3D 结构、代谢通路、化合物、变异、文献及植物基因组数据库，自动生成分面筛选与可视化视图
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -312,7 +312,7 @@ export default function BioFederatedHub({
             <button
               type="button"
               onClick={() => onOpenMcpWorkbench('gene-view')}
-              className="btn-ghost !px-2.5 !py-1 text-xs border border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/15"
+              className="btn-ghost !px-2.5 !py-1 text-xs border border-emerald-500/30 text-[var(--color-ok)] hover:bg-emerald-500/12"
             >
               <Plug className="h-3.5 w-3.5" /> askWheat MCP（81 工具）
             </button>
@@ -379,8 +379,8 @@ export default function BioFederatedHub({
         ))}
       </div>
 
-      {/* 8 Functional Workbench Collection Tiles (AskWheat #tools upgraded to interactive cards) */}
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4" role="group" aria-label="生信可视化功能集合">
+      {/* Functional Workbench Collection Tiles */}
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4" role="group" aria-label="生信数据检索模块">
         {BIO_FUNCTION_TOOLS.map(tool => {
           const Icon = tool.icon;
           const active = activeTool === tool.id;
@@ -412,17 +412,17 @@ export default function BioFederatedHub({
       </div>
 
       {error && (
-        <div className="rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-300" role="alert">
-          联邦检索失败：{error}
+        <div className="rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-[var(--color-danger)]" role="alert">
+          跨库检索失败：{error}
         </div>
       )}
 
-      {/* AskWheat-Style Live Federated Visual Results */}
+      {/* Live Federated Visual Results */}
       {result && (
         <div className="flex flex-col gap-3 border-t border-scholar-700/70 pt-3.5" data-testid="federated-results">
           {/* Top Visual Summary & Cross-DB Hit Distribution Chart */}
           <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_320px]">
-            <div className="flex flex-col justify-between gap-2.5 rounded-xl border border-scholar-700/70 bg-scholar-900/60 p-3">
+            <div className="flex flex-col justify-between gap-2.5 rounded-xl border border-scholar-700/70 bg-scholar-900/65 p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-xs text-scholar-200">
                   关键词 <strong className="font-mono text-scholar-50">“{result.query}”</strong> 共命中{' '}
@@ -432,13 +432,33 @@ export default function BioFederatedHub({
                   </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="inline-flex rounded-lg border border-scholar-700 bg-scholar-950 p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setHitViewMode('cards')}
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
+                        hitViewMode === 'cards' ? 'bg-accent/20 text-scholar-50 font-medium' : 'text-scholar-400 hover:text-scholar-200'
+                      }`}
+                    >
+                      <LayoutGrid className="h-3 w-3" /> 卡片
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setHitViewMode('table')}
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
+                        hitViewMode === 'table' ? 'bg-accent/20 text-scholar-50 font-medium' : 'text-scholar-400 hover:text-scholar-200'
+                      }`}
+                    >
+                      <Table2 className="h-3 w-3" /> 对比表
+                    </button>
+                  </div>
                   <button
                     type="button"
                     onClick={() => setShowBatchVisualizer(v => !v)}
                     className="btn-ghost !px-2.5 !py-1 text-[11px]"
                   >
                     <BarChart3 className="h-3.5 w-3.5 text-accent" />
-                    {showBatchVisualizer ? '收起总表/图表' : '整批图表与数据表'}
+                    {showBatchVisualizer ? '收起统计总览' : '统计总览'}
                   </button>
                   {onAskAi && (
                     <button
@@ -448,7 +468,7 @@ export default function BioFederatedHub({
                           `- [${h.sourceName}/${h.dataType}] ${h.title}${h.subtitle ? ` (${h.subtitle})` : ''}: ${h.description.slice(0, 140)}${h.url ? ` (${h.url})` : ''}`,
                         ).join('\n');
                         onAskAi(
-                          `我在生信联邦检索中心查询了“${result.query}”（模式：${currentToolMeta.label}），共获得 ${result.totalHits} 条跨库结果。请结合以下主要条目做综合生物学解读、关联分析并给出后续研究建议：\n\n${summaryRows}`,
+                          `我在生信数据检索中心查询了“${result.query}”（模式：${currentToolMeta.label}），共获得 ${result.totalHits} 条跨库结果。请结合以下主要条目做综合生物学解读、关联分析并给出后续研究建议：\n\n${summaryRows}`,
                         );
                       }}
                       className="btn-primary !px-2.5 !py-1 text-[11px]"
@@ -468,9 +488,9 @@ export default function BioFederatedHub({
                     className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-mono ${
                       src.ok
                         ? src.hitCount > 0
-                          ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                          ? 'bio-pill-emerald'
                           : 'border-scholar-700 bg-scholar-800/70 text-scholar-400'
-                        : 'border-red-500/30 bg-red-500/10 text-red-400'
+                        : 'border-red-500/30 bg-red-500/10 text-[var(--color-danger)]'
                     }`}
                   >
                     {src.ok ? <CheckCircle2 className="h-3 w-3 shrink-0" /> : <XCircle className="h-3 w-3 shrink-0" />}
@@ -483,9 +503,16 @@ export default function BioFederatedHub({
             </div>
 
             {/* Interactive SVG Hit Distribution Bar Chart */}
-            <div className="rounded-xl border border-scholar-700/70 bg-scholar-900/60 p-3">
-              <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-scholar-200">
-                <BarChart3 className="h-3.5 w-3.5 text-accent" /> 各数据库命中分布
+            <div className="rounded-xl border border-scholar-700/70 bg-scholar-900/65 p-3">
+              <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] font-semibold text-scholar-200">
+                <span className="flex items-center gap-1.5">
+                  <BarChart3 className="h-3.5 w-3.5 text-accent" /> 各数据库命中分布
+                </span>
+                {result.facets.dataTypes.length > 0 && (
+                  <span className="font-normal text-[10px] text-scholar-400">
+                    {result.facets.dataTypes.length} 类实体
+                  </span>
+                )}
               </div>
               <div className="flex flex-col gap-1">
                 {result.sources.map((src, idx) => {
@@ -519,7 +546,7 @@ export default function BioFederatedHub({
           {/* Optional Batch DataResultVisualizer */}
           {showBatchVisualizer && (
             <DataResultVisualizer
-              title={`联邦检索聚合视图 · ${result.query}`}
+              title={`跨库数据聚合视图 · ${result.query}`}
               subtitle={`${filteredHits.length} 条记录 · ${currentToolMeta.label}`}
               data={{
                 query: result.query,
@@ -624,11 +651,66 @@ export default function BioFederatedHub({
               )}
             </aside>
 
-            {/* Right Hit Stream */}
+            {/* Right Hit Stream (Card View or Comparison Table View) */}
             <div className="flex flex-col gap-2">
               {filteredHits.length === 0 ? (
                 <div className="rounded-xl border border-scholar-700/60 bg-scholar-900/40 py-10 text-center text-xs text-scholar-400">
                   没有符合当前筛选条件的记录；可尝试更换关键词或清除左侧分面筛选。
+                </div>
+              ) : hitViewMode === 'table' ? (
+                <div className="overflow-x-auto rounded-xl border border-scholar-700/75 bg-scholar-900/65">
+                  <table className="w-full border-collapse text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-scholar-700/70 bg-scholar-950/60 text-[11px] text-scholar-400">
+                        <th className="px-3 py-2 font-medium">条目</th>
+                        <th className="px-3 py-2 font-medium">类型</th>
+                        <th className="px-3 py-2 font-medium">数据库</th>
+                        <th className="px-3 py-2 font-medium">物种</th>
+                        <th className="px-3 py-2 font-medium">摘要说明</th>
+                        <th className="px-3 py-2 font-medium">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredHits.map(hit => {
+                        const typeStyle = DATA_TYPE_COLORS[hit.dataType] || 'border-scholar-600 bg-scholar-800 text-scholar-200';
+                        return (
+                          <tr key={hit.id} className="border-b border-scholar-800/60 hover:bg-scholar-800/40">
+                            <td className="max-w-[180px] px-3 py-2">
+                              <div className="truncate font-semibold text-scholar-50" title={hit.title}>{hit.title}</div>
+                              {hit.subtitle && <div className="truncate font-mono text-[10px] text-scholar-400">{hit.subtitle}</div>}
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-2">
+                              <span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${typeStyle}`}>{hit.dataType}</span>
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-2 text-[11px] text-scholar-200">{hit.sourceName}</td>
+                            <td className="max-w-[130px] truncate px-3 py-2 text-[11px] italic text-scholar-300">{hit.species || '—'}</td>
+                            <td className="max-w-[260px] truncate px-3 py-2 text-[11px] text-scholar-300" title={hit.description}>{hit.description}</td>
+                            <td className="whitespace-nowrap px-3 py-2">
+                              <div className="flex items-center gap-2">
+                                {hit.url && (
+                                  <button type="button" onClick={() => openUrl(hit.url!, hit.title)} className="text-[11px] text-accent hover:underline">
+                                    源页
+                                  </button>
+                                )}
+                                {hit.raw !== undefined && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setHitViewMode('cards');
+                                      setExpandedHitIds(prev => ({ ...prev, [hit.id]: true }));
+                                    }}
+                                    className="text-[11px] text-scholar-300 hover:text-scholar-50"
+                                  >
+                                    详情
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
                 </div>
               ) : (
                 filteredHits.map(hit => {

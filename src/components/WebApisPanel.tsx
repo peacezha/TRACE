@@ -6,7 +6,6 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  BarChart3,
   ChevronDown,
   ChevronRight,
   Database,
@@ -24,8 +23,6 @@ import BioFederatedHub from './BioFederatedHub';
 
 /** 与后端 server/webapis/health.ts 的缓存周期一致：超过视为过期，状态灯回退为“未测试” */
 const PROBE_TTL_MS = 10 * 60_000;
-/** 「试一下」结果在卡片内展示的字符上限（后端自身截断到 200k，这里只截展示） */
-const TRY_RESULT_DISPLAY_LIMIT = 500;
 
 type WebApiCategory =
   | 'genes-genomes'
@@ -117,23 +114,9 @@ type InvokeResult = InvokeSuccess | InvokeFailure;
 type StatusLevel = 'ok' | 'fail' | 'unknown';
 
 /** 状态灯语义：绿=最近探测可用；红=探测失败；黄=未测试或缓存已过期（超过 10 分钟） */
-/** 「试一下」结果 → 发给 AI 的正文(项目 tsconfig 非 strict,union 收窄不生效,用显式断言) */
-function tryBodyForAi(result: InvokeResult): string {
-  if (result.ok === true) return formatTryBody(result as InvokeSuccess).slice(0, 4000);
-  const failure = result as InvokeFailure;
-  return `调用失败:${failure.error.code} ${failure.error.message}`;
-}
-
 function statusOf(probe: ProbeState | undefined, stale: boolean): StatusLevel {
   if (!probe || stale) return 'unknown';
   return probe.ok ? 'ok' : 'fail';
-}
-
-/** 「试一下」结果正文：JSON 美化，文本原样，展示截断到 500 字符 */
-function formatTryBody(result: InvokeSuccess): string {
-  const raw = result.data !== undefined ? JSON.stringify(result.data, null, 2) : (result.text ?? '');
-  if (raw.length <= TRY_RESULT_DISPLAY_LIMIT) return raw;
-  return `${raw.slice(0, TRY_RESULT_DISPLAY_LIMIT)}\n…（已截断，完整结果由后端返回）`;
 }
 
 export default function WebApisPanel({
@@ -263,11 +246,11 @@ export default function WebApisPanel({
                 data-testid="webapis-tab-mcp"
                 className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 transition-colors ${
                   activeTab === 'mcp'
-                    ? 'bg-emerald-500/20 text-emerald-300 font-medium'
+                    ? 'bg-emerald-500/15 text-[var(--color-ok)] font-medium'
                     : 'text-scholar-400 hover:text-scholar-200'
                 }`}
               >
-                <Plug className="h-3.5 w-3.5" /> AskWheat &amp; MCP 可视化
+                <Plug className="h-3.5 w-3.5" /> MCP 数据工作台
               </button>
             </div>
             {activeTab === 'apis' && (
@@ -304,7 +287,7 @@ export default function WebApisPanel({
           />
         )}
 
-        {/* 公共生信 API 模式：上方为仿 askWheat 的联邦可视化检索 + 8 大功能集合，下方为全部 55+ 数据资源目录 */}
+        {/* 公共生信 API 模式：上方为多库并发检索与可视化中心，下方为全部 55+ 数据资源目录 */}
         {activeTab === 'apis' && (
           <>
             <BioFederatedHub
@@ -405,7 +388,7 @@ export default function WebApisPanel({
   );
 }
 
-/** 「试一下」结果视图：成功显示状态码/耗时/JSON 美化（支持一键展开结构化图表/表格可视化） */
+/** 「试一下」结果视图：默认直接呈现结构化可视化/图表/表格（需要原始 JSON 时可在视图内切换 JSON 页签） */
 function TryResultView({
   result,
   serviceName,
@@ -419,50 +402,27 @@ function TryResultView({
   onAskAi?: (text: string) => void;
   onOpenWebPanel?: (url: string, title?: string) => void;
 }) {
-  const [showVisual, setShowVisual] = useState(false);
   if ('error' in result) {
     return (
-      <p className="text-[10px] leading-4 text-red-500">
+      <p className="text-[11px] leading-4 text-[var(--color-danger)]">
         {result.error.code}: {result.error.message}
         {result.durationMs !== undefined ? ` · ${result.durationMs}ms` : ''}
       </p>
     );
   }
   return (
-    <>
-      <div className="flex items-center justify-between gap-2">
-        <p className="text-[10px] text-scholar-400">
-          HTTP <span className="text-emerald-500">{result.status}</span> · {result.durationMs}ms
-          {result.truncated ? ' · 后端已截断' : ''}
-        </p>
-        <button
-          type="button"
-          onClick={() => setShowVisual(v => !v)}
-          className="inline-flex items-center gap-1 text-[10px] text-accent hover:underline"
-        >
-          <BarChart3 className="h-3 w-3" /> {showVisual ? '精简 JSON' : '图表/表格视图'}
-        </button>
-      </div>
-      {showVisual ? (
-        <div className="mt-1.5">
-          <DataResultVisualizer
-            compact
-            title={`${serviceName || ''} · ${endpointName || ''}`}
-            data={result.data}
-            text={result.text}
-            statusCode={result.status}
-            durationMs={result.durationMs}
-            sourceUrl={result.url}
-            onAskAi={onAskAi}
-            onOpenWebPanel={onOpenWebPanel}
-          />
-        </div>
-      ) : (
-        <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap break-all font-mono text-[10px] leading-4 text-scholar-300">
-          {formatTryBody(result)}
-        </pre>
-      )}
-    </>
+    <DataResultVisualizer
+      compact
+      title={`${serviceName || ''} · ${endpointName || ''}`}
+      subtitle={result.truncated ? '结果较大，后端已截断展示' : undefined}
+      data={result.data}
+      text={result.text}
+      statusCode={result.status}
+      durationMs={result.durationMs}
+      sourceUrl={result.url}
+      onAskAi={onAskAi}
+      onOpenWebPanel={onOpenWebPanel}
+    />
   );
 }
 
@@ -713,7 +673,7 @@ function WebApiServiceCard({
                   )}
                   {result && (
                     <div
-                      className="mt-1.5 rounded border border-scholar-700/50 bg-scholar-950 p-1.5"
+                      className="mt-2"
                       data-testid={`webapi-try-result-${service.id}-${endpoint.id}`}
                     >
                       <TryResultView
@@ -723,16 +683,6 @@ function WebApiServiceCard({
                         onAskAi={onAskAi}
                         onOpenWebPanel={onOpenWebPanel}
                       />
-                      {onAskAi && (
-                        <button
-                          type="button"
-                          title="把这次调用的返回发给 AI 解读"
-                          onClick={() => onAskAi(`这是数据资源板块里 ${service.name} 的 ${endpoint.name} 端点(${endpoint.method} ${endpoint.path})的返回结果,帮我解读并给出结论:\n\n${tryBodyForAi(result)}`)}
-                          className="mt-1 flex items-center gap-1 text-[10px] text-accent hover:underline"
-                        >
-                          <MessageSquare className="h-3 w-3" /> 发给 AI 解读
-                        </button>
-                      )}
                     </div>
                   )}
                 </li>

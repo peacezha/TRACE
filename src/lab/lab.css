@@ -521,7 +521,7 @@
 .lab-markdown ul { list-style: disc; }
 .lab-markdown ol { list-style: decimal; }
 .lab-markdown a { text-decoration: underline; color: var(--lab-primary); }
-.lab-markdown pre { overflow: auto; background: var(--lab-active); padding: 6px; border-radius: 4px; }
+.lab-markdown pre { overflow: auto; background: var(--code-bg); border: 1px solid var(--code-border); color: var(--code-ink); padding: 8px 10px; border-radius: 6px; font-family: var(--font-mono); }
 .lab-markdown table { display: block; overflow-x: auto; border-collapse: collapse; }
 .lab-markdown th, .lab-markdown td { padding: 4px 6px; border: 1px solid var(--lab-line); }
 .lab-mobile-panel-close { display: none; }

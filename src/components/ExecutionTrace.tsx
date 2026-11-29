@@ -5,6 +5,7 @@
 import React, { useEffect, useState } from 'react';
 import { ChevronRight, TerminalSquare } from 'lucide-react';
 import { RichContentMessage, parseDshUiSpecText, DshUiSpecCard } from './rich-content';
+import { highlightCode } from './codeHighlight';
 
 export interface ExecutionTraceItem {
   message: { content: string };
@@ -103,7 +104,9 @@ export const ExecutionTrace = React.memo(function ExecutionTrace({ items, sessio
                   {dshUiSpec ? (
                     <DshUiSpecCard spec={dshUiSpec} sessionId={isRemote ? sessionId : undefined} local={!isRemote} workspace={workspace} />
                   ) : isCommand || isOutput ? (
-                    <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-scholar-700 bg-scholar-900 px-2.5 py-2 font-mono text-[11px] leading-5 text-scholar-100">{body || '（无输出）'}</pre>
+                    <pre className="trace-code-surface max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-lg px-2.5 py-2 text-[12px] leading-5">
+                      {body ? (isCommand ? highlightCode(body, 'bash') : body) : '（无输出）'}
+                    </pre>
                   ) : (
                     <div className="whitespace-pre-wrap break-words rounded-lg bg-scholar-800/55 px-2.5 py-2 text-[11px] leading-5 text-scholar-100">
                       {formattedCall || body}

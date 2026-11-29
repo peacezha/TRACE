@@ -22,12 +22,12 @@ export default function ImageCard({ content, onExpand }: CardProps) {
 
   if (error) {
     return (
-      <div className="rich-card p-3 bg-zinc-900 border border-zinc-800 rounded-lg">
+      <div className="rich-card p-3 rounded-lg">
         <div className="flex items-center justify-between mb-2">
-          <span className="text-xs text-zinc-300 truncate">{content.fileName}</span>
-          <span className="text-[10px] text-zinc-500">{(content.metadata.size / 1024).toFixed(0)}KB</span>
+          <span className="text-xs font-medium text-scholar-100 truncate">{content.fileName}</span>
+          <span className="text-[10px] text-scholar-400">{(content.metadata.size / 1024).toFixed(0)}KB</span>
         </div>
-        <div className="text-xs text-zinc-500 text-center py-4">
+        <div className="text-xs text-scholar-400 text-center py-4">
           图片加载失败
         </div>
       </div>
@@ -35,31 +35,33 @@ export default function ImageCard({ content, onExpand }: CardProps) {
   }
 
   return (
-    <div className="rich-card p-3 bg-zinc-900 border border-zinc-800 rounded-lg">
+    <div className="rich-card p-3 rounded-lg">
       <div className="flex items-center justify-between mb-2">
-        <span className="text-xs text-zinc-300 truncate flex-1">{content.fileName}</span>
+        <span className="text-xs font-medium text-scholar-100 truncate flex-1">{content.fileName}</span>
         <div className="flex items-center gap-1 shrink-0">
-          <span className="text-[10px] text-zinc-500">{(content.metadata.size / 1024).toFixed(0)}KB</span>
+          <span className="text-[10px] text-scholar-400">{(content.metadata.size / 1024).toFixed(0)}KB</span>
           {content.metadata.dimensions && (
-            <span className="text-[10px] text-zinc-600">
+            <span className="text-[10px] text-scholar-500">
               {content.metadata.dimensions.width}×{content.metadata.dimensions.height}
             </span>
           )}
           <button
+            type="button"
             onClick={onExpand}
-            className="p-1 text-zinc-500 hover:text-zinc-300"
+            className="p-1 text-scholar-400 hover:text-scholar-100 hover:bg-scholar-800 rounded"
             aria-label="放大图片"
           >
             <Maximize2 className="w-3.5 h-3.5" />
           </button>
           <button
+            type="button"
             onClick={() => {
               const a = document.createElement('a');
               a.href = downloadHref;
               a.download = content.fileName;
               a.click();
             }}
-            className="p-1 text-zinc-500 hover:text-zinc-300"
+            className="p-1 text-scholar-400 hover:text-scholar-100 hover:bg-scholar-800 rounded"
             aria-label="下载图片"
           >
             <Download className="w-3.5 h-3.5" />
@@ -68,16 +70,17 @@ export default function ImageCard({ content, onExpand }: CardProps) {
       </div>
       {isLarge && !loaded ? (
         <button
+          type="button"
           onClick={() => setLoaded(true)}
-          className="w-full py-8 text-center text-xs text-zinc-500 bg-zinc-950 rounded hover:bg-zinc-800 transition-colors"
+          className="w-full py-8 text-center text-xs text-scholar-400 bg-scholar-950 rounded hover:bg-scholar-800 transition-colors"
         >
           点击加载图片 ({(content.metadata.size / 1024).toFixed(0)}KB)
         </button>
       ) : (
-        <div className="relative bg-[#0a0a0a] rounded overflow-hidden">
+        <div className="relative bg-scholar-950 border border-scholar-700/60 rounded overflow-hidden">
           {!loaded && (
             <div className="absolute inset-0 flex items-center justify-center">
-              <Loader2 className="w-5 h-5 animate-spin text-zinc-600" />
+              <Loader2 className="w-5 h-5 animate-spin text-scholar-400" />
             </div>
           )}
           <img
