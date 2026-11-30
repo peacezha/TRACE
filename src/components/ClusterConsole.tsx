@@ -1,7 +1,8 @@
 import type { ReactNode } from 'react';
-import { Activity, ArrowUpRight, Cpu, HardDrive, Plus, Server, TerminalSquare } from 'lucide-react';
+import { Activity, ArrowUpRight, Cpu, HardDrive, Loader2, Plus, RefreshCw, Server, TerminalSquare, WifiOff } from 'lucide-react';
 import ClusterTabStrip, { type ClusterTabItem } from './ClusterTabStrip';
 import type { AllClusterJobsEntry } from '../hooks/useAllClusterJobs';
+import type { ComputeConnectionState } from './ComputeBackendDrawer';
 
 export interface RunningTaskBrief {
   id: string;
@@ -29,6 +30,10 @@ interface ClusterConsoleProps {
   /** 打开算力后台抽屉（资源管理） */
   onOpenBackend: () => void;
   hasCluster: boolean;
+  connectionState?: ComputeConnectionState;
+  disconnectError?: string;
+  otpRequired?: boolean;
+  onReconnect?: () => void;
   runningTasks?: RunningTaskBrief[];
   clusterJobsBySession?: Record<string, AllClusterJobsEntry>;
   onSelectTask?: (taskId: string) => void;
@@ -51,6 +56,10 @@ export default function ClusterConsole({
   onOpenFileTransfer,
   onOpenBackend,
   hasCluster,
+  connectionState = 'connected',
+  disconnectError,
+  otpRequired,
+  onReconnect,
   runningTasks = [],
   clusterJobsBySession,
   onSelectTask,
@@ -77,7 +86,36 @@ export default function ClusterConsole({
           />
         )}
         {sidebarManaged && <span className="truncate text-xs text-scholar-300">{hasCluster ? tabs.find(t => t.id === activeId)?.label : '计算资源'}</span>}
+        {hasCluster && connectionState !== 'connected' && (
+          <span
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+              connectionState === 'reconnecting'
+                ? 'border border-amber-500/40 bg-amber-500/12 text-[var(--color-warn)]'
+                : 'border border-[rgb(var(--danger-rgb)/0.4)] bg-[rgb(var(--danger-rgb)/0.12)] text-[var(--color-danger)]'
+            }`}
+            title={disconnectError || '集群连接已断开'}
+          >
+            {connectionState === 'reconnecting'
+              ? <Loader2 className="h-3 w-3 animate-spin" />
+              : <WifiOff className="h-3 w-3" />}
+            <span>{connectionState === 'reconnecting' ? '正在自动重连…' : '连接已断开'}</span>
+          </span>
+        )}
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
+          {hasCluster && connectionState !== 'connected' && onReconnect && (
+            <button
+              type="button"
+              onClick={onReconnect}
+              disabled={connectionState === 'reconnecting'}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/45 bg-amber-500/15 px-2.5 py-1.5 text-xs font-medium text-[var(--color-warn)] transition-colors hover:bg-amber-500/25 disabled:opacity-60"
+              data-testid="cluster-console-reconnect-btn"
+            >
+              {connectionState === 'reconnecting'
+                ? <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                : <RefreshCw className="h-3.5 w-3.5" />}
+              <span>{connectionState === 'reconnecting' ? '正在重连…' : otpRequired ? '输入验证码重连' : '立即重连'}</span>
+            </button>
+          )}
           {hasCluster && <div className="monitor-switch" role="group" aria-label="计算视图">
             <button type="button" aria-pressed={jobsOpen} onClick={() => { if (!jobsOpen) onToggleJobs(); }}>
               <Activity size={15} />作业监控

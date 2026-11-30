@@ -21,6 +21,11 @@ import { registerFileRoutes } from './server/files/registerFileRoutes';
 import { registerLocalFileRoutes } from './server/files/registerLocalFileRoutes';
 import { hasActiveTransfersForSession, registerTransferRoutes } from './server/transfers/registerTransferRoutes';
 import { pickSessionToEvict } from './server/cluster/sessionEviction';
+import {
+  ClusterAutoReconnector,
+  isOtpRequiredError,
+  type ClusterStatusEvent,
+} from './server/cluster/autoReconnect';
 import { registerNotificationRoutes } from './server/notifications/registerNotificationRoutes';
 import { jobWatcher } from './server/notifications/jobWatcher';
 import { registerWorkflowRoutes } from './server/workflows/registerWorkflowRoutes';
@@ -192,6 +197,8 @@ interface ActiveSession {
   reconnectPromise?: Promise<void>;
   /** 终端 socket 连接，用于把 AI 执行的命令回显到用户终端 */
   socket?: Socket;
+  /** SSH 重连成功后自动把已挂载终端绑定到新的 PTY 通道 */
+  onReconnected?: () => void;
 }
 
 const sessions = new Map<string, ActiveSession>();
@@ -680,6 +687,7 @@ async function createSession(
   while (sessions.size >= MAX_CLUSTER_SESSIONS) {
     const evictId = pickSessionToEvict(sessions.keys(), hasActiveTransfersForSession);
     if (!evictId) break;
+    autoReconnector.cancel(evictId);
     sessions.get(evictId)?.cluster.close();
     sessions.delete(evictId);
     jobWatcher.stop(evictId);
@@ -700,20 +708,32 @@ async function createSession(
   cluster.on('disconnected', (details?: { reason?: string }) => {
     const current = sessions.get(sessionId);
     if (current?.cluster === cluster) {
+      const reason = details?.reason || 'unknown';
       console.error(
         '[SSH:%s] session disconnected host=%s user=%s reason=%s',
         sessionId,
         credentials.host,
         credentials.username,
-        details?.reason || 'unknown',
+        reason,
       );
       jobWatcher.stop(sessionId);
       workflowRunSnapshotCache.delete(sessionId);
+      const disconnectMessage = reason === 'local-close'
+        ? 'SSH 连接已关闭。'
+        : 'SSH 主连接已断开，系统正在尝试自动恢复；也可点击手动重连。已提交的调度器作业不受影响。';
       io.to(workflowRunRoom(sessionId)).emit('ssh:disconnected', {
-        error: 'SSH 主连接已断开。网络恢复后可点击重连；已提交的调度器作业不受影响。',
+        sessionId,
+        reason,
+        error: disconnectMessage,
       });
+      if (reason !== 'local-close') {
+        autoReconnector.schedule(sessionId, reason, disconnectMessage);
+      } else {
+        autoReconnector.cancel(sessionId);
+      }
     }
   });
+  autoReconnector.markConnected(sessionId);
 
   return { success: true, sessionId, home };
 }
@@ -735,6 +755,68 @@ const io = new SocketIOServer(httpServer, {
 const WORKFLOW_RUN_UPDATED_EVENT = 'workflow:run-updated';
 const workflowRunRoom = (sessionId: string) => `workflow-runs:${sessionId}`;
 const workflowRunSnapshotCache = new Map<string, { expiresAt: number; runs: unknown[] }>();
+
+function buildClusterStatusPayload(sessionId: string, active?: ActiveSession): ClusterStatusEvent | null {
+  const session = active ?? getKnownSession(sessionId);
+  if (!session) return null;
+  const isConnected = session.cluster.state === 'connected';
+  const meta = autoReconnector.getMeta(sessionId, isConnected);
+  return {
+    sessionId,
+    host: session.info.host,
+    port: session.info.port,
+    username: session.info.username,
+    home: session.home,
+    ...meta,
+    state: isConnected ? 'connected' : meta.state,
+  };
+}
+
+function listAllClusterStatuses(): ClusterStatusEvent[] {
+  const result: ClusterStatusEvent[] = [];
+  for (const [id, active] of sessions) {
+    const payload = buildClusterStatusPayload(id, active);
+    if (payload) result.push(payload);
+  }
+  return result;
+}
+
+const autoReconnector = new ClusterAutoReconnector({
+  canReconnect: (sessionId) => {
+    const active = getKnownSession(sessionId);
+    return Boolean(active && active.cluster.state !== 'connected');
+  },
+  hasSavedTotp: (sessionId) => {
+    const active = getKnownSession(sessionId);
+    if (!active) return false;
+    const inMemory = getTransferCredentials(active.info.host, active.info.port, active.info.username);
+    return Boolean(inMemory?.totpSecret);
+  },
+  reconnect: async (sessionId) => {
+    const active = getKnownSession(sessionId);
+    if (!active) throw new Error('SSH session not found');
+    await reconnectKnownSession(sessionId, active);
+  },
+  onStatusChange: (sessionId, meta) => {
+    const active = getKnownSession(sessionId);
+    if (!active) return;
+    const payload: ClusterStatusEvent = {
+      sessionId,
+      host: active.info.host,
+      port: active.info.port,
+      username: active.info.username,
+      home: active.home,
+      ...meta,
+      state: active.cluster.state === 'connected' ? 'connected' : meta.state,
+    };
+    io.emit('cluster:status', payload);
+    if (payload.state === 'reconnecting') {
+      io.to(workflowRunRoom(sessionId)).emit('ssh:reconnecting', payload);
+    } else if (payload.state === 'connected') {
+      io.to(workflowRunRoom(sessionId)).emit('ssh:reconnected', payload);
+    }
+  },
+});
 
 /** 单个运行记录的增量事件；客户端无需为一个步骤变化重新扫描整个集群。 */
 function emitWorkflowRunChanged(sessionId: string, run: unknown): void {
@@ -953,13 +1035,26 @@ app.post('/api/cluster/scheduler/redetect', async (req, res) => {
  * /api/reconnect 与传输引擎的静默保活共用同一实现；并发调用经
  * active.reconnectPromise 去重，同一时刻最多一次握手。
  */
-async function reconnectKnownSession(sessionId: string, active: ActiveSession): Promise<void> {
+async function reconnectKnownSession(
+  sessionId: string,
+  active: ActiveSession,
+  options?: { verificationCode?: string },
+): Promise<void> {
+  const manualCode = options?.verificationCode?.trim() || '';
+  // 若有后台自动重连正在进行而用户刚提交了新的手动动态验证码，先等旧握手结束再使用新验证码重连
+  if (manualCode && active.reconnectPromise) {
+    await active.reconnectPromise.catch(() => {});
+    if (active.cluster.state === 'connected') return;
+  }
   if (!active.reconnectPromise) {
     const reconnecting = (async () => {
       const inMemory = getTransferCredentials(active.info.host, active.info.port, active.info.username);
-      const credentials = buildReconnectCredentials(active.credentials, inMemory, totpNow);
+      const baseCredentials = buildReconnectCredentials(active.credentials, inMemory, totpNow);
+      const credentials = manualCode
+        ? { ...baseCredentials, verificationCode: manualCode }
+        : baseCredentials;
       await active.cluster.connect(credentials, async () => false);
-      active.credentials = credentials;
+      active.credentials = { ...credentials, verificationCode: '' };
       try {
         active.home = await active.cluster.getHomeDirectory();
       } catch (error) {
@@ -990,6 +1085,11 @@ async function reconnectKnownSession(sessionId: string, active: ActiveSession): 
         scheduler: active.cluster.scheduler,
       });
       refreshClusterSkillsInBackground(active.cluster.exec.bind(active.cluster), sessionId);
+      autoReconnector.markConnected(sessionId);
+      try {
+        active.onReconnected?.();
+      } catch { /* ignore terminal reattach error */ }
+      console.log('[SSH:%s] session reconnected host=%s user=%s', sessionId, active.info.host, active.info.username);
     })();
     active.reconnectPromise = reconnecting;
     void reconnecting.finally(() => {
@@ -1016,27 +1116,58 @@ async function ensureTransferSessionAlive(sessionId: string): Promise<boolean> {
   return active.cluster.state === 'connected';
 }
 
+/** 查询所有已知集群会话的实时连接与自动重连状态。 */
+app.get('/api/cluster/status', (_req, res) => {
+  res.json({ success: true, sessions: listAllClusterStatuses() });
+});
+
+/** 前端检测到系统网络恢复（online）时，立刻对所有断线中的集群发起一次重连（需手动 OTP 的除外）。 */
+app.post('/api/cluster/reconnect-all', (_req, res) => {
+  const triggered: string[] = [];
+  for (const [id, active] of sessions) {
+    if (active.cluster.state !== 'connected') {
+      autoReconnector.triggerOnNetworkOnline(id);
+      triggered.push(id);
+    }
+  }
+  res.json({ success: true, triggered, sessions: listAllClusterStatuses() });
+});
+
 /** 网络中断后保留原 sessionId，重建完整 SSH/SFTP/PTY，而不只是重建 Shell。 */
 app.post('/api/reconnect', async (req, res) => {
   const sessionId = String(req.body?.sessionId || req.get('X-SSH-Session-Id') || '');
+  const verificationCode = typeof req.body?.verificationCode === 'string'
+    ? req.body.verificationCode.trim()
+    : '';
   const active = getKnownSession(sessionId);
   if (!active) {
-    res.status(404).json({ success: false, error: '连接信息已失效，请重新登录该集群' });
+    res.status(404).json({ success: false, code: 'SESSION_EXPIRED', error: '连接信息已失效，请重新登录该集群' });
     return;
   }
   if (active.cluster.state === 'connected') {
-    res.json({ success: true, sessionId, home: active.home });
+    autoReconnector.markConnected(sessionId);
+    res.json({ success: true, sessionId, home: active.home, state: 'connected' });
     return;
   }
 
+  autoReconnector.markReconnecting(sessionId);
   try {
-    await reconnectKnownSession(sessionId, active);
-    res.json({ success: true, sessionId, home: active.home });
+    await reconnectKnownSession(sessionId, active, verificationCode ? { verificationCode } : undefined);
+    res.json({ success: true, sessionId, home: active.home, state: 'connected' });
   } catch (error) {
-    const detail = formatLoginFailure({ output: error instanceof Error ? error.message : String(error) });
+    const rawMsg = error instanceof Error ? error.message : String(error);
+    const inMemory = getTransferCredentials(active.info.host, active.info.port, active.info.username);
+    const otpRequired = isOtpRequiredError(rawMsg) && !inMemory?.totpSecret;
+    const detail = formatLoginFailure({ output: rawMsg });
+    const message = otpRequired
+      ? `${detail}。该集群需要动态验证码，请输入最新验证码后重试`
+      : `${detail}。如该集群要求动态验证码，请确认当前账号已保存对应的 TOTP 秘钥`;
+    autoReconnector.markFailed(sessionId, message, otpRequired);
     res.status(401).json({
       success: false,
-      error: `${detail}。如该集群要求动态验证码，请确认当前账号已保存对应的 TOTP 秘钥`,
+      code: otpRequired ? 'OTP_REQUIRED' : 'RECONNECT_FAILED',
+      otpRequired,
+      error: message,
     });
   }
 });
@@ -1047,10 +1178,13 @@ app.post('/api/logout', (req, res) => {
 
   const closeOne = (id: string | undefined) => {
     if (!id) return;
+    autoReconnector.cancel(id);
     jobWatcher.stop(id);
     workflowRunSnapshotCache.delete(id);
-    const s = getSession(id);
+    // 使用 getKnownSession 而非 getSession：已断开的会话也要彻底移除，避免僵尸会话残留并继续自动重连
+    const s = getKnownSession(id);
     if (s) {
+      s.onReconnected = undefined;
       s.cluster.close();
       sessions.delete(id);
     }
@@ -2953,6 +3087,16 @@ io.use((socket, next) => {
 });
 
 io.on('connection', (socket) => {
+  // 应用级全局事件通道：不绑定任何 PTY，专门用于实时推送文件传输进度与集群连接状态
+  // （避免用户从未打开过隐藏的终端标签页时，FileTransferWorkspace 收不到任何 WebSocket 事件）。
+  if ((socket.handshake.auth as any)?.mode === 'events') {
+    socket.emit('cluster:status-snapshot', { sessions: listAllClusterStatuses() });
+    socket.on('cluster:status-request', () => {
+      socket.emit('cluster:status-snapshot', { sessions: listAllClusterStatuses() });
+    });
+    return;
+  }
+
   const sessionId = resolveSocketSessionId(
     (socket.request as any).session?.sshSessionId,
     socket.handshake.headers['x-ssh-session-id'],
@@ -2966,8 +3110,10 @@ io.on('connection', (socket) => {
   }
 
   if (s.cluster.state !== 'connected') {
+    const status = buildClusterStatusPayload(s.id, s);
     socket.emit('ssh:disconnected', {
-      error: 'SSH 主连接已断开。网络恢复后可点击重连。',
+      sessionId: s.id,
+      error: status?.error || 'SSH 主连接已断开。网络恢复后可点击重连。',
     });
   }
 
@@ -3003,6 +3149,16 @@ io.on('connection', (socket) => {
       socket.emit('shell:respawn-error', err?.message || String(err));
     }
   };
+
+  const onReconnected = () => {
+    attachShell();
+    if (cluster.shell) {
+      socket.emit('shell:ready');
+    } else if (cluster.state === 'connected') {
+      void restoreShell();
+    }
+  };
+  s.onReconnected = onReconnected;
 
   attachShell();
   if (cluster.shell) socket.emit('shell:ready');
@@ -3040,6 +3196,9 @@ io.on('connection', (socket) => {
     if (s.socket === socket) {
       s.socket = undefined;
       cluster.onShellDead = undefined;
+    }
+    if (s.onReconnected === onReconnected) {
+      s.onReconnected = undefined;
     }
   });
 });
@@ -3140,6 +3299,7 @@ if (webAccessConfig.enabled || PUBLIC_WORKER) {
     shuttingDown = true;
     if (publicState) await Promise.race([publicState.flush().catch(() => {}), new Promise(resolve => setTimeout(resolve, 2000))]);
     qqBotInstance?.stop();
+    autoReconnector.stopAll();
     stopSidecar();
     for (const [sessionId, active] of sessions) {
       jobWatcher.stop(sessionId);

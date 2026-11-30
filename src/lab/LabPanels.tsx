@@ -14,12 +14,15 @@ import {
   FileText,
   Folder,
   GitBranch,
+  Loader2,
   NotebookPen,
   PanelRightClose,
   PanelRightOpen,
   Plus,
+  RefreshCw,
   Search,
   Sparkles,
+  WifiOff,
   X,
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
@@ -202,6 +205,10 @@ export function LabHeader({
   aiConfigured = true,
   computeLabel,
   hasCluster = false,
+  clusterConnectionState = 'connected',
+  clusterDisconnectError,
+  clusterOtpRequired = false,
+  onReconnectCluster,
   clusterJobsBySession,
   onOpenAiSettings,
   onOpenCompute,
@@ -214,6 +221,10 @@ export function LabHeader({
   aiConfigured?: boolean;
   computeLabel?: string;
   hasCluster?: boolean;
+  clusterConnectionState?: 'connected' | 'reconnecting' | 'disconnected';
+  clusterDisconnectError?: string;
+  clusterOtpRequired?: boolean;
+  onReconnectCluster?: () => void;
   clusterJobsBySession?: Record<string, AllClusterJobsEntry>;
   onOpenAiSettings?: () => void;
   onOpenCompute?: () => void;
@@ -275,14 +286,47 @@ export function LabHeader({
               <span>{aiConfigured && aiModelLabel ? aiModelLabel : '配置 AI'}</span>
             </button>
           )}
+          {hasCluster && clusterConnectionState !== 'connected' && onReconnectCluster && (
+            <button
+              type="button"
+              className="lab-header-chip is-warn"
+              disabled={clusterConnectionState === 'reconnecting'}
+              onClick={onReconnectCluster}
+              title={clusterDisconnectError || '集群连接已断开，点击恢复连接'}
+              data-testid="header-reconnect-btn"
+            >
+              {clusterConnectionState === 'reconnecting'
+                ? <Loader2 size={13} className="animate-spin" />
+                : <RefreshCw size={13} />}
+              <span>
+                {clusterConnectionState === 'reconnecting'
+                  ? '正在重连…'
+                  : clusterOtpRequired
+                    ? '验证码重连'
+                    : '恢复连接'}
+              </span>
+            </button>
+          )}
           {onOpenCompute && (
             <button
               type="button"
-              className="lab-header-chip"
+              className={`lab-header-chip${hasCluster && clusterConnectionState !== 'connected' ? ' is-warn' : ''}`}
               onClick={onOpenCompute}
-              title="切换计算资源"
+              title={hasCluster && clusterConnectionState !== 'connected'
+                ? (clusterDisconnectError || '集群已断开，点击查看计算资源')
+                : '切换计算资源'}
             >
-              <span className={`lab-status-dot${hasCluster ? ' is-online' : ''}`} />
+              <span
+                className={`lab-status-dot${
+                  !hasCluster
+                    ? ''
+                    : clusterConnectionState === 'reconnecting'
+                      ? ' is-reconnecting'
+                      : clusterConnectionState === 'disconnected'
+                        ? ' is-offline'
+                        : ' is-online'
+                }`}
+              />
               <span>{computeLabel || '本地计算'}</span>
             </button>
           )}
@@ -307,6 +351,27 @@ export function LabHeader({
         />
       </div>
       <div className="lab-header-actions">
+        {hasCluster && clusterConnectionState !== 'connected' && onReconnectCluster && (
+          <button
+            type="button"
+            className="lab-header-chip is-warn"
+            disabled={clusterConnectionState === 'reconnecting'}
+            onClick={onReconnectCluster}
+            title={clusterDisconnectError || '集群连接已断开，点击立即恢复连接'}
+            data-testid="header-reconnect-btn"
+          >
+            {clusterConnectionState === 'reconnecting'
+              ? <Loader2 size={13} className="animate-spin" />
+              : <WifiOff size={13} />}
+            <span>
+              {clusterConnectionState === 'reconnecting'
+                ? '集群重连中…'
+                : clusterOtpRequired
+                  ? '验证码重连'
+                  : '恢复集群连接'}
+            </span>
+          </button>
+        )}
         {(onSelectRunningTask || onOpenClusterJobs) && (
           <RunningOverviewPill
             tasks={state.tasks}

@@ -367,6 +367,10 @@ export default function TransferQueue({
     }
   }, [tasks, filter]);
 
+  const totalSpeedBps = useMemo(
+    () => tasks.reduce((sum, task) => sum + (task.state === 'running' ? Math.max(0, task.bytesPerSecond || 0) : 0), 0),
+    [tasks],
+  );
   const completedCount = tasks.filter(
     (t) => t.state === 'completed' || t.state === 'cancelled',
   ).length;
@@ -437,6 +441,12 @@ export default function TransferQueue({
           </button>
           <span className="queue-title">传输队列</span>
           <span className="queue-count">{tasks.length} 个任务</span>
+          {summary.active > 0 && (
+            <span className="queue-count text-accent tabular-nums" data-testid="queue-live-progress">
+              {Math.round(summary.progress * 100)}%
+              {totalSpeedBps > 0 ? ` · ${formatBytes(totalSpeedBps)}/s` : ''}
+            </span>
+          )}
         </div>
         <div className="queue-header-right">
           <button

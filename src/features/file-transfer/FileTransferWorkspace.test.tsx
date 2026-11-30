@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import type { Socket } from 'socket.io-client';
 import type { FileEntry } from '@/shared/fileTransfer';
 import FileTransferWorkspace from './FileTransferWorkspace';
-import { enqueueTransfersBatch, listTransfers, pauseTransfer } from './api';
+import { enqueueTransfersBatch, listTransfers, pauseTransfer, statRemoteBatch } from './api';
 import { createFileEntry, createTransferTask } from './testFixtures';
 
 vi.mock('./api', () => ({
@@ -12,7 +12,8 @@ vi.mock('./api', () => ({
   resumeTransfer: vi.fn(), cancelTransfer: vi.fn(), retryTransfer: vi.fn(),
   removeTransfer: vi.fn(), listTransfers: vi.fn().mockResolvedValue([]),
   clearCompletedTransfers: vi.fn(), copyRemote: vi.fn(), renameRemote: vi.fn(),
-  mkdirRemote: vi.fn(), statRemote: vi.fn(), walkRemote: vi.fn(), preflightRemoteCopy: vi.fn(),
+  mkdirRemote: vi.fn(), statRemote: vi.fn(), statRemoteBatch: vi.fn().mockResolvedValue({ existing: [] }),
+  walkRemote: vi.fn(), preflightRemoteCopy: vi.fn(),
 }));
 vi.mock('./FileTransferDrawer', () => ({ default: ({ children }: { children: React.ReactNode }) => <div>{children}</div> }));
 type PaneProps = { onNavigate: (path: string, entries: FileEntry[]) => void };
@@ -164,5 +165,42 @@ describe('FileTransferWorkspace UX', () => {
     fireEvent.click(screen.getByTestId('toolbar-swap-btn'));
     expect(within(leftBar).getAllByRole('button').map(b => b.textContent)).toEqual(['集群B']);
     expect(within(rightBar).getAllByRole('button').map(b => b.textContent)).toEqual(['本地', '集群A']);
+  });
+
+  it('断线端点在状态栏显示手动恢复连接按钮并触发回调', () => {
+    const onReconnectEndpoint = vi.fn();
+    render(
+      <FileTransferWorkspace
+        {...workspaceProps()}
+        connectionState="disconnected"
+        endpoints={[
+          { id: 'local', label: '本地' },
+          { id: 's1', label: '集群A', home: '/home/a', connectionState: 'disconnected' },
+        ]}
+        onReconnectEndpoint={onReconnectEndpoint}
+      />,
+    );
+    const btn = screen.getByTestId('ft-reconnect-s1');
+    expect(btn).toHaveTextContent('恢复连接 集群A');
+    fireEvent.click(btn);
+    expect(onReconnectEndpoint).toHaveBeenCalledWith('s1');
+  });
+
+  it('无 Socket 时通过活跃传输保底轮询同步实时进度和完成状态', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(listTransfers)
+        .mockResolvedValueOnce([createTransferTask({ id: 'poll-1', sessionId: 's1', state: 'running', transferredBytes: 20, totalBytes: 100, updatedAt: 10 })])
+        .mockResolvedValueOnce([createTransferTask({ id: 'poll-1', sessionId: 's1', state: 'completed', transferredBytes: 100, totalBytes: 100, updatedAt: 20 })]);
+
+      render(<FileTransferWorkspace {...workspaceProps(undefined)} />);
+      await act(async () => { await Promise.resolve(); });
+      expect(screen.getByTestId('workspace-task-state')).toHaveTextContent('running');
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(950); });
+      expect(screen.getByTestId('workspace-task-state')).toHaveTextContent('completed');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

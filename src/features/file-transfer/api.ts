@@ -61,6 +61,19 @@ export async function statRemote(
   return handleResponse(res);
 }
 
+/** 批量探测远程目标路径是否存在（传输前同名冲突预检） */
+export async function statRemoteBatch(
+  sessionId: string,
+  paths: string[],
+): Promise<{ existing: FileEntry[] }> {
+  if (paths.length === 0) return { existing: [] };
+  const res = await request('/api/remote/stat-batch', sessionId, {
+    method: 'POST',
+    body: JSON.stringify({ paths }),
+  });
+  return handleResponse(res);
+}
+
 export async function mkdirRemote(
   sessionId: string,
   remotePath: string,

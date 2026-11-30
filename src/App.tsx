@@ -1,6 +1,6 @@
 import React, { useState, useRef, useCallback, useEffect, useMemo, lazy, Suspense, memo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Socket } from 'socket.io-client';
+import { io, type Socket } from 'socket.io-client';
 
 import LoginForm from './components/LoginForm';
 import LabSidebar from './lab/LabSidebar';
@@ -79,11 +79,27 @@ interface ClusterTab {
   /** 登录时探测的调度器与展示标签（LSF/Slurm/PBS/无调度器）。 */
   scheduler?: string;
   schedulerLabel?: string;
+  /** 实时集群连接状态：支持自动重连进度展示与手动恢复 */
+  connectionState?: 'connected' | 'reconnecting' | 'disconnected';
+  disconnectError?: string;
+  otpRequired?: boolean;
+  reconnectAttempt?: number;
+  reconnectMaxAttempts?: number;
   messages: Message[];
   activeConversationId: string | null;
   /** 独立于 SSH 会话的 AI 上下文键；新对话在首次保存前也必须有自己的键。 */
   conversationContextId: string;
   conversationSummary: string;
+}
+
+interface ClusterStatusPayload {
+  sessionId: string;
+  state: 'connected' | 'reconnecting' | 'disconnected';
+  error?: string;
+  otpRequired?: boolean;
+  attempt?: number;
+  maxAttempts?: number;
+  home?: string;
 }
 
 const LOCAL_WORKBENCH_ID = 'local-workbench';
@@ -155,11 +171,207 @@ export default function App() {
   // ─── Terminal（每标签一个，隐藏保活）─────────────────────────────
   const terminalRefs = useRef<Map<string, TerminalHandle>>(new Map());
   const [sockets, setSockets] = useState<Record<string, Socket>>({});
+  // 应用级常驻事件通道：不依赖隐藏的终端标签页是否已打开，
+  // 始终实时接收文件传输进度（transfer:updated/removed）与集群断线/自动重连状态（cluster:status）。
+  const [eventSocket, setEventSocket] = useState<Socket | null>(null);
+  const [otpReconnectModal, setOtpReconnectModal] = useState<{
+    sessionId: string;
+    label: string;
+    error?: string;
+  } | null>(null);
+  const [otpInput, setOtpInput] = useState('');
+  const [otpSubmitting, setOtpSubmitting] = useState(false);
 
   const registerTerminal = useCallback((sessionId: string, handle: TerminalHandle | null) => {
     if (handle) terminalRefs.current.set(sessionId, handle);
     else terminalRefs.current.delete(sessionId);
   }, []);
+
+  const applyClusterStatuses = useCallback((statuses: ClusterStatusPayload[]) => {
+    if (!Array.isArray(statuses) || statuses.length === 0) return;
+    const byId = new Map(statuses.map(item => [item.sessionId, item]));
+    setTabs(prev => {
+      let changed = false;
+      const next = prev.map(tab => {
+        if (tab.kind !== 'cluster') return tab;
+        const incoming = byId.get(tab.sessionId);
+        if (!incoming) return tab;
+        const nextState = incoming.state;
+        const nextError = nextState === 'connected' ? undefined : incoming.error;
+        const nextOtp = nextState === 'connected' ? false : Boolean(incoming.otpRequired);
+        const nextHome = incoming.home || tab.home;
+        if (
+          tab.connectionState === nextState
+          && tab.disconnectError === nextError
+          && Boolean(tab.otpRequired) === nextOtp
+          && tab.reconnectAttempt === incoming.attempt
+          && tab.reconnectMaxAttempts === incoming.maxAttempts
+          && tab.home === nextHome
+        ) {
+          return tab;
+        }
+        changed = true;
+        return {
+          ...tab,
+          home: nextHome,
+          connectionState: nextState,
+          disconnectError: nextError,
+          otpRequired: nextOtp,
+          reconnectAttempt: incoming.attempt,
+          reconnectMaxAttempts: incoming.maxAttempts,
+        };
+      });
+      return changed ? next : prev;
+    });
+  }, []);
+
+  const syncClusterStatusesFromServer = useCallback(async () => {
+    if (!tabsRef.current.some(t => t.kind === 'cluster')) return;
+    try {
+      const response = await fetch('/api/cluster/status');
+      if (!response.ok) return;
+      const data = await response.json().catch(() => null);
+      if (data?.success && Array.isArray(data.sessions)) {
+        applyClusterStatuses(data.sessions);
+      }
+    } catch { /* ignore transient poll failure */ }
+  }, [applyClusterStatuses]);
+
+  const hasClusterTabs = tabs.some(t => t.kind === 'cluster');
+  useEffect(() => {
+    if (publicWeb && !hasClusterTabs) return;
+    const sock = io({
+      path: '/socket.io',
+      timeout: 60000,
+      auth: { mode: 'events' },
+    });
+    setEventSocket(sock);
+
+    const onStatus = (payload: ClusterStatusPayload) => {
+      if (payload?.sessionId) applyClusterStatuses([payload]);
+    };
+    const onSnapshot = (payload: { sessions?: ClusterStatusPayload[] }) => {
+      if (Array.isArray(payload?.sessions)) applyClusterStatuses(payload.sessions);
+    };
+    const onConnect = () => {
+      void syncClusterStatusesFromServer();
+    };
+    sock.on('cluster:status', onStatus);
+    sock.on('cluster:status-snapshot', onSnapshot);
+    sock.on('connect', onConnect);
+
+    return () => {
+      sock.off('cluster:status', onStatus);
+      sock.off('cluster:status-snapshot', onSnapshot);
+      sock.off('connect', onConnect);
+      sock.disconnect();
+      setEventSocket(prev => (prev === sock ? null : prev));
+    };
+  }, [publicWeb, hasClusterTabs, applyClusterStatuses, syncClusterStatusesFromServer]);
+
+  // 断网恢复 / 窗口切回前台：自动唤醒后端断线重连并同步各集群最新连接状态
+  useEffect(() => {
+    const onOnline = () => {
+      if (!tabsRef.current.some(t => t.kind === 'cluster')) return;
+      void fetch('/api/cluster/reconnect-all', { method: 'POST' })
+        .then(res => res.json().catch(() => null))
+        .then(data => {
+          if (data?.success && Array.isArray(data.sessions)) {
+            applyClusterStatuses(data.sessions);
+          }
+        })
+        .catch(() => {});
+    };
+    const onFocus = () => {
+      void syncClusterStatusesFromServer();
+    };
+    window.addEventListener('online', onOnline);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [applyClusterStatuses, syncClusterStatusesFromServer]);
+
+  /** 手动触发单个集群恢复连接（可选传入最新动态验证码） */
+  const reconnectCluster = useCallback(async (
+    targetSessionId: string,
+    options?: { verificationCode?: string; skipOtpModal?: boolean },
+  ): Promise<{ ok: boolean; error?: string; otpRequired?: boolean }> => {
+    const tab = tabsRef.current.find(t => t.sessionId === targetSessionId && t.kind === 'cluster');
+    if (!tab) return { ok: false, error: '未找到该集群连接' };
+
+    // 如果已明确需要手动验证码且本次未传验证码，直接弹出验证码输入框
+    if (tab.otpRequired && !options?.verificationCode && !options?.skipOtpModal) {
+      setOtpInput('');
+      setOtpReconnectModal({
+        sessionId: targetSessionId,
+        label: `${tab.connInfo.username}@${tab.connInfo.host}`,
+        error: tab.disconnectError,
+      });
+      return { ok: false, otpRequired: true, error: tab.disconnectError };
+    }
+
+    applyClusterStatuses([{
+      sessionId: targetSessionId,
+      state: 'reconnecting',
+      error: '正在恢复集群连接…',
+    }]);
+
+    try {
+      const response = await fetch('/api/reconnect', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-SSH-Session-Id': targetSessionId,
+        },
+        body: JSON.stringify({
+          sessionId: targetSessionId,
+          ...(options?.verificationCode ? { verificationCode: options.verificationCode.trim() } : {}),
+        }),
+      });
+      const body = await response.json().catch(() => ({}));
+      if (response.ok && body?.success) {
+        applyClusterStatuses([{
+          sessionId: targetSessionId,
+          state: 'connected',
+          home: body.home || tab.home,
+        }]);
+        setOtpReconnectModal(current => current?.sessionId === targetSessionId ? null : current);
+        // 若该集群的终端 socket 已挂载但断开，主动恢复订阅
+        const termSocket = sockets[targetSessionId];
+        if (termSocket && !termSocket.connected) {
+          termSocket.connect();
+        }
+        return { ok: true };
+      }
+      const message = body?.error || `重连失败 (HTTP ${response.status})`;
+      const otpRequired = Boolean(body?.otpRequired || body?.code === 'OTP_REQUIRED');
+      applyClusterStatuses([{
+        sessionId: targetSessionId,
+        state: 'disconnected',
+        error: message,
+        otpRequired,
+      }]);
+      if (otpRequired) {
+        setOtpInput('');
+        setOtpReconnectModal({
+          sessionId: targetSessionId,
+          label: `${tab.connInfo.username}@${tab.connInfo.host}`,
+          error: message,
+        });
+      }
+      return { ok: false, error: message, otpRequired };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '网络异常，重连失败';
+      applyClusterStatuses([{
+        sessionId: targetSessionId,
+        state: 'disconnected',
+        error: message,
+      }]);
+      return { ok: false, error: message };
+    }
+  }, [applyClusterStatuses, sockets]);
 
   // ─── Panel State ───────────────────────────────────────────────
   const [computeBackendOpen, setComputeBackendOpen] = useState(false);
@@ -560,6 +772,7 @@ export default function App() {
           ...taskContextForResource(tabsRef.current.find(t => t.sessionId === activeTabIdRef.current) || {messages:[],conversationSummary:''}),
           scheduler: data.scheduler,
           schedulerLabel: data.schedulerLabel,
+          connectionState: 'connected',
         };
         setTabs(prev => [...prev, tab]);
         if (!storageOnly) {
@@ -1194,7 +1407,9 @@ export default function App() {
   );
   // 端点列表只用到 tabs 的连接字段：依赖收敛为字段签名，
   // 消息流刷新 tabs（messages 变化）时数组引用保持稳定（tabs 数组本身每次都换引用，不能直接做依赖）
-  const endpointsKey = tabs.map(t => `${t.sessionId}\t${t.connInfo.username}\t${t.connInfo.host}\t${t.connInfo.port}\t${t.home}`).join('\n');
+  const endpointsKey = tabs
+    .map(t => `${t.sessionId}\t${t.connInfo.username}\t${t.connInfo.host}\t${t.connInfo.port}\t${t.home}\t${t.connectionState ?? 'connected'}`)
+    .join('\n');
   const endpoints = useMemo<EndpointOption[]>(
     () => [
       ...(!publicWeb ? [{ id: 'local', label: '本地' }] : []),
@@ -1203,6 +1418,7 @@ export default function App() {
         label: `${t.connInfo.username}@${t.connInfo.host}`,
         home: t.home || undefined,
         identity: JSON.stringify([t.connInfo.host.toLowerCase(), t.connInfo.port, t.connInfo.username]),
+        connectionState: t.connectionState ?? 'connected',
       })),
     ],
     [endpointsKey], // eslint-disable-line react-hooks/exhaustive-deps -- 依赖已收敛为字段签名
@@ -1217,14 +1433,33 @@ export default function App() {
   }, [endpoints, setLabState]);
 
   // ─── Render ─────────────────────────────────────────────────────
-  const computeTargets = tabs.map(t => ({
-    id: t.sessionId,
-    label: t.kind === 'local' ? '本地 AI 工作台' : `${t.connInfo.username}@${t.connInfo.host}`,
-    detail: t.kind === 'local'
-      ? '无需服务器，可本地分析'
-      : `${t.connInfo.host}:${t.connInfo.port} · SSH 已连接${t.schedulerLabel ? ` · ${t.schedulerLabel}` : ''}`,
-    kind: t.kind,
-  }));
+  const computeTargets = tabs.map(t => {
+    const connState = t.kind === 'cluster' ? (t.connectionState ?? 'connected') : 'connected';
+    const stateLabel = connState === 'reconnecting'
+      ? `正在自动重连${t.reconnectAttempt && t.reconnectMaxAttempts ? ` (${t.reconnectAttempt}/${t.reconnectMaxAttempts})` : '…'}`
+      : connState === 'disconnected'
+        ? 'SSH 连接已断开'
+        : 'SSH 已连接';
+    return {
+      id: t.sessionId,
+      label: t.kind === 'local' ? '本地 AI 工作台' : `${t.connInfo.username}@${t.connInfo.host}`,
+      detail: t.kind === 'local'
+        ? '无需服务器，可本地分析'
+        : `${t.connInfo.host}:${t.connInfo.port} · ${stateLabel}${t.schedulerLabel ? ` · ${t.schedulerLabel}` : ''}`,
+      kind: t.kind,
+      connectionState: connState,
+      disconnectError: t.disconnectError,
+      otpRequired: t.otpRequired,
+    };
+  });
+  const activeClusterConnectionState = activeClusterTab ? (activeClusterTab.connectionState ?? 'connected') : 'disconnected';
+  const transferSocket = eventSocket
+    || (activeClusterTab && sockets[activeClusterTab.sessionId])
+    || Object.values(sockets)[0]
+    || null;
+  const handleReconnectEndpoint = useCallback((id: string) => {
+    void reconnectCluster(id);
+  }, [reconnectCluster]);
   const activeComputeLabel = activeClusterTab
     ? `${activeClusterTab.connInfo.username}@${activeClusterTab.connInfo.host}`
     : publicWeb ? '请登录自己的集群' : '本地 AI · 未使用计算资源';
@@ -1344,6 +1579,7 @@ export default function App() {
           setAddingCluster('compute');
         }}
         onOpenComputeBackend={() => setComputeBackendOpen(true)}
+        onReconnectCluster={handleReconnectEndpoint}
         clusterJobsBySession={allClusterJobs.bySessionId}
         onOpenClusterJobs={openClusterJobsBySession}
       />
@@ -1355,6 +1591,10 @@ export default function App() {
         aiConfigured={isAIProfileConfigured(aiProfile)}
         computeLabel={activeClusterTab ? `${activeClusterTab.connInfo.username}@${activeClusterTab.connInfo.host}` : '本地计算'}
         hasCluster={!!activeClusterTab}
+        clusterConnectionState={activeClusterTab ? (activeClusterTab.connectionState ?? 'connected') : 'connected'}
+        clusterDisconnectError={activeClusterTab?.disconnectError}
+        clusterOtpRequired={activeClusterTab?.otpRequired}
+        onReconnectCluster={activeClusterTab ? () => void reconnectCluster(activeClusterTab.sessionId) : undefined}
         clusterJobsBySession={allClusterJobs.bySessionId}
         onOpenAiSettings={() => { setWorkspaceView('chat'); chatActionsRef.current?.openSettings(); }}
         onOpenCompute={() => handleSidebarTabChange('compute')}
@@ -1362,6 +1602,40 @@ export default function App() {
         onSelectRunningTask={handleSelectRunningTask}
         onBackToChat={() => { setWorkspaceView('chat'); setWorkbenchSidebarTab('conversations'); }}
       />
+      {activeClusterTab && activeClusterConnectionState !== 'connected' && (
+        <div
+          role="status"
+          data-testid="cluster-disconnect-banner"
+          className={`flex items-center justify-between gap-3 border-b px-4 py-1.5 text-xs shrink-0 ${
+            activeClusterConnectionState === 'reconnecting'
+              ? 'border-amber-500/35 bg-amber-500/12 text-[var(--color-warn)]'
+              : 'border-[rgb(var(--danger-rgb)/0.35)] bg-[rgb(var(--danger-rgb)/0.1)] text-[var(--color-danger)]'
+          }`}
+        >
+          <span className="truncate">
+            <strong>{activeClusterTab.connInfo.username}@{activeClusterTab.connInfo.host}</strong>
+            {' · '}
+            {activeClusterConnectionState === 'reconnecting'
+              ? `网络断开，正在自动恢复连接${activeClusterTab.reconnectAttempt && activeClusterTab.reconnectMaxAttempts ? `（第 ${activeClusterTab.reconnectAttempt}/${activeClusterTab.reconnectMaxAttempts} 次）` : '…'}`
+              : (activeClusterTab.disconnectError || '集群连接已断开，可点击右侧按钮手动恢复连接')}
+          </span>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              disabled={activeClusterConnectionState === 'reconnecting'}
+              onClick={() => void reconnectCluster(activeClusterTab.sessionId)}
+              className="rounded-md border border-current/40 bg-black/15 px-2.5 py-0.5 text-[11px] font-medium hover:bg-black/25 disabled:opacity-60"
+              data-testid="cluster-banner-reconnect-btn"
+            >
+              {activeClusterConnectionState === 'reconnecting'
+                ? '正在重连…'
+                : activeClusterTab.otpRequired
+                  ? '输入验证码恢复连接'
+                  : '立即重连'}
+            </button>
+          </div>
+        </div>
+      )}
       <div className="lab-work-area">
       <main className="lab-main flex-1 min-w-0 h-full relative overflow-hidden bg-scholar-900">
           {autoSaveFailure && (
@@ -1523,6 +1797,10 @@ export default function App() {
               }}
               onOpenBackend={() => setComputeBackendOpen(true)}
               hasCluster={!!activeClusterTab}
+              connectionState={activeClusterTab ? (activeClusterTab.connectionState ?? 'connected') : 'disconnected'}
+              disconnectError={activeClusterTab?.disconnectError}
+              otpRequired={activeClusterTab?.otpRequired}
+              onReconnect={activeClusterTab ? () => void reconnectCluster(activeClusterTab.sessionId) : undefined}
               runningTasks={runningTasksBrief}
               clusterJobsBySession={allClusterJobs.bySessionId}
               onSelectTask={handleSelectRunningTask}
@@ -1598,6 +1876,7 @@ export default function App() {
           setAddingCluster('compute');
         }}
         onDisconnect={id => void handleCloseTab(id)}
+        onReconnect={handleReconnectEndpoint}
         onToggleAiCluster={() => setAiClusterControl(value => !value)}
         onOpenFileTransfer={() => {
           if (activeClusterTab) setFileTransferOpen(true);
@@ -1614,9 +1893,9 @@ export default function App() {
       {!publicWeb && <Suspense fallback={fileTransferOpen ? <div className="fixed inset-0 z-30 bg-scholar-950/80 flex items-center justify-center text-scholar-400 text-sm">加载中…</div> : null}>
         <MemoFileTransferWorkspace
           sessionId={activeClusterTab?.sessionId ?? null}
-          connectionState={activeClusterTab ? 'connected' : 'disconnected'}
+          connectionState={activeClusterConnectionState}
           username={activeClusterTab?.connInfo.username ?? ''}
-          socket={(activeClusterTab && sockets[activeClusterTab.sessionId]) || Object.values(sockets)[0] || null}
+          socket={transferSocket}
           onClose={handleCloseFileTransfer}
           onToggleMaximize={handleToggleFileTransferMaximize}
           visible={fileTransferOpen}
@@ -1625,6 +1904,7 @@ export default function App() {
           openLocation={fileTransferLocation}
           onTransferIndicatorsChange={setTransferIndicators}
           onConnectStorage={openStorageConnection}
+          onReconnectEndpoint={handleReconnectEndpoint}
         />
       </Suspense>}
 
@@ -1693,6 +1973,70 @@ export default function App() {
 
       {showUpdateCenter && (
         <UpdateCenterDialog onClose={() => setShowUpdateCenter(false)} />
+      )}
+
+      {otpReconnectModal && (
+        <div
+          className="fixed inset-0 z-[90] flex items-center justify-center bg-scholar-950/75 p-4 backdrop-blur-sm"
+          onClick={() => !otpSubmitting && setOtpReconnectModal(null)}
+        >
+          <form
+            role="dialog"
+            aria-modal="true"
+            aria-label="输入动态验证码恢复集群连接"
+            className="w-full max-w-sm rounded-xl border border-scholar-700 bg-scholar-900 p-5 shadow-2xl"
+            onClick={e => e.stopPropagation()}
+            onSubmit={async event => {
+              event.preventDefault();
+              if (!otpInput.trim() || otpSubmitting) return;
+              setOtpSubmitting(true);
+              const result = await reconnectCluster(otpReconnectModal.sessionId, {
+                verificationCode: otpInput.trim(),
+                skipOtpModal: true,
+              });
+              setOtpSubmitting(false);
+              if (!result.ok) {
+                setOtpReconnectModal(current => current ? { ...current, error: result.error } : null);
+              }
+            }}
+          >
+            <h3 className="text-sm font-semibold text-scholar-50">恢复集群连接</h3>
+            <p className="mt-1 text-xs text-scholar-400">
+              集群 <span className="font-mono text-scholar-200">{otpReconnectModal.label}</span> 需要动态验证码以恢复会话（原标签页与传输任务将保留）。
+            </p>
+            {otpReconnectModal.error && (
+              <p className="mt-2 rounded-md border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-xs text-red-300">
+                {otpReconnectModal.error}
+              </p>
+            )}
+            <input
+              type="text"
+              inputMode="numeric"
+              autoFocus
+              value={otpInput}
+              onChange={e => setOtpInput(e.target.value)}
+              placeholder="输入 6 位动态验证码"
+              className="mt-3 w-full rounded-lg border border-scholar-700 bg-scholar-950 px-3 py-2 text-sm text-scholar-100 outline-none focus:border-accent"
+            />
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                className="btn-ghost"
+                disabled={otpSubmitting}
+                onClick={() => setOtpReconnectModal(null)}
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                className="btn-primary"
+                disabled={otpSubmitting || !otpInput.trim()}
+              >
+                {otpSubmitting ? '正在验证并重连…' : '确认重连'}
+              </button>
+            </div>
+          </form>
+        </div>
       )}
 
       {/* ── 作业完成 / AI 续跑的应用内浮层提醒（右下角，点击跳转）── */}

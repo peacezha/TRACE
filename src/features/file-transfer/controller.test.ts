@@ -413,4 +413,47 @@ describe('file transfer reducer', () => {
     expect(state.activeProfileId).toBe('p1');
     expect(state.sessionId).toBe('s1');
   });
+
+  it('transfer/snapshot accepts equal-timestamp progress increments and never reverts completed tasks', () => {
+    const running = {
+      id: 't1',
+      profileId: 'p1',
+      sessionId: 's1',
+      direction: 'upload' as const,
+      localPath: '/a',
+      remotePath: '/b',
+      temporaryPath: '/.b.part',
+      totalBytes: 1000,
+      transferredBytes: 100,
+      bytesPerSecond: 10,
+      state: 'running' as const,
+      conflictPolicy: 'overwrite' as const,
+      verificationMode: 'size' as const,
+      retryCount: 0,
+      createdAt: 10,
+      updatedAt: 100,
+    };
+    let state = reduceFileTransfer(initialFileTransferState, { type: 'transfer/upsert', task: running });
+    // 同时间戳但字节数推进：必须接受
+    state = reduceFileTransfer(state, {
+      type: 'transfer/snapshot',
+      tasks: [{ ...running, transferredBytes: 600, bytesPerSecond: 500 }],
+    });
+    expect(state.transfers.t1.transferredBytes).toBe(600);
+
+    // 收到已完成终态
+    state = reduceFileTransfer(state, {
+      type: 'transfer/upsert',
+      task: { ...running, state: 'completed', transferredBytes: 1000, bytesPerSecond: 0, updatedAt: 120 },
+    });
+    expect(state.transfers.t1.state).toBe('completed');
+
+    // 旧的 queued/running 响应绝不能把已完成任务回退成排队中
+    state = reduceFileTransfer(state, {
+      type: 'transfer/upsert',
+      task: { ...running, state: 'queued', transferredBytes: 0, updatedAt: 120 },
+    });
+    expect(state.transfers.t1.state).toBe('completed');
+    expect(state.transfers.t1.transferredBytes).toBe(1000);
+  });
 });

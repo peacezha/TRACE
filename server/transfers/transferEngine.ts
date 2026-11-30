@@ -10,7 +10,7 @@ import type {
   VerificationMode,
   TransferSourceFingerprint,
 } from '../../shared/fileTransfer';
-import { canTransitionTransfer } from '../../shared/fileTransfer';
+import { canTransitionTransfer, makeTemporaryTransferName } from '../../shared/fileTransfer';
 import { saveTasks } from './transferStore';
 
 // ---------------------------------------------------------------------------
@@ -65,6 +65,9 @@ export interface TransferAdapter {
   localCommitNew?(from: string, to: string): Promise<void>;
   remoteUnlink(path: string, sessionId: string): Promise<void>;
   localUnlink(path: string): Promise<void>;
+  /** 探测目标路径是否已存在及其类型（用于 skip/rename 冲突策略与目录同名保护） */
+  remoteExists?(remotePath: string, sessionId: string): Promise<'file' | 'directory' | false>;
+  localExists?(localPath: string): Promise<'file' | 'directory' | false>;
   /** 在指定集群会话上执行 shell（直连互传用）；可选，缺失时互传走本机中转 */
   execRemote?(command: string, sessionId: string, timeoutMs?: number): Promise<string>;
   /** 会话的主机信息（直连互传探测用） */
@@ -227,6 +230,8 @@ interface RunningTask {
 export class TransferEngine {
   private tasks = new Map<string, TransferTask>();
   private running = new Map<string, RunningTask>();
+  /** 正在写入的目标路径锁（destKey -> taskId），防止两个同名任务并发竞争导致卡死/覆盖报错 */
+  private activeDestinations = new Map<string, string>();
   private queue: string[] = [];
   private concurrency: number;
   private activeCount = 0;
@@ -366,15 +371,10 @@ export class TransferEngine {
       task.updatedAt = Date.now();
       this.emitTaskUpdated(task);
 
-      if (this.activeCount < this.concurrency) {
-        // Spare capacity -- start immediately
-        task.state = 'running';
-        task.updatedAt = Date.now();
-        this.emitTaskUpdated(task);
-        this.startTask(id);
-      } else {
+      if (!this.queue.includes(id)) {
         this.queue.push(id);
       }
+      this.processQueue();
       void this.persist();
       return;
     }
@@ -493,6 +493,7 @@ export class TransferEngine {
     const runs = [...this.running.values()];
     for (const run of runs) run.controller.abort();
     this.queue = [];
+    this.activeDestinations.clear();
     await Promise.all(runs.map(run => run.done));
     this.tasks.clear();
   }
@@ -501,13 +502,46 @@ export class TransferEngine {
   //  Queue management
   // -----------------------------------------------------------------------
 
-  private processQueue(): void {
-    while (this.activeCount < this.concurrency && this.queue.length > 0) {
-      const id = this.queue.shift();
-      if (!id) break;
-      const task = this.tasks.get(id);
-      if (!task || task.state !== 'queued') continue;
+  private destinationPathOf(task: TransferTask): string {
+    return task.direction === 'upload' ? task.remotePath : task.localPath;
+  }
 
+  private destinationLockKey(task: TransferTask, overridePath?: string): string {
+    const dest = overridePath ?? this.destinationPathOf(task);
+    if (task.direction === 'download') {
+      const normalized = dest.replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase();
+      return `local:${normalized}`;
+    }
+    const normalized = dest.replace(/\/+/g, '/').replace(/\/$/, '');
+    return `remote:${task.sessionId || ''}:${normalized}`;
+  }
+
+  private releaseDestinationLock(taskId: string): void {
+    for (const [key, owner] of this.activeDestinations) {
+      if (owner === taskId) this.activeDestinations.delete(key);
+    }
+  }
+
+  private processQueue(): void {
+    let idx = 0;
+    while (this.activeCount < this.concurrency && idx < this.queue.length) {
+      const id = this.queue[idx];
+      const task = this.tasks.get(id);
+      if (!task || task.state !== 'queued') {
+        this.queue.splice(idx, 1);
+        continue;
+      }
+
+      const lockKey = this.destinationLockKey(task);
+      const lockedBy = this.activeDestinations.get(lockKey);
+      if (lockedBy && lockedBy !== id) {
+        // 同目标路径已有进行中任务：跳过本项，先推进队列中其他不冲突任务，待锁释放后再启动本项
+        idx++;
+        continue;
+      }
+
+      this.queue.splice(idx, 1);
+      this.activeDestinations.set(lockKey, id);
       task.state = 'running';
       task.updatedAt = Date.now();
       this.emitTaskUpdated(task);
@@ -518,7 +552,10 @@ export class TransferEngine {
 
   private startTask(id: string): void {
     const task = this.tasks.get(id);
-    if (!task) return;
+    if (!task) {
+      this.releaseDestinationLock(id);
+      return;
+    }
     // pause/resume/retry 重入保护：上一轮执行尚未退出时不得启动第二轮，
     // 否则旧执行的 finally 不再结算额度，activeCount 永久泄漏（waitForIdle 卡死）。
     if (this.running.has(id)) return;
@@ -539,8 +576,9 @@ export class TransferEngine {
           this.running.delete(id);
           this.activeCount = Math.max(0, this.activeCount - 1);
         }
-        this.checkIdle();
+        this.releaseDestinationLock(id);
         this.processQueue();
+        this.checkIdle();
       });
   }
 
@@ -558,6 +596,19 @@ export class TransferEngine {
       // 避免几小时的大文件传输因中途断线/会话被淘汰而直接失败
       await this.ensureTaskSessionsAlive(task);
       await this.validateSourceFingerprint(task);
+      const conflictAction = await this.resolveDestinationConflict(task);
+      if (signal.aborted) return;
+      if (conflictAction === 'skip') {
+        await this.cleanupTempFile(task);
+        task.state = 'completed';
+        task.transferredBytes = task.totalBytes;
+        task.bytesPerSecond = 0;
+        task.error = undefined;
+        task.updatedAt = Date.now();
+        this.emitTaskUpdated(task);
+        void this.persist();
+        return;
+      }
       if (task.direction === 'remote-copy' && this.adapter.prepareRemoteCopy) {
         await this.adapter.prepareRemoteCopy({
           sourcePath: task.remotePath,
@@ -672,6 +723,71 @@ export class TransferEngine {
     if (task.direction === 'remote-copy') {
       await this.ensureSessionAlive(task.sourceSessionId);
     }
+  }
+
+  /**
+   * 传输前目标同名冲突处置：
+   * - skip：目标已存在时直接跳过并完成，不再重复传输也不卡死；
+   * - rename：自动分配不冲突的兄弟文件名（如 foo (1).txt），并同步更新临时路径与目标锁；
+   * - overwrite/resume/ask：若目标已存在同名目录则立刻给出清晰错误，避免传完大文件才在 rename 阶段失败。
+   */
+  private async resolveDestinationConflict(task: TransferTask): Promise<'proceed' | 'skip'> {
+    const checkExists = task.direction === 'download'
+      ? (p: string) => (this.adapter.localExists ? this.adapter.localExists(p) : Promise.resolve(false as const))
+      : (p: string) => (this.adapter.remoteExists ? this.adapter.remoteExists(p, task.sessionId!) : Promise.resolve(false as const));
+
+    const currentDest = this.destinationPathOf(task);
+    const existingKind = await checkExists(currentDest);
+    if (!existingKind) return 'proceed';
+
+    if (task.conflictPolicy === 'skip') {
+      return 'skip';
+    }
+
+    if (task.conflictPolicy === 'rename') {
+      const side = task.direction === 'download' ? 'local' : 'remote';
+      const lastSep = Math.max(currentDest.lastIndexOf('/'), currentDest.lastIndexOf('\\'));
+      const parent = lastSep >= 0 ? currentDest.slice(0, lastSep + 1) : '';
+      const base = lastSep >= 0 ? currentDest.slice(lastSep + 1) : currentDest;
+      const dot = base.lastIndexOf('.');
+      const stem = dot > 0 ? base.slice(0, dot) : base;
+      const ext = dot > 0 ? base.slice(dot) : '';
+
+      let candidate = '';
+      for (let index = 1; index <= 9999; index += 1) {
+        const nextPath = `${parent}${stem} (${index})${ext}`;
+        const lockKey = this.destinationLockKey(task, nextPath);
+        const owner = this.activeDestinations.get(lockKey);
+        if (owner && owner !== task.id) continue;
+        if (!await checkExists(nextPath)) {
+          candidate = nextPath;
+          break;
+        }
+      }
+      if (!candidate) {
+        throw new Error(`无法为同名文件分配新名称：${base}`);
+      }
+
+      this.releaseDestinationLock(task.id);
+      if (task.direction === 'upload') {
+        task.remotePath = candidate;
+      } else {
+        task.localPath = candidate;
+      }
+      task.temporaryPath = makeTemporaryTransferName(candidate, task.id, side);
+      task.conflictPolicy = 'overwrite';
+      this.activeDestinations.set(this.destinationLockKey(task, candidate), task.id);
+      task.updatedAt = Date.now();
+      this.emitTaskUpdated(task);
+      void this.persist();
+      return 'proceed';
+    }
+
+    if (existingKind === 'directory') {
+      throw new Error(`目标路径已存在同名目录，无法用文件覆盖：${currentDest}`);
+    }
+
+    return 'proceed';
   }
 
   private async validateSourceFingerprint(task: TransferTask): Promise<void> {
@@ -1136,6 +1252,7 @@ export class TransferEngine {
       ? await this.reconcileRemotePart(task, sessionId)
       : 0;
     task.transferredBytes = offset;
+    task.updatedAt = Date.now();
     this.emitTaskUpdated(task);
 
     if (this.adapter.fastUpload && task.totalBytes > 0) {
@@ -1171,6 +1288,7 @@ export class TransferEngine {
       ? await this.reconcileLocalPart(task)
       : 0;
     task.transferredBytes = offset;
+    task.updatedAt = Date.now();
     this.emitTaskUpdated(task);
 
     if (this.adapter.fastDownload && task.totalBytes > 0) {
@@ -1290,8 +1408,9 @@ export class TransferEngine {
   }
 
   /**
-   * 250ms 节流的进度回调：更新已传字节并发射 transfer:updated，
+   * 250ms 节流的进度回调：更新已传字节与 updatedAt 并发射 transfer:updated，
    * 发射点顺带计算 EMA 速度（任务进入终态时由外层清零）。
+   * 必须同步推进 task.updatedAt，否则前端轮询快照会误以为进度未变化而丢弃更新。
    */
   private createProgressTracker(
     task: TransferTask,
@@ -1304,7 +1423,8 @@ export class TransferEngine {
     return (transferred: number) => {
       task.transferredBytes = transferred;
       const now = Date.now();
-      if (now - lastEmit < 250) return;
+      const reachedEnd = task.totalBytes > 0 && transferred >= task.totalBytes && now > lastEmit;
+      if (now - lastEmit < 250 && !reachedEnd) return;
       lastEmit = now;
       // 首个样本只建立基准，没有可参照的时间差，不产生速度
       if (lastSampleTime > 0) {
@@ -1312,6 +1432,7 @@ export class TransferEngine {
       }
       lastSampleBytes = transferred;
       lastSampleTime = now;
+      task.updatedAt = now;
       this.emitTaskUpdated(task);
     };
   }

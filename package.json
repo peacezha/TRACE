@@ -1,7 +1,7 @@
 {
   "name": "trace-lab",
   "private": true,
-  "version": "1.9.4",
+  "version": "1.9.5",
   "productName": "TRACE Lab",
   "type": "module",
   "main": "electron/main.cjs",
@@ -29,7 +29,7 @@
     "appId": "bio.trace.lab.desktop",
     "productName": "TRACE Lab",
     "directories": {
-      "output": "release-lab-1.9.4"
+      "output": "release-lab-1.9.5"
     },
     "npmRebuild": false,
     "files": [

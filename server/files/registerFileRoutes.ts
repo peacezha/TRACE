@@ -189,6 +189,44 @@ export function registerFileRoutes(app: Express, resolveSession: ResolveRemoteFi
     }
   });
 
+  /** 批量探测远程路径是否存在（用于传输前的同名冲突预检，限 500 条、16 并发） */
+  app.post('/api/remote/stat-batch', async (req, res) => {
+    const session = withSession(req, res);
+    if (!session) return;
+    try {
+      const rawPaths = req.body?.paths;
+      if (!Array.isArray(rawPaths) || rawPaths.length === 0) {
+        res.json({ existing: [] });
+        return;
+      }
+      if (rawPaths.length > 500) {
+        throw new Error('paths must contain at most 500 items');
+      }
+      const paths = rawPaths.map(item => requiredString(item, 'path'));
+      const service = serviceFor(session);
+      const existing: Array<Awaited<ReturnType<typeof service.stat>>> = [];
+      const concurrency = 16;
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < paths.length) {
+          const target = paths[cursor++];
+          try {
+            const entry = await service.stat(target);
+            existing.push(entry);
+          } catch (error) {
+            const problem = requestError(error);
+            if (problem.status !== 404) throw error;
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(concurrency, paths.length) }, () => worker()));
+      res.json({ existing });
+    } catch (error) {
+      const problem = requestError(error);
+      sendError(res, problem.status, problem.code, problem.message);
+    }
+  });
+
   app.post('/api/remote/mkdir', async (req, res) => {
     const session = withSession(req, res);
     if (!session) return;

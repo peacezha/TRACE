@@ -35,38 +35,105 @@ const SFTP_STREAM_HIGH_WATER_MARK = 512 * 1024;
 /** 并发流水线 SFTP 分块参数：32 并发 × 64KB = 2MB 滑动窗口，显著消除高延迟链路 RTT 瓶颈 */
 const SFTP_PIPELINE_CHUNK_BYTES = 64 * 1024;
 const SFTP_PIPELINE_CONCURRENCY = 32;
+/** 单个 SFTP 请求（open/read/write/stat/rename）的硬超时，防止断网或对端无响应时永久挂死并发槽位 */
+const SFTP_OP_TIMEOUT_MS = 45_000;
+const SFTP_CLOSE_TIMEOUT_MS = 4_000;
 
-function sftpOpenAsync(sftp: SFTPWrapper, filePath: string, flags: 'r' | 'w' | 'r+'): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    sftp.open(filePath, flags, (err, handle) => {
-      if (err) reject(err);
-      else resolve(handle);
-    });
+function makeAbortError(): Error {
+  return Object.assign(new Error('Transfer aborted'), { code: 'ABORT_ERR', name: 'AbortError' });
+}
+
+function raceSftpOperation<T>(
+  operation: (resolve: (val: T) => void, reject: (err: unknown) => void) => void,
+  options: { signal?: AbortSignal; timeoutMs?: number; label?: string } = {},
+): Promise<T> {
+  const { signal, timeoutMs = SFTP_OP_TIMEOUT_MS, label = 'SFTP operation' } = options;
+  if (signal?.aborted) return Promise.reject(makeAbortError());
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      fn();
+    };
+    const onAbort = () => finish(() => reject(makeAbortError()));
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    const timer = timeoutMs > 0
+      ? setTimeout(() => finish(() => reject(new Error(`${label} timed out after ${Math.round(timeoutMs / 1000)}s`))), timeoutMs)
+      : null;
+    timer?.unref?.();
+    try {
+      operation(
+        val => finish(() => resolve(val)),
+        err => finish(() => reject(err)),
+      );
+    } catch (err) {
+      finish(() => reject(err));
+    }
   });
 }
 
-function sftpCloseAsync(sftp: SFTPWrapper, handle: Buffer): Promise<void> {
-  return new Promise(resolve => {
-    sftp.close(handle, () => resolve());
-  });
+function sftpOpenAsync(sftp: SFTPWrapper, filePath: string, flags: 'r' | 'w' | 'r+', signal?: AbortSignal): Promise<Buffer> {
+  return raceSftpOperation<Buffer>(
+    (resolve, reject) => {
+      sftp.open(filePath, flags, (err, handle) => {
+        if (err) reject(err);
+        else resolve(handle);
+      });
+    },
+    { signal, label: 'SFTP open' },
+  );
 }
 
-function sftpWriteAsync(sftp: SFTPWrapper, handle: Buffer, buf: Buffer, offset: number, length: number, position: number): Promise<void> {
-  return new Promise((resolve, reject) => {
-    sftp.write(handle, buf, offset, length, position, err => {
-      if (err) reject(err);
-      else resolve();
-    });
-  });
+function sftpCloseAsync(sftp: SFTPWrapper, handle: Buffer, fast = false): Promise<void> {
+  return raceSftpOperation<void>(
+    (resolve) => {
+      sftp.close(handle, () => resolve());
+    },
+    { timeoutMs: fast ? 300 : SFTP_CLOSE_TIMEOUT_MS, label: 'SFTP close' },
+  ).catch(() => {});
 }
 
-function sftpReadAsync(sftp: SFTPWrapper, handle: Buffer, buf: Buffer, offset: number, length: number, position: number): Promise<number> {
-  return new Promise((resolve, reject) => {
-    sftp.read(handle, buf, offset, length, position, (err, bytesRead) => {
-      if (err) reject(err);
-      else resolve(bytesRead);
-    });
-  });
+function sftpWriteAsync(
+  sftp: SFTPWrapper,
+  handle: Buffer,
+  buf: Buffer,
+  offset: number,
+  length: number,
+  position: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  return raceSftpOperation<void>(
+    (resolve, reject) => {
+      sftp.write(handle, buf, offset, length, position, err => {
+        if (err) reject(err);
+        else resolve();
+      });
+    },
+    { signal, label: 'SFTP write' },
+  );
+}
+
+function sftpReadAsync(
+  sftp: SFTPWrapper,
+  handle: Buffer,
+  buf: Buffer,
+  offset: number,
+  length: number,
+  position: number,
+  signal?: AbortSignal,
+): Promise<number> {
+  return raceSftpOperation<number>(
+    (resolve, reject) => {
+      sftp.read(handle, buf, offset, length, position, (err, bytesRead) => {
+        if (err) reject(err);
+        else resolve(bytesRead);
+      });
+    },
+    { signal, label: 'SFTP read' },
+  );
 }
 
 async function pipelinedSftpUpload(
@@ -85,7 +152,7 @@ async function pipelinedSftpUpload(
   const fh = await fs.promises.open(localPath, 'r');
   let remoteHandle: Buffer | null = null;
   try {
-    remoteHandle = await sftpOpenAsync(sftp, remotePath, offset > 0 ? 'r+' : 'w');
+    remoteHandle = await sftpOpenAsync(sftp, remotePath, offset > 0 ? 'r+' : 'w', signal);
     let nextPos = offset;
     let ackedBytes = offset;
     let failed: unknown = null;
@@ -101,7 +168,7 @@ async function pipelinedSftpUpload(
         if (bytesRead <= 0) break;
         if (signal.aborted) break;
         // Must copy slice before next async write if buffer could overlap — each worker has its own buf
-        await sftpWriteAsync(sftp, remoteHandle!, buf, 0, bytesRead, pos);
+        await sftpWriteAsync(sftp, remoteHandle!, buf, 0, bytesRead, pos, signal);
         ackedBytes += bytesRead;
         onProgress(Math.min(totalBytes, ackedBytes));
       }
@@ -113,11 +180,11 @@ async function pipelinedSftpUpload(
       }),
     );
     await Promise.all(workers);
-    if (signal.aborted) throw Object.assign(new Error('Transfer aborted'), { code: 'ABORT_ERR' });
+    if (signal.aborted) throw makeAbortError();
     if (failed) throw failed;
   } finally {
     await fh.close().catch(() => {});
-    if (remoteHandle) await sftpCloseAsync(sftp, remoteHandle).catch(() => {});
+    if (remoteHandle) await sftpCloseAsync(sftp, remoteHandle, signal.aborted);
   }
 }
 
@@ -138,7 +205,7 @@ async function pipelinedSftpDownload(
   const fh = await fs.promises.open(localPath, offset > 0 ? 'r+' : 'w');
   let remoteHandle: Buffer | null = null;
   try {
-    remoteHandle = await sftpOpenAsync(sftp, remotePath, 'r');
+    remoteHandle = await sftpOpenAsync(sftp, remotePath, 'r', signal);
     let nextPos = offset;
     let ackedBytes = offset;
     let failed: unknown = null;
@@ -150,7 +217,7 @@ async function pipelinedSftpDownload(
         if (pos >= totalBytes) break;
         const len = Math.min(SFTP_PIPELINE_CHUNK_BYTES, totalBytes - pos);
         nextPos += len;
-        const bytesRead = await sftpReadAsync(sftp, remoteHandle!, buf, 0, len, pos);
+        const bytesRead = await sftpReadAsync(sftp, remoteHandle!, buf, 0, len, pos, signal);
         if (bytesRead <= 0) break;
         if (signal.aborted) break;
         await fh.write(buf, 0, bytesRead, pos);
@@ -165,11 +232,11 @@ async function pipelinedSftpDownload(
       }),
     );
     await Promise.all(workers);
-    if (signal.aborted) throw Object.assign(new Error('Transfer aborted'), { code: 'ABORT_ERR' });
+    if (signal.aborted) throw makeAbortError();
     if (failed) throw failed;
   } finally {
     await fh.close().catch(() => {});
-    if (remoteHandle) await sftpCloseAsync(sftp, remoteHandle).catch(() => {});
+    if (remoteHandle) await sftpCloseAsync(sftp, remoteHandle, signal.aborted);
   }
 }
 
@@ -201,13 +268,16 @@ export function createTransferAdapter(
     return session.cluster.getSftp();
   };
 
-  const statRemote = (remotePath: string, sessionId: string): Promise<{ size: number; mtime: number }> =>
-    new Promise((resolve, reject) => {
-      getSftp(sessionId).stat(remotePath, (err, attrs) => {
-        if (err) reject(err);
-        else resolve({ size: attrs.size ?? 0, mtime: attrs.mtime ?? 0 });
-      });
-    });
+  const statRemote = (remotePath: string, sessionId: string): Promise<{ size: number; mtime: number; mode?: number }> =>
+    raceSftpOperation(
+      (resolve, reject) => {
+        getSftp(sessionId).stat(remotePath, (err, attrs) => {
+          if (err) reject(err);
+          else resolve({ size: attrs.size ?? 0, mtime: attrs.mtime ?? 0, mode: attrs.mode });
+        });
+      },
+      { label: 'SFTP stat' },
+    );
 
   return {
     ensureSessionAlive,
@@ -323,7 +393,27 @@ export function createTransferAdapter(
     },
 
     localRename: async (from, to) => {
-      await fs.promises.rename(from, to);
+      await renameLocalWithRetry(from, to);
+    },
+
+    remoteExists: async (remotePath, sessionId) => {
+      try {
+        const attrs = await statRemote(remotePath, sessionId);
+        return ((attrs.mode ?? 0) & 0o170000) === 0o040000 ? 'directory' : 'file';
+      } catch (error) {
+        if (isMissingRemoteFile(error)) return false;
+        throw error;
+      }
+    },
+
+    localExists: async (localPath) => {
+      try {
+        const stat = await fs.promises.stat(localPath);
+        return stat.isDirectory() ? 'directory' : 'file';
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return false;
+        throw error;
+      }
     },
 
     remoteCommitNew: async (from, to, sessionId) => {
@@ -426,10 +516,43 @@ async function computeRemoteHash(stream: NodeJS.ReadableStream): Promise<string>
   return hash.digest('hex');
 }
 
-function sftpNoResult(invoke: (callback: (error?: Error) => void) => void): Promise<void> {
-  return new Promise((resolve, reject) => {
-    invoke(error => error ? reject(error) : resolve());
-  });
+function sftpNoResult(invoke: (callback: (error?: Error) => void) => void, label = 'SFTP command'): Promise<void> {
+  return raceSftpOperation<void>(
+    (resolve, reject) => {
+      invoke(error => error ? reject(error) : resolve());
+    },
+    { label },
+  );
+}
+
+/** Windows 下覆盖已存在/只读/被杀软短暂占用的同名文件时，fs.rename 可能抛 EPERM/EBUSY/EEXIST；做有限次退避重试 */
+async function renameLocalWithRetry(from: string, to: string): Promise<void> {
+  const maxAttempts = 4;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      await fs.promises.rename(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === 'EISDIR') {
+        throw new Error(`目标路径已存在同名目录，无法用文件覆盖：${to}`);
+      }
+      const isWindowsOverwriteConflict = code === 'EPERM' || code === 'EACCES' || code === 'EBUSY' || code === 'EEXIST';
+      if (!isWindowsOverwriteConflict || attempt === maxAttempts - 1) {
+        throw error;
+      }
+      try {
+        const stat = await fs.promises.stat(to);
+        if (stat.isDirectory()) {
+          throw new Error(`目标路径已存在同名目录，无法用文件覆盖：${to}`);
+        }
+        await fs.promises.chmod(to, 0o666).catch(() => {});
+      } catch (statError) {
+        if (statError instanceof Error && statError.message.includes('同名目录')) throw statError;
+      }
+      await new Promise(resolve => setTimeout(resolve, 120 * (attempt + 1)));
+    }
+  }
 }
 
 function isMissingRemoteFile(error: unknown): boolean {
@@ -440,15 +563,18 @@ function isMissingRemoteFile(error: unknown): boolean {
   return code === 2 || code === 'ENOENT' || /no such file|not found|does not exist/i.test(message);
 }
 
-async function remotePathExists(
+async function remotePathKind(
   sftp: SFTPWrapper,
   remotePath: string,
-): Promise<boolean> {
+): Promise<'file' | 'directory' | false> {
   try {
-    await new Promise<void>((resolve, reject) => {
-      sftp.stat(remotePath, (error: Error | undefined) => error ? reject(error) : resolve());
-    });
-    return true;
+    const attrs = await raceSftpOperation<{ mode?: number }>(
+      (resolve, reject) => {
+        sftp.stat(remotePath, (error: Error | undefined, result?: { mode?: number }) => error ? reject(error) : resolve(result || {}));
+      },
+      { label: 'SFTP stat' },
+    );
+    return ((attrs.mode ?? 0) & 0o170000) === 0o040000 ? 'directory' : 'file';
   } catch (error) {
     if (isMissingRemoteFile(error)) return false;
     throw error;
@@ -462,7 +588,7 @@ async function renameRemoteForOverwrite(
 ): Promise<void> {
   if (typeof sftp.ext_openssh_rename === 'function') {
     try {
-      await sftpNoResult(callback => sftp.ext_openssh_rename(from, to, callback));
+      await sftpNoResult(callback => sftp.ext_openssh_rename(from, to, callback), 'SFTP posix-rename');
       return;
     } catch {
       // Fall back to portable SFTP operations below.
@@ -470,16 +596,20 @@ async function renameRemoteForOverwrite(
   }
 
   try {
-    await sftpNoResult(callback => sftp.rename(from, to, callback));
+    await sftpNoResult(callback => sftp.rename(from, to, callback), 'SFTP rename');
     return;
   } catch (renameError) {
-    if (!await remotePathExists(sftp, to)) throw renameError;
+    const existingKind = await remotePathKind(sftp, to);
+    if (!existingKind) throw renameError;
+    if (existingKind === 'directory') {
+      throw new Error(`目标路径已存在同名目录，无法用文件覆盖：${to}`);
+    }
     try {
-      await sftpNoResult(callback => sftp.unlink(to, callback));
+      await sftpNoResult(callback => sftp.unlink(to, callback), 'SFTP unlink');
     } catch (unlinkError) {
       if (!isMissingRemoteFile(unlinkError)) throw unlinkError;
     }
-    await sftpNoResult(callback => sftp.rename(from, to, callback));
+    await sftpNoResult(callback => sftp.rename(from, to, callback), 'SFTP rename');
   }
 }
 
@@ -653,7 +783,7 @@ export async function registerTransferRoutes(
     }, sessionId);
     // Auto-resume (starts immediately if capacity available)
     await engine.resume(task.id, sessionId);
-    return task;
+    return { ...(engine.getTask(task.id) ?? task) };
   };
 
   // -----------------------------------------------------------------------
@@ -742,9 +872,10 @@ export async function registerTransferRoutes(
         }
       }
 
+      const latestTasks = tasks.map(t => ({ ...(engine.getTask(t.id) ?? t) }));
       io.emit('transfer:summary', { total: engine.list().length });
 
-      res.status(tasks.length ? 201 : 200).json({ transfers: tasks, failures });
+      res.status(latestTasks.length ? 201 : 200).json({ transfers: latestTasks, failures });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (/is required|must be|must contain|non-empty/.test(message)) {

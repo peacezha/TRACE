@@ -546,3 +546,50 @@ describe('hasActiveTransfersForSession', () => {
     expect(hasActiveTransfersForSession('ssh-other')).toBe(false);
   });
 });
+
+describe('pipelined SFTP abort & rename resilience', () => {
+  it('rejects immediately when AbortSignal fires even if sftp.write and sftp.close never call back', async () => {
+    const dir = await makeTempDir();
+    const localPath = path.join(dir, 'sample.bin');
+    await fs.promises.writeFile(localPath, Buffer.alloc(128 * 1024, 0x41));
+
+    const fakeSftp = {
+      open: (_p: string, _flags: string, cb: (err?: Error | null, handle?: Buffer) => void) => cb(null, Buffer.from('h1')),
+      write: () => { /* 模拟断网后 SFTP 对端永远不回包 */ },
+      close: () => { /* 模拟关闭句柄也不回包 */ },
+    };
+    const adapter = createTransferAdapter(() => ({
+      cluster: { getSftp: () => fakeSftp } as any,
+      home: '/home/u',
+    }));
+
+    const controller = new AbortController();
+    const uploadPromise = adapter.fastUpload!({
+      localPath,
+      remotePath: '/data/.sample.part',
+      offset: 0,
+      totalBytes: 128 * 1024,
+      sessionId: 's1',
+      onProgress: () => {},
+      signal: controller.signal,
+    });
+
+    setTimeout(() => controller.abort(), 30);
+    await expect(uploadPromise).rejects.toThrow(/aborted/i);
+  }, 10_000);
+
+  it('refuses overwriting an existing remote directory with a clear message', async () => {
+    const fakeSftp = {
+      rename: (_from: string, _to: string, cb: (err?: Error) => void) => cb(new Error('Failure')),
+      stat: (_p: string, cb: (err?: Error | null, attrs?: { mode: number }) => void) => cb(null, { mode: 0o040755 }),
+      unlink: vi.fn((_p: string, cb: (err?: Error) => void) => cb()),
+    };
+    const adapter = createTransferAdapter(() => ({
+      cluster: { getSftp: () => fakeSftp } as any,
+      home: '/home/u',
+    }));
+
+    await expect(adapter.remoteRename('/data/.f.part', '/data/existing-dir', 's1')).rejects.toThrow('同名目录');
+    expect(fakeSftp.unlink).not.toHaveBeenCalled();
+  });
+});

@@ -409,7 +409,23 @@ const TerminalComponent = forwardRef<TerminalHandle, Props>(
         socket.on('ssh:disconnected', (event?: { error?: string }) => {
           setShellDead(true);
           setShellRestarting(false);
-          setShellError(event?.error || 'SSH 主连接已断开，请重新登录计算资源');
+          setShellError(event?.error || 'SSH 主连接已断开，请点击重连或等待自动恢复');
+        });
+
+        socket.on('ssh:reconnecting', (event?: { attempt?: number; maxAttempts?: number; error?: string }) => {
+          setShellDead(true);
+          setShellRestarting(true);
+          const attemptText = event?.attempt && event?.maxAttempts
+            ? `（第 ${event.attempt}/${event.maxAttempts} 次尝试）`
+            : '';
+          setShellError(event?.error || `网络连接波动，正在自动恢复集群连接${attemptText}…`);
+        });
+
+        socket.on('ssh:reconnected', () => {
+          setShellError('');
+          setShellRestarting(false);
+          setShellDead(false);
+          term.writeln('\x1b[32m[System]\x1b[0m SSH connection restored.');
         });
 
         // socket 断开（网络抖动/服务端重启）：socket.io 会自动重连；

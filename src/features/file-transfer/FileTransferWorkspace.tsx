@@ -2,7 +2,7 @@ import { useReducer, useEffect, useCallback, useRef, useState, useMemo } from 'r
 import { v4 as uuidv4 } from 'uuid';
 import type { Socket } from 'socket.io-client';
 import { reduceFileTransfer, initialFileTransferState } from './controller';
-import type { ConnectionState, TransferTask, FileEntry, PickPathKind } from '@/shared/fileTransfer';
+import type { ConflictPolicy, ConnectionState, TransferTask, FileEntry, PickPathKind } from '@/shared/fileTransfer';
 import type { FileSide } from '@/shared/fileTransfer';
 import type { RemoteEditEvent, RemoteEditSession } from '@/shared/remoteEdit';
 import { makeTemporaryTransferName } from '@/shared/fileTransfer';
@@ -17,7 +17,7 @@ import SyncPlannerDialog from './SyncPlannerDialog';
 import FilePreview from './FilePreview';
 import PickConfirmBar from './PickConfirmBar';
 import { createDroppedTransfer, planClipboardMoves } from './FilePane';
-import { enqueueTransfer, enqueueTransfersBatch, pauseTransfer, resumeTransfer, cancelTransfer, retryTransfer, removeTransfer, listTransfers, clearCompletedTransfers, copyRemote, renameRemote, mkdirRemote, statRemote, walkRemote, preflightRemoteCopy } from './api';
+import { enqueueTransfer, enqueueTransfersBatch, pauseTransfer, resumeTransfer, cancelTransfer, retryTransfer, removeTransfer, listTransfers, clearCompletedTransfers, copyRemote, renameRemote, mkdirRemote, statRemote, statRemoteBatch, walkRemote, preflightRemoteCopy } from './api';
 import { expandForUpload, expandForDownload, expandForRemoteCopy } from './folderTransfer';
 import {
   canOpenCachedEditSession,
@@ -28,7 +28,7 @@ import { resolveTransferProfileId } from './sessionIdentity';
 import { endpointPathOrDefault, rememberEndpointPath, rememberResolvedEndpointPath } from './endpointPathMemory';
 import { LOCAL_DRIVES_ROOT, isLocalDrivesRoot } from './localDrives';
 import { toDisplayError } from '../../utils/displayError';
-import { ArrowLeft, ArrowLeftRight, ArrowRight, GitCompareArrows, GripVertical, HardDrive, RefreshCw, Search, Server } from 'lucide-react';
+import { ArrowLeft, ArrowLeftRight, ArrowRight, GitCompareArrows, GripVertical, HardDrive, Loader2, RefreshCw, Search, Server, WifiOff } from 'lucide-react';
 
 /** 传输面板端点：本地 或 某个已连接集群 */
 export interface EndpointOption {
@@ -36,6 +36,8 @@ export interface EndpointOption {
   label: string; // 显示名，如 本地 / user@login.example.edu
   home?: string; // 集群端点的家目录（本地端点无）
   identity?: string; // 重连后定位同一主机与账号
+  /** 集群端点的实时连接状态（本地端点恒为 connected） */
+  connectionState?: 'connected' | 'reconnecting' | 'disconnected';
 }
 
 /** 服务端批量入队单次上限（与 /api/transfers/batch 一致） */
@@ -86,6 +88,8 @@ interface FileTransferWorkspaceProps {
   /** 向主导航报告后台传输活动/失败数量。 */
   onTransferIndicatorsChange?: (indicators: { active: number; failed: number }) => void;
   onConnectStorage?: () => void;
+  /** 手动恢复已断开的集群连接 */
+  onReconnectEndpoint?: (endpointId: string) => void;
 }
 
 export default function FileTransferWorkspace({
@@ -102,6 +106,7 @@ export default function FileTransferWorkspace({
   openLocation,
   onTransferIndicatorsChange,
   onConnectStorage,
+  onReconnectEndpoint,
 }: FileTransferWorkspaceProps) {
   const [state, dispatch] = useReducer(
     reduceFileTransfer,
@@ -132,10 +137,27 @@ export default function FileTransferWorkspace({
   const editSessionFilesRef = useRef(new Map<string, FileEntry>());
   const terminalTransfersRef = useRef(new Set<string>());
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const conflictResolverRef = useRef<((resolution: { policy: ConflictPolicy; applyToAll: boolean } | null) => void) | null>(null);
+  const prevEndpointStatesRef = useRef<Map<string, string>>(new Map());
   // 每个端点有自己的最后访问路径。面板左/右只是显示槽位，不应把
   // A 集群的路径当成 B 集群的状态，也不应在切回 A 时丢失。
   const endpointPathsRef = useRef(new Map<string, string>());
   const endpointForPaneRef = useRef({ left: 'local', right: sessionId ?? 'local' });
+
+  // 卸载时清理待确认的冲突 Promise 与刷新计时器，避免悬空挂起
+  useEffect(() => {
+    return () => {
+      if (conflictResolverRef.current) {
+        const resolve = conflictResolverRef.current;
+        conflictResolverRef.current = null;
+        resolve(null);
+      }
+      if (refreshTimerRef.current !== null) {
+        clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Open drawer on mount
   useEffect(() => {
@@ -169,16 +191,8 @@ export default function FileTransferWorkspace({
     const onTransferUpdated = (task: TransferTask) => {
       if (!task || removedTransfers.current.has(task.id)) return;
       dispatch({ type: 'transfer/upsert', task });
-      if (task.state === 'completed' && !terminalTransfersRef.current.has(task.id)) {
-        terminalTransfersRef.current.add(task.id);
-        if (refreshTimerRef.current !== null) clearTimeout(refreshTimerRef.current);
-        refreshTimerRef.current = setTimeout(() => {
-          refreshTimerRef.current = null;
-          setPaneRefreshToken(token => token + 1);
-        }, 250);
-      }
     };
-    const onTransferSummary = (summary: { total: number }) => {
+    const onTransferSummary = (_summary: { total: number }) => {
       // Summary received — transfers are being tracked server-side
     };
     const onTransferRemoved = (payload: { id?: string }) => {
@@ -194,12 +208,26 @@ export default function FileTransferWorkspace({
       socket.off('transfer:updated', onTransferUpdated);
       socket.off('transfer:summary', onTransferSummary);
       socket.off('transfer:removed', onTransferRemoved);
-      if (refreshTimerRef.current !== null) {
-        clearTimeout(refreshTimerRef.current);
-        refreshTimerRef.current = null;
-      }
     };
   }, [socket]);
+
+  // 无论完成状态来自 WebSocket、批量入队响应还是轮询快照，都统一刷新对应窗格目录
+  useEffect(() => {
+    let newlyCompleted = false;
+    for (const task of Object.values(state.transfers)) {
+      if (task.state === 'completed' && !terminalTransfersRef.current.has(task.id)) {
+        terminalTransfersRef.current.add(task.id);
+        newlyCompleted = true;
+      }
+    }
+    if (newlyCompleted) {
+      if (refreshTimerRef.current !== null) clearTimeout(refreshTimerRef.current);
+      refreshTimerRef.current = setTimeout(() => {
+        refreshTimerRef.current = null;
+        setPaneRefreshToken(token => token + 1);
+      }, 250);
+    }
+  }, [state.transfers]);
 
   const handleClose = useCallback(() => {
     // 只通知外层隐藏（visible=false），不 dispatch drawer/close：
@@ -292,6 +320,30 @@ export default function FileTransferWorkspace({
   }, [endpointsProp, sessionId, username]);
 
   const [queueReload, setQueueReload] = useState(0);
+  const endpointsRef = useRef(endpoints);
+  endpointsRef.current = endpoints;
+
+  // 当某个集群端点从断开/重连恢复为已连接时，自动刷新远端目录与传输队列
+  useEffect(() => {
+    let recovered = false;
+    const prev = prevEndpointStatesRef.current;
+    const next = new Map<string, string>();
+    for (const ep of endpoints) {
+      if (ep.id === 'local') continue;
+      const currentState = ep.connectionState ?? 'connected';
+      next.set(ep.id, currentState);
+      const previousState = prev.get(ep.id);
+      if (previousState && previousState !== 'connected' && currentState === 'connected') {
+        recovered = true;
+      }
+    }
+    prevEndpointStatesRef.current = next;
+    if (recovered) {
+      setPaneRefreshToken(token => token + 1);
+      setQueueReload(count => count + 1);
+    }
+  }, [endpoints]);
+
   useEffect(() => {
     const sessions = endpoints.filter(endpoint => endpoint.id !== 'local');
     if (sessions.length === 0 || pickFolder) return;
@@ -316,6 +368,37 @@ export default function FileTransferWorkspace({
       socket?.off('connect', reconnect);
     };
   }, [endpoints, pickFolder, queueReload, socket]);
+
+  // 活跃传输保底轮询：只要队列中存在 queued/running/retrying 任务，每 900ms 对账一次服务端实时进度与终态，
+  // 即使 Socket 短暂重连或丢包，也不会再出现“实时进度不动”或“传完了还显示未传输”。
+  const hasActiveTransfers = state.summary.active > 0;
+  useEffect(() => {
+    if (!hasActiveTransfers || pickFolder) return;
+    let disposed = false;
+    let inFlight = false;
+    const syncOnce = async () => {
+      if (disposed || inFlight) return;
+      const sessions = endpointsRef.current.filter(ep => ep.id !== 'local');
+      if (sessions.length === 0) return;
+      inFlight = true;
+      try {
+        const snapshots = await Promise.allSettled(sessions.map(ep => listTransfers(ep.id)));
+        if (disposed) return;
+        const tasks = snapshots.flatMap(snapshot => snapshot.status === 'fulfilled' && Array.isArray(snapshot.value)
+          ? snapshot.value.filter(task => !removedTransfers.current.has(task.id)) : []);
+        if (tasks.length > 0) {
+          dispatch({ type: 'transfer/snapshot', tasks });
+        }
+      } finally {
+        inFlight = false;
+      }
+    };
+    const timer = setInterval(() => { void syncOnce(); }, 900);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+    };
+  }, [hasActiveTransfers, pickFolder]);
 
   // Xftp 分离式双窗格标签分配：默认左侧仅放「本地」，右侧仅放已连接「集群」；
   // 左右绝不重复出现同一标签，可同侧拖动排序，也可跨侧拖拽到另一边自由切换/互传。
@@ -558,6 +641,82 @@ export default function FileTransferWorkspace({
     });
   }, [openLocation?.requestId]); // eslint-disable-line react-hooks/exhaustive-deps -- requestId 是一次明确导航事件
 
+  const askConflictPolicy = useCallback((request: {
+    sourcePath: string;
+    targetPath: string;
+    sourceSize?: number;
+    existingSize: number;
+    existingModifiedAt: number;
+    existingKind?: 'file' | 'directory' | 'symlink';
+    totalConflicts: number;
+    conflictIndex: number;
+  }): Promise<{ policy: ConflictPolicy; applyToAll: boolean } | null> => {
+    // 清理可能残留的旧 resolver，防止多次触发导致前一个 Promise 永久悬空
+    if (conflictResolverRef.current) {
+      const prev = conflictResolverRef.current;
+      conflictResolverRef.current = null;
+      prev(null);
+    }
+    return new Promise(resolve => {
+      conflictResolverRef.current = resolve;
+      dispatch({
+        type: 'conflict/open',
+        request: {
+          taskId: `preflight-${Date.now()}-${request.conflictIndex}`,
+          ...request,
+        },
+      });
+    });
+  }, []);
+
+  const normalizeTargetKey = (dstEndpoint: string, targetPath: string): string => {
+    const normalized = targetPath.replace(/[\\/]+/g, '/').replace(/\/$/, '');
+    return dstEndpoint === 'local' ? normalized.toLowerCase() : normalized;
+  };
+
+  /** 批量探测目标端已存在的同名文件/目录，用于传输前非阻塞冲突确认 */
+  const detectExistingTargets = useCallback(async (
+    dstEndpoint: string,
+    targetPaths: string[],
+  ): Promise<Map<string, FileEntry>> => {
+    const map = new Map<string, FileEntry>();
+    const unique = [...new Set(targetPaths.filter(Boolean))];
+    if (unique.length === 0) return map;
+
+    if (dstEndpoint === 'local') {
+      const desktop = window.traceDesktop;
+      if (!desktop?.localFiles?.stat) return map;
+      const concurrency = 16;
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < unique.length) {
+          const p = unique[cursor++];
+          try {
+            const entry = await desktop.localFiles.stat(p);
+            if (entry) map.set(normalizeTargetKey('local', p), entry);
+          } catch {
+            // 不存在则忽略
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(concurrency, unique.length) }, () => worker()));
+      return map;
+    }
+
+    if (typeof statRemoteBatch !== 'function') return map;
+    for (let i = 0; i < unique.length; i += TRANSFER_BATCH_SIZE) {
+      try {
+        const res = await statRemoteBatch(dstEndpoint, unique.slice(i, i + TRANSFER_BATCH_SIZE));
+        for (const entry of res?.existing ?? []) {
+          map.set(normalizeTargetKey(dstEndpoint, entry.path), entry);
+        }
+      } catch {
+        // 批量探测失败不阻断传输（后端引擎仍有兜底冲突处理与目录同名保护）
+      }
+    }
+    return map;
+  }, []);
+
   // 统一的跨端点传输：src/dst 各自可以是 local 或任一集群
   const transferBetween = useCallback(
     async (srcEndpoint: string, sourcePaths: string[], dstEndpoint: string, targetPath: string, protectExisting = false) => {
@@ -572,6 +731,7 @@ export default function FileTransferWorkspace({
         sessionId: sid,
       });
       let queued = 0;
+      let skippedCount = 0;
       const onQueued = (tasks: TransferTask[]) => {
         queued += tasks.length;
         for (const task of tasks) {
@@ -582,6 +742,122 @@ export default function FileTransferWorkspace({
         if (protectExisting && entry.kind !== 'file') throw new Error(`源文件已变化：${entry.name}`);
         return entry;
       };
+      const dedupeByDest = <T,>(items: T[], destOf: (item: T) => string): T[] => {
+        const seen = new Map<string, T>();
+        for (const item of items) {
+          seen.set(normalizeTargetKey(dstEndpoint, destOf(item)), item);
+        }
+        return [...seen.values()];
+      };
+      const resolveItemConflicts = async <T extends { totalBytes: number }>(
+        items: T[],
+        sourceOf: (item: T) => string,
+        destOf: (item: T) => string,
+      ): Promise<Array<{ item: T; policy: ConflictPolicy }> | null> => {
+        if (protectExisting || items.length === 0) {
+          return items.map(item => ({ item, policy: 'overwrite' as ConflictPolicy }));
+        }
+        const existingMap = await detectExistingTargets(dstEndpoint, items.map(destOf));
+        if (existingMap.size === 0) {
+          return items.map(item => ({ item, policy: 'overwrite' as ConflictPolicy }));
+        }
+
+        const conflicting = items.filter(item => existingMap.has(normalizeTargetKey(dstEndpoint, destOf(item))));
+        if (conflicting.length === 0) {
+          return items.map(item => ({ item, policy: 'overwrite' as ConflictPolicy }));
+        }
+
+        const chosenPolicies = new Map<string, ConflictPolicy>();
+        let batchPolicy: ConflictPolicy | null = null;
+        let conflictIndex = 0;
+
+        for (const item of conflicting) {
+          conflictIndex += 1;
+          const dest = destOf(item);
+          const key = normalizeTargetKey(dstEndpoint, dest);
+          const existing = existingMap.get(key)!;
+          const isDir = existing.kind === 'directory';
+
+          if (batchPolicy && !(isDir && (batchPolicy === 'overwrite' || batchPolicy === 'resume'))) {
+            chosenPolicies.set(key, batchPolicy);
+            continue;
+          }
+
+          const decision = await askConflictPolicy({
+            sourcePath: sourceOf(item),
+            targetPath: dest,
+            sourceSize: item.totalBytes,
+            existingSize: existing.size ?? 0,
+            existingModifiedAt: existing.modifiedAt ?? 0,
+            existingKind: existing.kind,
+            totalConflicts: conflicting.length,
+            conflictIndex,
+          });
+          if (!decision) {
+            return null; // 用户取消本次传输
+          }
+          chosenPolicies.set(key, decision.policy);
+          if (decision.applyToAll) {
+            batchPolicy = decision.policy;
+          }
+        }
+
+        const resolved: Array<{ item: T; policy: ConflictPolicy }> = [];
+        for (const item of items) {
+          const key = normalizeTargetKey(dstEndpoint, destOf(item));
+          const policy = chosenPolicies.get(key) ?? 'overwrite';
+          if (policy === 'skip') {
+            skippedCount += 1;
+            continue;
+          }
+          resolved.push({ item, policy });
+        }
+        return resolved;
+      };
+      const ensureRemoteDirs = async (targetSessionId: string, dirs: string[]) => {
+        for (const dir of dirs) {
+          try {
+            await mkdirRemote(targetSessionId, dir);
+          } catch (mkdirErr) {
+            // 如果目标已是目录则忽略；若被同名普通文件占据则立刻报错，避免后续所有子文件失败/卡死
+            try {
+              const existing = (await statRemote(targetSessionId, dir))?.entry;
+              if (existing && existing.kind !== 'directory') {
+                throw new Error(`目标路径已存在同名文件，无法创建目录：${dir}`);
+              }
+            } catch (statErr) {
+              if (statErr instanceof Error && statErr.message.includes('无法创建目录')) throw statErr;
+              // stat 本身查不到时忽略（可能是 mkdir 权限问题，由后续入队给出具体错误）
+              void mkdirErr;
+            }
+          }
+        }
+      };
+      const ensureLocalDirs = async (dirs: string[]) => {
+        if (!desktop) return;
+        for (const dir of dirs) {
+          try {
+            await desktop.localFiles.mkdir(dir);
+          } catch (mkdirErr) {
+            try {
+              const existing = await desktop.localFiles.stat(dir);
+              if (existing && existing.kind !== 'directory') {
+                throw new Error(`本地目标路径已存在同名文件，无法创建目录：${dir}`);
+              }
+            } catch (statErr) {
+              if (statErr instanceof Error && statErr.message.includes('无法创建目录')) throw statErr;
+              void mkdirErr;
+            }
+          }
+        }
+      };
+      const reconcileSessionSoon = (ownerSessionId: string) => {
+        void listTransfers(ownerSessionId).then(tasks => {
+          const filtered = Array.isArray(tasks) ? tasks.filter(t => !removedTransfers.current.has(t.id)) : [];
+          if (filtered.length > 0) dispatch({ type: 'transfer/snapshot', tasks: filtered });
+        }).catch(() => {});
+      };
+
       try {
         setTransferError('');
         setTransferNotice('');
@@ -593,11 +869,16 @@ export default function FileTransferWorkspace({
             walkLocal: p => desktop.localFiles.walk(p),
           });
           if (expansion.truncated) setTransferError('文件夹条目超过 5000 项上限，本次仅传输了前 5000 项，其余未传——请拆分成多个子文件夹分批传输');
-          for (const dir of expansion.targetDirs) {
-            try { await mkdirRemote(dstEndpoint, dir); } catch { /* 已存在则忽略 */ }
+          await ensureRemoteDirs(dstEndpoint, expansion.targetDirs);
+          const uniqueFiles = dedupeByDest(expansion.files, f => f.remotePath);
+          const resolved = await resolveItemConflicts(uniqueFiles, f => f.localPath, f => f.remotePath);
+          if (resolved === null) {
+            setTransferNotice('已取消本次传输');
+            return;
           }
+          if (resolved.length === 0) return;
           try {
-            await enqueueInBatches(dstEndpoint, expansion.files.map(f => ({
+            await enqueueInBatches(dstEndpoint, resolved.map(({ item: f, policy }) => ({
               profileId: profileFor(dstEndpoint),
               sessionId: dstEndpoint,
               direction: 'upload' as const,
@@ -606,11 +887,12 @@ export default function FileTransferWorkspace({
               temporaryPath: makeTemporaryTransferName(f.remotePath, uuidv4(), 'remote'),
               totalBytes: f.totalBytes,
               transferredBytes: 0,
-              conflictPolicy: 'overwrite' as const,
+              conflictPolicy: policy,
               protectExisting,
               verificationMode: 'size' as const,
               retryCount: 0,
             })), onQueued);
+            reconcileSessionSoon(dstEndpoint);
           } catch (err) { console.error('Failed to enqueue uploads:', err); throw err; }
           return;
         }
@@ -626,11 +908,16 @@ export default function FileTransferWorkspace({
           // 下载：srcEndpoint 集群 → 本地（expandForDownload 产出 Windows 本地路径）
           const expansion = await expandForDownload(sourcePaths, targetPath, remoteDeps);
           if (expansion.truncated) setTransferError('文件夹条目超过 5000 项上限，本次仅传输了前 5000 项，其余未传——请拆分成多个子文件夹分批传输');
-          for (const dir of expansion.targetDirs) {
-            try { await desktop.localFiles.mkdir(dir); } catch { /* 已存在则忽略 */ }
+          await ensureLocalDirs(expansion.targetDirs);
+          const uniqueFiles = dedupeByDest(expansion.files, f => f.localPath);
+          const resolved = await resolveItemConflicts(uniqueFiles, f => f.remotePath, f => f.localPath);
+          if (resolved === null) {
+            setTransferNotice('已取消本次传输');
+            return;
           }
+          if (resolved.length === 0) return;
           try {
-            await enqueueInBatches(srcEndpoint, expansion.files.map(f => ({
+            await enqueueInBatches(srcEndpoint, resolved.map(({ item: f, policy }) => ({
               profileId: profileFor(srcEndpoint),
               sessionId: srcEndpoint,
               direction: 'download' as const,
@@ -639,11 +926,12 @@ export default function FileTransferWorkspace({
               temporaryPath: makeTemporaryTransferName(f.localPath, uuidv4(), 'local'),
               totalBytes: f.totalBytes,
               transferredBytes: 0,
-              conflictPolicy: 'overwrite' as const,
+              conflictPolicy: policy,
               protectExisting,
               verificationMode: 'size' as const,
               retryCount: 0,
             })), onQueued);
+            reconcileSessionSoon(srcEndpoint);
           } catch (err) { console.error('Failed to enqueue downloads:', err); throw err; }
           return;
         }
@@ -653,11 +941,16 @@ export default function FileTransferWorkspace({
         await preflightRemoteCopy(srcEndpoint, sourcePaths[0], dstEndpoint, targetPath);
         const expansion = await expandForRemoteCopy(sourcePaths, targetPath, remoteDeps);
         if (expansion.truncated) setTransferError('文件夹条目超过 5000 项上限，本次仅传输了前 5000 项，其余未传——请拆分成多个子文件夹分批传输');
-        for (const dir of expansion.targetDirs) {
-          try { await mkdirRemote(dstEndpoint, dir); } catch { /* 已存在则忽略 */ }
+        await ensureRemoteDirs(dstEndpoint, expansion.targetDirs);
+        const uniqueFiles = dedupeByDest(expansion.files, f => f.remotePath);
+        const resolved = await resolveItemConflicts(uniqueFiles, f => f.localPath, f => f.remotePath);
+        if (resolved === null) {
+          setTransferNotice('已取消本次传输');
+          return;
         }
+        if (resolved.length === 0) return;
         try {
-          await enqueueInBatches(dstEndpoint, expansion.files.map(f => ({
+          await enqueueInBatches(dstEndpoint, resolved.map(({ item: f, policy }) => ({
             profileId: profileFor(dstEndpoint),
             sessionId: dstEndpoint,
             sourceSessionId: srcEndpoint,
@@ -668,21 +961,28 @@ export default function FileTransferWorkspace({
             temporaryPath: makeTemporaryTransferName(f.remotePath, uuidv4(), 'remote'),
             totalBytes: f.totalBytes,
             transferredBytes: 0,
-            conflictPolicy: 'overwrite' as const,
+            conflictPolicy: policy,
             protectExisting,
             verificationMode: 'size' as const,
             retryCount: 0,
           })), onQueued);
+          reconcileSessionSoon(dstEndpoint);
         } catch (err) { console.error('Failed to enqueue remote-copies:', err); throw err; }
       } catch (err) {
         console.error('Failed to expand transfer sources:', err);
         setTransferError(`${queued ? `已加入 ${queued} 项，随后提交失败。 ` : ''}${toDisplayError(err, '文件传输准备失败')}`);
         setQueueReload(count => count + 1);
       } finally {
-        if (queued > 0) setTransferNotice(`已加入队列 ${queued} 项`);
+        if (queued > 0 && skippedCount > 0) {
+          setTransferNotice(`已加入队列 ${queued} 项，跳过 ${skippedCount} 个同名文件`);
+        } else if (queued > 0) {
+          setTransferNotice(`已加入队列 ${queued} 项`);
+        } else if (skippedCount > 0) {
+          setTransferNotice(`已跳过全部 ${skippedCount} 个同名文件`);
+        }
       }
     },
-    [profileId, sessionId],
+    [profileId, sessionId, askConflictPolicy, detectExistingTargets],
   );
 
   // 面板拖放：目标面板收到源面板的拖拽
@@ -1004,13 +1304,27 @@ export default function FileTransferWorkspace({
   }, [queueEditUpload, state.transfers, upsertEditSession]);
 
   const handleConflictResolve = useCallback(
-    (taskId: string, policy: 'ask' | 'overwrite' | 'resume' | 'skip' | 'rename') => {
+    (taskId: string, policy: ConflictPolicy, applyToAll = false) => {
+      if (conflictResolverRef.current) {
+        const resolve = conflictResolverRef.current;
+        conflictResolverRef.current = null;
+        dispatch({ type: 'conflict/close' });
+        resolve({ policy, applyToAll });
+        return;
+      }
       dispatch({ type: 'conflict/resolve', taskId, policy });
     },
     [],
   );
 
   const handleConflictClose = useCallback(() => {
+    if (conflictResolverRef.current) {
+      const resolve = conflictResolverRef.current;
+      conflictResolverRef.current = null;
+      dispatch({ type: 'conflict/close' });
+      resolve(null);
+      return;
+    }
     dispatch({ type: 'conflict/close' });
   }, []);
 
@@ -1244,8 +1558,13 @@ export default function FileTransferWorkspace({
   const rightReady = Boolean(rightEndpoint && state.remote.path && !state.remote.loading && !state.remote.error
     && (rightEndpoint !== 'local' || !isLocalDrivesRoot(state.remote.path)));
   const pairedEndpoints = Boolean(leftEndpoint && rightEndpoint && leftEndpoint !== rightEndpoint);
-  const leftLabel = endpoints.find(endpoint => endpoint.id === leftEndpoint)?.label ?? leftEndpoint;
-  const rightLabel = endpoints.find(endpoint => endpoint.id === rightEndpoint)?.label ?? rightEndpoint;
+  const leftEndpointObj = endpoints.find(endpoint => endpoint.id === leftEndpoint);
+  const rightEndpointObj = endpoints.find(endpoint => endpoint.id === rightEndpoint);
+  const leftLabel = leftEndpointObj?.label ?? leftEndpoint;
+  const rightLabel = rightEndpointObj?.label ?? rightEndpoint;
+  const clusterEndpoints = endpoints.filter(endpoint => endpoint.id !== 'local');
+  const disconnectedEndpoints = clusterEndpoints.filter(ep => ep.connectionState && ep.connectionState !== 'connected');
+  const connectedClusterCount = clusterEndpoints.length - disconnectedEndpoints.length;
 
   return (
     <FileTransferDrawer
@@ -1260,10 +1579,33 @@ export default function FileTransferWorkspace({
         <div className="px-4 h-9 border-b border-scholar-700/50 flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <span className="text-xs text-scholar-400 shrink-0">
-              {endpoints.some(endpoint => endpoint.id !== 'local')
-                ? `${endpoints.filter(endpoint => endpoint.id !== 'local').length} 个集群存储已连接`
+              {clusterEndpoints.length > 0
+                ? disconnectedEndpoints.length > 0
+                  ? `${connectedClusterCount}/${clusterEndpoints.length} 个集群已连接 · ${disconnectedEndpoints.length} 个断开`
+                  : `${clusterEndpoints.length} 个集群存储已连接`
                 : '本地文件'}
             </span>
+            {disconnectedEndpoints.length > 0 && onReconnectEndpoint && (
+              <div className="flex items-center gap-1.5 shrink-0">
+                {disconnectedEndpoints.map(ep => {
+                  const reconnecting = ep.connectionState === 'reconnecting';
+                  return (
+                    <button
+                      key={ep.id}
+                      type="button"
+                      disabled={reconnecting}
+                      onClick={() => onReconnectEndpoint(ep.id)}
+                      className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/12 px-2 py-0.5 text-[11px] font-medium text-[var(--color-warn)] hover:bg-amber-500/20 disabled:opacity-60"
+                      title={`恢复 ${ep.label} 连接`}
+                      data-testid={`ft-reconnect-${ep.id}`}
+                    >
+                      {reconnecting ? <Loader2 size={11} className="animate-spin" /> : <RefreshCw size={11} />}
+                      <span>{reconnecting ? `正在重连 ${ep.label}…` : `恢复连接 ${ep.label}`}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
             {transferNotice && !transferError && (
               <span className="file-transfer-inline-notice" role="status">
                 <span>{transferNotice}</span>
@@ -1273,7 +1615,7 @@ export default function FileTransferWorkspace({
           </div>
           <span className="text-xs text-scholar-500 tabular-nums shrink-0">
             {state.summary.active > 0
-              ? `${state.summary.active} 个进行中`
+              ? `${state.summary.active} 个进行中 · ${Math.round(state.summary.progress * 100)}%`
               : ''}
           </span>
         </div>
@@ -1417,6 +1759,30 @@ export default function FileTransferWorkspace({
                   onDropOnTab={(targetId, payload) => handleTabDrop('left', targetId, payload)}
                   onDropOnBar={(payload) => handleTabDrop('left', undefined, payload)}
                 />
+                {leftEndpointObj && leftEndpointObj.id !== 'local' && leftEndpointObj.connectionState && leftEndpointObj.connectionState !== 'connected' && (
+                  <div className="px-3 py-1.5 border-b border-amber-500/35 bg-amber-500/10 flex items-center justify-between gap-2 text-[11px] text-[var(--color-warn)] shrink-0">
+                    <span className="inline-flex items-center gap-1.5 truncate">
+                      {leftEndpointObj.connectionState === 'reconnecting'
+                        ? <Loader2 size={12} className="animate-spin shrink-0" />
+                        : <WifiOff size={12} className="shrink-0" />}
+                      <span className="truncate">
+                        {leftEndpointObj.connectionState === 'reconnecting'
+                          ? `${leftEndpointObj.label} 正在自动恢复连接…`
+                          : `${leftEndpointObj.label} 连接已断开`}
+                      </span>
+                    </span>
+                    {onReconnectEndpoint && (
+                      <button
+                        type="button"
+                        disabled={leftEndpointObj.connectionState === 'reconnecting'}
+                        onClick={() => onReconnectEndpoint(leftEndpointObj.id)}
+                        className="shrink-0 rounded border border-current/40 px-2 py-0.5 font-medium hover:bg-black/10 disabled:opacity-60"
+                      >
+                        {leftEndpointObj.connectionState === 'reconnecting' ? '重连中' : '立即重连'}
+                      </button>
+                    )}
+                  </div>
+                )}
                 {pairedEndpoints && <button type="button" className="file-transfer-send file-transfer-send-left"
                   title={`发送到 ${rightLabel} · ${state.remote.path}`}
                   disabled={!leftReady || !rightReady || state.local.selected.size === 0}
@@ -1496,6 +1862,30 @@ export default function FileTransferWorkspace({
                   onDropOnTab={(targetId, payload) => handleTabDrop('right', targetId, payload)}
                   onDropOnBar={(payload) => handleTabDrop('right', undefined, payload)}
                 />
+                {rightEndpointObj && rightEndpointObj.id !== 'local' && rightEndpointObj.connectionState && rightEndpointObj.connectionState !== 'connected' && (
+                  <div className="px-3 py-1.5 border-b border-amber-500/35 bg-amber-500/10 flex items-center justify-between gap-2 text-[11px] text-[var(--color-warn)] shrink-0">
+                    <span className="inline-flex items-center gap-1.5 truncate">
+                      {rightEndpointObj.connectionState === 'reconnecting'
+                        ? <Loader2 size={12} className="animate-spin shrink-0" />
+                        : <WifiOff size={12} className="shrink-0" />}
+                      <span className="truncate">
+                        {rightEndpointObj.connectionState === 'reconnecting'
+                          ? `${rightEndpointObj.label} 正在自动恢复连接…`
+                          : `${rightEndpointObj.label} 连接已断开`}
+                      </span>
+                    </span>
+                    {onReconnectEndpoint && (
+                      <button
+                        type="button"
+                        disabled={rightEndpointObj.connectionState === 'reconnecting'}
+                        onClick={() => onReconnectEndpoint(rightEndpointObj.id)}
+                        className="shrink-0 rounded border border-current/40 px-2 py-0.5 font-medium hover:bg-black/10 disabled:opacity-60"
+                      >
+                        {rightEndpointObj.connectionState === 'reconnecting' ? '重连中' : '立即重连'}
+                      </button>
+                    )}
+                  </div>
+                )}
                 {pairedEndpoints && <button type="button" className="file-transfer-send file-transfer-send-right"
                   title={`发送到 ${leftLabel} · ${state.local.path}`}
                   disabled={!leftReady || !rightReady || state.remote.selected.size === 0}
@@ -1750,7 +2140,22 @@ function XftpPaneTabBar({
               className={`xftp-tab xftp-tab-${side}${active ? ' is-active' : ''}${isDropTarget ? ' is-drop-target' : ''}`}
             >
               <GripVertical size={11} className="xftp-tab-grip" aria-hidden="true" />
-              {ep.id === 'local' ? <HardDrive size={12} className="shrink-0" /> : <Server size={12} className="shrink-0" />}
+              {ep.id === 'local' ? (
+                <HardDrive size={12} className="shrink-0" />
+              ) : (
+                <>
+                  <span
+                    className={`inline-block h-1.5 w-1.5 rounded-full shrink-0 ${
+                      ep.connectionState === 'disconnected'
+                        ? 'bg-red-400'
+                        : ep.connectionState === 'reconnecting'
+                          ? 'bg-amber-400 animate-pulse'
+                          : 'bg-emerald-400'
+                    }`}
+                  />
+                  <Server size={12} className="shrink-0" />
+                </>
+              )}
               <span className="truncate">{ep.label}</span>
             </button>
           );

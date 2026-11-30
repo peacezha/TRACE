@@ -45,6 +45,7 @@ type Props = React.ComponentProps<typeof WorkbenchSidebar> & {
   fileTransferOpen?: boolean;
   clusterJobsBySession?: Record<string, AllClusterJobsEntry>;
   onOpenClusterJobs?: (sessionId: string) => void;
+  onReconnectCluster?: (sessionId: string) => void;
 };
 
 const statusLabels = { ready: '待开始', running: '进行中', waiting: '等待输入', done: '已完成' };
@@ -552,26 +553,59 @@ export default function LabSidebar(props: Props) {
               <div className="lab-targets">
                 {props.computeTargets.map(target => {
                   const jobEntry = target.kind === 'cluster' ? props.clusterJobsBySession?.[target.id] : undefined;
+                  const connState = target.kind === 'cluster' ? (target.connectionState ?? 'connected') : 'connected';
+                  const isDisconnected = target.kind === 'cluster' && connState !== 'connected';
                   return (
-                    <button
-                      key={target.id}
-                      type="button"
-                      aria-pressed={target.id === props.activeComputeTargetId}
-                      onClick={() => props.onSelectComputeTarget(target.id)}
-                    >
-                      <Cpu size={16} />
-                      <span>
-                        <b>{target.kind === 'local' ? '本地计算' : target.label}</b>
-                        <small>{target.kind === 'local' ? '在本机工作区运行任务' : target.detail}</small>
-                        {jobEntry && !jobEntry.error && (
-                          <span className="lab-target-jobs-row">
-                            <em className="is-run">运行 {jobEntry.running}</em>
-                            <em className="is-pend">排队 {jobEntry.pending}</em>
-                          </span>
-                        )}
-                      </span>
-                      {target.id === props.activeComputeTargetId && <Check size={15} />}
-                    </button>
+                    <div key={target.id} className="lab-target-item">
+                      <button
+                        type="button"
+                        aria-pressed={target.id === props.activeComputeTargetId}
+                        onClick={() => props.onSelectComputeTarget(target.id)}
+                      >
+                        <Cpu size={16} />
+                        <span>
+                          <b className="flex items-center gap-1.5">
+                            {target.kind === 'cluster' && (
+                              <span
+                                className={`lab-status-dot${
+                                  connState === 'connected'
+                                    ? ' is-online'
+                                    : connState === 'reconnecting'
+                                      ? ' is-reconnecting'
+                                      : ' is-offline'
+                                }`}
+                              />
+                            )}
+                            <span className="truncate">{target.kind === 'local' ? '本地计算' : target.label}</span>
+                          </b>
+                          <small>{target.kind === 'local' ? '在本机工作区运行任务' : target.detail}</small>
+                          {isDisconnected && target.disconnectError && (
+                            <small className="lab-target-error" title={target.disconnectError}>
+                              {target.disconnectError}
+                            </small>
+                          )}
+                          {jobEntry && !jobEntry.error && connState === 'connected' && (
+                            <span className="lab-target-jobs-row">
+                              <em className="is-run">运行 {jobEntry.running}</em>
+                              <em className="is-pend">排队 {jobEntry.pending}</em>
+                            </span>
+                          )}
+                        </span>
+                        {target.id === props.activeComputeTargetId && <Check size={15} />}
+                      </button>
+                      {isDisconnected && props.onReconnectCluster && (
+                        <button
+                          type="button"
+                          className="lab-target-reconnect"
+                          disabled={connState === 'reconnecting'}
+                          onClick={() => props.onReconnectCluster?.(target.id)}
+                          title={target.otpRequired ? '输入动态验证码重连' : '立即手动重连该集群'}
+                        >
+                          <RefreshCw size={12} className={connState === 'reconnecting' ? 'animate-spin' : ''} />
+                          <span>{connState === 'reconnecting' ? '自动重连中…' : target.otpRequired ? '输入验证码恢复连接' : '手动恢复连接'}</span>
+                        </button>
+                      )}
+                    </div>
                   );
                 })}
               </div>
@@ -634,17 +668,44 @@ export default function LabSidebar(props: Props) {
           )}
 
           <footer className="lab-sidebar-footer">
-            <button
-              type="button"
-              className="lab-current-compute"
-              onClick={() => props.onActiveTabChange('compute')}
-              title="选择任务使用的计算资源"
-            >
-              <span className={`lab-status-dot${activeResource?.kind === 'cluster' ? ' is-online' : ''}`} />
-              <span>算力</span>
-              <b>{activeResource?.kind === 'cluster' ? activeResource.label : '本地计算'}</b>
-              <ChevronDown size={13} />
-            </button>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                className="lab-current-compute flex-1 min-w-0"
+                onClick={() => props.onActiveTabChange('compute')}
+                title="选择任务使用的计算资源"
+              >
+                <span
+                  className={`lab-status-dot${
+                    activeResource?.kind !== 'cluster'
+                      ? ''
+                      : activeResource.connectionState === 'reconnecting'
+                        ? ' is-reconnecting'
+                        : activeResource.connectionState === 'disconnected'
+                          ? ' is-offline'
+                          : ' is-online'
+                  }`}
+                />
+                <span>算力</span>
+                <b>{activeResource?.kind === 'cluster' ? activeResource.label : '本地计算'}</b>
+                <ChevronDown size={13} />
+              </button>
+              {activeResource?.kind === 'cluster'
+                && activeResource.connectionState
+                && activeResource.connectionState !== 'connected'
+                && props.onReconnectCluster && (
+                <button
+                  type="button"
+                  className="lab-icon-button lab-footer-reconnect"
+                  disabled={activeResource.connectionState === 'reconnecting'}
+                  onClick={() => props.onReconnectCluster?.(activeResource.id)}
+                  title={activeResource.connectionState === 'reconnecting' ? '正在重连…' : '立即手动恢复集群连接'}
+                  aria-label="恢复集群连接"
+                >
+                  <RefreshCw size={14} className={activeResource.connectionState === 'reconnecting' ? 'animate-spin' : ''} />
+                </button>
+              )}
+            </div>
             <div className="lab-sidebar-tools">
               <button
                 type="button"

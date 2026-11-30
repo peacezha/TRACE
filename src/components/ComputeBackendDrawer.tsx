@@ -4,18 +4,25 @@ import {
   ChevronRight,
   Cpu,
   HardDrive,
+  Loader2,
   LogOut,
   Plus,
+  RefreshCw,
   Server,
   TerminalSquare,
   X,
 } from 'lucide-react';
+
+export type ComputeConnectionState = 'connected' | 'reconnecting' | 'disconnected';
 
 export interface ComputeBackendTarget {
   id: string;
   label: string;
   detail: string;
   kind: 'local' | 'cluster';
+  connectionState?: ComputeConnectionState;
+  disconnectError?: string;
+  otpRequired?: boolean;
 }
 
 interface ComputeBackendDrawerProps {
@@ -27,6 +34,7 @@ interface ComputeBackendDrawerProps {
   onSelectTarget: (id: string) => void;
   onAddCluster: () => void;
   onDisconnect: (id: string) => void;
+  onReconnect?: (id: string) => void;
   onToggleAiCluster: () => void;
   onOpenFileTransfer: () => void;
   onOpenTerminal: () => void;
@@ -43,6 +51,7 @@ export default function ComputeBackendDrawer({
   onSelectTarget,
   onAddCluster,
   onDisconnect,
+  onReconnect,
   onToggleAiCluster,
   onOpenFileTransfer,
   onOpenTerminal,
@@ -137,11 +146,44 @@ export default function ComputeBackendDrawer({
                         <Icon className="h-4 w-4" />
                       </span>
                       <span className="min-w-0 flex-1">
-                        <span className="block truncate text-sm font-medium text-scholar-100">{target.label}</span>
+                        <span className="flex items-center gap-1.5 text-sm font-medium text-scholar-100">
+                          {target.kind === 'cluster' && (
+                            <span
+                              className={`h-2 w-2 shrink-0 rounded-full ${
+                                target.connectionState === 'disconnected'
+                                  ? 'bg-red-400'
+                                  : target.connectionState === 'reconnecting'
+                                    ? 'bg-amber-400 animate-pulse'
+                                    : 'bg-emerald-400'
+                              }`}
+                            />
+                          )}
+                          <span className="truncate">{target.label}</span>
+                        </span>
                         <span className="mt-0.5 block truncate text-[11px] text-scholar-400">{target.detail}</span>
+                        {target.kind === 'cluster' && target.connectionState !== 'connected' && target.disconnectError && (
+                          <span className="mt-0.5 block truncate text-[10px] text-[var(--color-warn)]" title={target.disconnectError}>
+                            {target.disconnectError}
+                          </span>
+                        )}
                       </span>
                       {active ? <Check className="h-4 w-4 shrink-0 text-accent" /> : <ChevronRight className="h-4 w-4 shrink-0 text-scholar-500" />}
                     </button>
+                    {target.kind === 'cluster' && target.connectionState && target.connectionState !== 'connected' && onReconnect && (
+                      <button
+                        type="button"
+                        onClick={() => onReconnect(target.id)}
+                        disabled={target.connectionState === 'reconnecting'}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/12 px-2 py-1 text-[11px] font-medium text-[var(--color-warn)] transition-colors hover:bg-amber-500/22 disabled:opacity-60"
+                        title={target.otpRequired ? '输入动态验证码以恢复连接' : '立即手动重连该集群'}
+                        aria-label={`重连 ${target.label}`}
+                      >
+                        {target.connectionState === 'reconnecting'
+                          ? <Loader2 className="h-3 w-3 animate-spin" />
+                          : <RefreshCw className="h-3 w-3" />}
+                        <span>{target.connectionState === 'reconnecting' ? '重连中' : target.otpRequired ? '验证码重连' : '重连'}</span>
+                      </button>
+                    )}
                     {target.kind === 'cluster' && (
                       <button
                         type="button"

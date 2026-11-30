@@ -1094,3 +1094,126 @@ describe('setConcurrency', () => {
     expect((engine as any).concurrency).toBe(6);
   });
 });
+
+describe('progress timestamp & duplicate-name conflict handling', () => {
+  it('advances updatedAt on throttled progress emissions so snapshots never drop real-time progress', async () => {
+    const events: any[] = [];
+    let now = 2_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const adapter = defaultAdapter();
+      adapter.openLocalRead = () => Readable.from((async function* () {
+        yield Buffer.alloc(400);
+        now += 300;
+        yield Buffer.alloc(600);
+      })());
+      const engine = new TransferEngine(adapter, {
+        concurrency: 1,
+        emit: (event, data) => {
+          if (event === 'transfer:updated') events.push({ ...(data as any) });
+        },
+      });
+      const task = enqueueFixture(engine);
+      await engine.resume(task.id, 'session-1');
+      await engine.waitForIdle();
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    const progressEvents = events.filter(e => e.state === 'running' && e.transferredBytes > 0);
+    expect(progressEvents.length).toBeGreaterThanOrEqual(2);
+    expect(progressEvents[progressEvents.length - 1].updatedAt).toBeGreaterThan(progressEvents[0].updatedAt);
+  });
+
+  it('skips existing destination cleanly when conflictPolicy is skip', async () => {
+    const adapter = defaultAdapter();
+    adapter.remoteExists = vi.fn(async () => 'file' as const);
+    const openSpy = vi.spyOn(adapter, 'openLocalRead');
+    const engine = new TransferEngine(adapter, { concurrency: 2, emit: () => {} });
+
+    const task = engine.enqueue({
+      profileId: 'p1', direction: 'upload', localPath: 'D:\\dup.txt', remotePath: '/data/dup.txt',
+      temporaryPath: '/data/.dup.txt.part', totalBytes: 512, transferredBytes: 0,
+      conflictPolicy: 'skip', verificationMode: 'size', retryCount: 0,
+    });
+    await engine.resume(task.id, 'session-1');
+    await engine.waitForIdle();
+
+    expect(openSpy).not.toHaveBeenCalled();
+    expect(engine.getTask(task.id)?.state).toBe('completed');
+    expect(engine.getTask(task.id)?.transferredBytes).toBe(512);
+  });
+
+  it('auto-renames existing destination without overwriting when conflictPolicy is rename', async () => {
+    const adapter = defaultAdapter();
+    const existing = new Set(['/data/dup.txt', '/data/dup (1).txt']);
+    adapter.remoteExists = vi.fn(async (p: string) => (existing.has(p) ? 'file' as const : false as const));
+    const renamed: Array<[string, string]> = [];
+    adapter.remoteRename = vi.fn(async (from: string, to: string) => { renamed.push([from, to]); });
+    const engine = new TransferEngine(adapter, { concurrency: 2, emit: () => {} });
+
+    const task = engine.enqueue({
+      profileId: 'p1', direction: 'upload', localPath: 'D:\\dup.txt', remotePath: '/data/dup.txt',
+      temporaryPath: '/data/.dup.txt.part', totalBytes: 1024, transferredBytes: 0,
+      conflictPolicy: 'rename', verificationMode: 'size', retryCount: 0,
+    });
+    await engine.resume(task.id, 'session-1');
+    await engine.waitForIdle();
+
+    expect(engine.getTask(task.id)?.state).toBe('completed');
+    expect(engine.getTask(task.id)?.remotePath).toBe('/data/dup (2).txt');
+    expect(renamed).toHaveLength(1);
+    expect(renamed[0][1]).toBe('/data/dup (2).txt');
+  });
+
+  it('fails immediately with clear message when overwriting an existing directory', async () => {
+    const adapter = defaultAdapter();
+    adapter.remoteExists = vi.fn(async () => 'directory' as const);
+    const openSpy = vi.spyOn(adapter, 'openLocalRead');
+    const engine = new TransferEngine(adapter, { concurrency: 1, emit: () => {} });
+
+    const task = engine.enqueue({
+      profileId: 'p1', direction: 'upload', localPath: 'D:\\folder', remotePath: '/data/folder',
+      temporaryPath: '/data/.folder.part', totalBytes: 1024, transferredBytes: 0,
+      conflictPolicy: 'overwrite', verificationMode: 'size', retryCount: 0,
+    });
+    await engine.resume(task.id, 'session-1');
+    await engine.waitForIdle();
+
+    expect(openSpy).not.toHaveBeenCalled();
+    expect(engine.getTask(task.id)?.state).toBe('failed');
+    expect(engine.getTask(task.id)?.error).toContain('同名目录');
+  });
+
+  it('serializes concurrent tasks targeting the exact same destination path', async () => {
+    const adapter = defaultAdapter();
+    let inFlight = 0;
+    let maxConcurrentSameDest = 0;
+    adapter.openLocalRead = () => Readable.from((async function* () {
+      inFlight += 1;
+      maxConcurrentSameDest = Math.max(maxConcurrentSameDest, inFlight);
+      await new Promise(r => setTimeout(r, 30));
+      yield Buffer.alloc(64);
+      inFlight -= 1;
+    })());
+    const engine = new TransferEngine(adapter, { concurrency: 4, emit: () => {} });
+
+    const t1 = engine.enqueue({
+      profileId: 'p1', direction: 'upload', localPath: 'D:\\same.txt', remotePath: '/data/same.txt',
+      temporaryPath: '/data/.same1.part', totalBytes: 64, transferredBytes: 0,
+      conflictPolicy: 'overwrite', verificationMode: 'size', retryCount: 0,
+    });
+    const t2 = engine.enqueue({
+      profileId: 'p1', direction: 'upload', localPath: 'D:\\same.txt', remotePath: '/data/same.txt',
+      temporaryPath: '/data/.same2.part', totalBytes: 64, transferredBytes: 0,
+      conflictPolicy: 'overwrite', verificationMode: 'size', retryCount: 0,
+    });
+    await engine.resume(t1.id, 'session-1');
+    await engine.resume(t2.id, 'session-1');
+    await engine.waitForIdle();
+
+    expect(maxConcurrentSameDest).toBe(1);
+    expect(engine.getTask(t1.id)?.state).toBe('completed');
+    expect(engine.getTask(t2.id)?.state).toBe('completed');
+  });
+});

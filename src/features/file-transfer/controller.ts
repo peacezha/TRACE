@@ -18,8 +18,14 @@ export interface ConflictRequest {
   taskId: string;
   sourcePath: string;
   targetPath: string;
+  sourceSize?: number;
   existingSize: number;
   existingModifiedAt: number;
+  existingKind?: 'file' | 'directory' | 'symlink';
+  /** 批量传输中检测到的同名冲突总数 */
+  totalConflicts?: number;
+  /** 当前正在确认的是第几个冲突（从 1 开始） */
+  conflictIndex?: number;
 }
 
 export interface FileTransferState {
@@ -97,6 +103,44 @@ function computeSummary(transfers: Record<string, TransferTask>): TransferSummar
   const progress = totalBytes > 0 ? totalTransferred / totalBytes : 0;
 
   return { active, failed, progress };
+}
+
+const TERMINAL_STATES = new Set<TransferTask['state']>(['completed', 'cancelled']);
+
+/**
+ * 判断一条来自 Socket 或 HTTP 快照的任务更新是否比本地状态更新：
+ * - 防止批量入队 HTTP 返回的旧 queued/running 覆盖已通过 WebSocket 到达的 completed/cancelled
+ * - 允许同一毫秒内字节数推进、速率变化、目标改名或进入终态的更新生效（不再静默丢弃实时进度）
+ */
+function shouldAcceptTaskUpdate(
+  current: TransferTask | undefined,
+  incoming: TransferTask,
+  allowEqualStateOverride: boolean,
+): boolean {
+  if (!current) return true;
+  if (incoming.sessionId !== current.sessionId) return true;
+
+  const currentTerminal = TERMINAL_STATES.has(current.state);
+  const incomingTerminal = TERMINAL_STATES.has(incoming.state);
+
+  // 已完成的任务不得被旧时间戳的非终态快照回退成 queued/running
+  if (currentTerminal && !incomingTerminal && incoming.updatedAt <= current.updatedAt) {
+    return false;
+  }
+  // 任何时候推进到终态（completed / cancelled）都必须立刻生效
+  if (incomingTerminal && !currentTerminal && incoming.updatedAt >= current.updatedAt) {
+    return true;
+  }
+  if (incoming.updatedAt > current.updatedAt) return true;
+  if (incoming.updatedAt < current.updatedAt) return false;
+
+  // updatedAt 相等时：接受进度推进、状态变化、错误/速率更新、或重命名后的目标路径变更
+  if (incoming.state !== current.state) return true;
+  if (incoming.transferredBytes > current.transferredBytes) return true;
+  if (incoming.bytesPerSecond !== current.bytesPerSecond) return true;
+  if (incoming.remotePath !== current.remotePath || incoming.localPath !== current.localPath) return true;
+  if (incoming.error !== current.error) return true;
+  return allowEqualStateOverride;
 }
 
 export function reduceFileTransfer(
@@ -198,7 +242,8 @@ export function reduceFileTransfer(
     }
 
     case 'transfer/upsert': {
-      if ((state.transfers[action.task.id]?.updatedAt ?? 0) > action.task.updatedAt) return state;
+      const current = state.transfers[action.task.id];
+      if (!shouldAcceptTaskUpdate(current, action.task, true)) return state;
       const nextTransfers = {
         ...state.transfers,
         [action.task.id]: action.task,
@@ -239,12 +284,15 @@ export function reduceFileTransfer(
 
     case 'transfer/snapshot': {
       const nextTransfers = { ...state.transfers };
+      let changed = false;
       for (const task of action.tasks) {
         const current = nextTransfers[task.id];
-        if (!current || task.updatedAt > current.updatedAt || task.sessionId !== current.sessionId) {
+        if (shouldAcceptTaskUpdate(current, task, false)) {
           nextTransfers[task.id] = task;
+          changed = true;
         }
       }
+      if (!changed) return state;
       return { ...state, transfers: nextTransfers, summary: computeSummary(nextTransfers) };
     }
 
