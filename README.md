@@ -11,7 +11,7 @@
 
 将 AI Agent、集群作业、文件传输与可复用分析流程集中在同一个工作台。
 
-[![TRACE Lab](https://img.shields.io/badge/TRACE_Lab-v1.9.4-8250df)](https://github.com/peacezha/TRACE/releases/tag/v1.9.4)
+[![TRACE Lab](https://img.shields.io/badge/TRACE_Lab-v1.9.5-8250df)](https://github.com/peacezha/TRACE/releases/tag/v1.9.5)
 [![TRACE Classic](https://img.shields.io/badge/TRACE_Classic-v0.5.18-0969da)](https://github.com/peacezha/TRACE/releases/tag/v0.5.18)
 [![Platforms](https://img.shields.io/badge/Windows%20%C2%B7%20macOS%20%C2%B7%20Linux%20%C2%B7%20Web-supported-2ea44f)](https://github.com/peacezha/TRACE/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
@@ -19,11 +19,11 @@
 
 **Windows 和 macOS 均提供直接安装的桌面软件，无需配置开发环境。**
 
-[![TRACE Lab Windows](https://img.shields.io/badge/TRACE_Lab_v1.9.4_Windows-下载-0078D4?logo=windows&logoColor=white)](https://github.com/peacezha/TRACE/releases/download/v1.9.4/TRACE-Lab-Setup-1.9.4-x64.exe)
-[![TRACE Lab macOS ARM64](https://img.shields.io/badge/TRACE_Lab_v1.9.4_macOS_Apple_Silicon-下载-24292F?logo=apple&logoColor=white)](https://github.com/peacezha/TRACE/releases/download/v1.9.4/TRACE-Lab-1.9.4-mac-arm64.dmg)
-[![TRACE Lab macOS Intel](https://img.shields.io/badge/TRACE_Lab_v1.9.4_macOS_Intel-下载-57606a?logo=apple&logoColor=white)](https://github.com/peacezha/TRACE/releases/download/v1.9.4/TRACE-Lab-1.9.4-mac-x64.dmg)
+[![TRACE Lab Windows](https://img.shields.io/badge/TRACE_Lab_v1.9.5_Windows-下载-0078D4?logo=windows&logoColor=white)](https://github.com/peacezha/TRACE/releases/download/v1.9.5/TRACE-Lab-Setup-1.9.5-x64.exe)
+[![TRACE Lab macOS ARM64](https://img.shields.io/badge/TRACE_Lab_v1.9.5_macOS_Apple_Silicon-下载-24292F?logo=apple&logoColor=white)](https://github.com/peacezha/TRACE/releases/download/v1.9.5/TRACE-Lab-1.9.5-mac-arm64.dmg)
+[![TRACE Lab macOS Intel](https://img.shields.io/badge/TRACE_Lab_v1.9.5_macOS_Intel-下载-57606a?logo=apple&logoColor=white)](https://github.com/peacezha/TRACE/releases/download/v1.9.5/TRACE-Lab-1.9.5-mac-x64.dmg)
 
-**[TRACE Lab v1.9.4 全部下载](https://github.com/peacezha/TRACE/releases/tag/v1.9.4)** · [TRACE v0.5.18 稳定版](#trace-v0518-经典稳定版) · [功能介绍](#功能介绍) · [快速开始](#快速开始) · [部署文档](#开发与文档)
+**[TRACE Lab v1.9.5 全部下载](https://github.com/peacezha/TRACE/releases/tag/v1.9.5)** · [TRACE v0.5.18 稳定版](#trace-v0518-经典稳定版) · [功能介绍](#功能介绍) · [快速开始](#快速开始) · [部署文档](#开发与文档)
 
 </div>
 
@@ -31,18 +31,18 @@
   <img src="docs/figures/preset_and_custom_workflows_en.png" alt="TRACE 预置流程与自定义流程工作台" width="960">
 </p>
 
-## TRACE Lab v1.9.4 桌面直装版（最新推荐）
+## TRACE Lab v1.9.5 桌面直装版（最新推荐）
 
 新一代项目/任务科研工作台，源码位于 [`feat/trace-lab-sync`](https://github.com/peacezha/TRACE/tree/feat/trace-lab-sync) 分支。采用独立安装标识与数据目录，**下载即用，可与原 TRACE v0.5.18 共存且互不影响**。
 
 | 系统 | 适用设备 | 直接下载 |
 | --- | --- | --- |
-| Windows 10/11 x64 | 普通 Windows 电脑，安装包为 `.exe` | [下载 TRACE Lab v1.9.4 Windows 版](https://github.com/peacezha/TRACE/releases/download/v1.9.4/TRACE-Lab-Setup-1.9.4-x64.exe) |
-| macOS Apple Silicon | M1、M2、M3、M4 等 ARM 芯片 Mac，安装包为 `.dmg` | [下载 TRACE Lab v1.9.4 Apple Silicon 版](https://github.com/peacezha/TRACE/releases/download/v1.9.4/TRACE-Lab-1.9.4-mac-arm64.dmg) |
-| macOS Intel | Intel 芯片 Mac，安装包为 `.dmg` | [下载 TRACE Lab v1.9.4 Intel 版](https://github.com/peacezha/TRACE/releases/download/v1.9.4/TRACE-Lab-1.9.4-mac-x64.dmg) |
+| Windows 10/11 x64 | 普通 Windows 电脑，安装包为 `.exe` | [下载 TRACE Lab v1.9.5 Windows 版](https://github.com/peacezha/TRACE/releases/download/v1.9.5/TRACE-Lab-Setup-1.9.5-x64.exe) |
+| macOS Apple Silicon | M1、M2、M3、M4 等 ARM 芯片 Mac，安装包为 `.dmg` | [下载 TRACE Lab v1.9.5 Apple Silicon 版](https://github.com/peacezha/TRACE/releases/download/v1.9.5/TRACE-Lab-1.9.5-mac-arm64.dmg) |
+| macOS Intel | Intel 芯片 Mac，安装包为 `.dmg` | [下载 TRACE Lab v1.9.5 Intel 版](https://github.com/peacezha/TRACE/releases/download/v1.9.5/TRACE-Lab-1.9.5-mac-x64.dmg) |
 
-- **v1.9.4 新特性**：AI 对话双主题代码块配色与多语言语法高亮；零纯文本 JSON 生信可视化引擎（SVG 基因组定位与外显子图谱、蛋白结构域与 AlphaFold pLDDT 仪表、化合物 2D/Lipinski 卡片、文献引文卡、环形图/热图及 CSV 导出）；切换对话后台保活与自动续流；全局调度 Skill 与双栏拖拽文件传输。
-- 校验文件（SHA-256）与归档包见 [Release v1.9.4](https://github.com/peacezha/TRACE/releases/tag/v1.9.4)。macOS 包**未经 Apple Developer ID 签名和公证**，首次打开需按系统提示确认。
+- **v1.9.5 新特性**：断网后集群自动退避重连与全界面一键手动恢复连接（支持动态验证码原会话续连）；应用级常驻事件通道 + 活跃轮询对账修复文件传输实时进度与完成状态同步；重名文件交互式冲突弹窗（覆盖/自动重命名/跳过/续传/批量应用）与防卡死加固；同时包含双主题代码高亮、生信可视化卡片、切换对话后台保活及全局调度 Skill。
+- 校验文件（SHA-256）与归档包见 [Release v1.9.5](https://github.com/peacezha/TRACE/releases/tag/v1.9.5)。macOS 包**未经 Apple Developer ID 签名和公证**，首次打开需按系统提示确认。
 
 ## TRACE v0.5.18 经典稳定版
 
