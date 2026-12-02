@@ -994,8 +994,8 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
 
   const persistAiProfile = useCallback(async () => {
     setAiSettingsError('');
-    if (aiProvider === 'kimi-oauth' && kimiOAuth?.status !== 'authorized') {
-      setAiSettingsError('请先完成 Kimi 账号登录授权后再保存。');
+    if (aiProvider === 'kimi-oauth' && (kimiOAuth?.status === 'starting' || kimiOAuth?.status === 'pending')) {
+      setAiSettingsError('正在等待 Kimi 账号授权完成，请先在浏览器中完成登录后再保存。');
       return;
     }
     if (aiProvider !== 'kimi-oauth' && !aiApiKey.trim()) {
