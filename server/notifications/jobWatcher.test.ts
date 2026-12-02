@@ -91,6 +91,7 @@ interface PollHarness {
 
 function makePollHarness(options: {
   exec: (cmd: string) => string | Promise<string>;
+  scheduler?: WatchSessionLike['scheduler'];
   hasPendingBinding?: (sessionId: string, jobId: string) => boolean;
 }): PollHarness {
   const emitted: JobEvent[] = [];
@@ -101,7 +102,7 @@ function makePollHarness(options: {
     getNotifyConfig: async () => ({ enabled: false, channel: 'feishu' }) as NotifyConfig,
     hasPendingBinding: options.hasPendingBinding,
   });
-  const session: WatchSessionLike = { cluster: { exec }, username: 'u' };
+  const session: WatchSessionLike = { cluster: { exec }, username: 'u', scheduler: options.scheduler };
   return {
     watcher,
     session,
@@ -297,5 +298,102 @@ describe('JobWatcher.poll excerpt 与首轮绑定例外', () => {
 
     expect(h.events()).toHaveLength(1);
     expect(h.events()[0]).toMatchObject({ jobId: '555', status: 'DONE', excerpt: 'restored output' });
+  });
+
+  it('竞态修复：pollOnce 进行中调用 trackJobs 不会被旧快照覆盖', async () => {
+    let releaseFirstPoll!: () => void;
+    let callIdx = 0;
+    const h = makePollHarness({
+      exec: async (cmd) => {
+        if (cmd.includes('bjobs -w')) {
+          callIdx += 1;
+          if (callIdx === 1) {
+            await new Promise<void>(resolve => { releaseFirstPoll = resolve; });
+            return bjobsRaw();
+          }
+          return bjobsRaw();
+        }
+        if (cmd.includes('bjobs -noheader')) return '888111 DONE\n';
+        if (cmd.includes('bpeek')) return 'race safe output';
+        return '';
+      },
+      hasPendingBinding: (_s, jobId) => jobId === '888111',
+    });
+
+    const firstPoll = h.poll();
+    await vi.waitFor(() => expect(releaseFirstPoll).toBeTypeOf('function'));
+    // 在首次 poll 进行中登记新提交作业
+    h.watcher.trackJobs('sess-1', ['888111']);
+    releaseFirstPoll();
+    await firstPoll;
+
+    // 下一轮应保留 888111 并检测其终态
+    await h.poll();
+    expect(h.events().some(e => e.jobId === '888111' && e.status === 'DONE')).toBe(true);
+  });
+
+  it('Slurm 无 sacct 时通过 scontrol show job 正确识别 COMPLETED 终态', async () => {
+    const h = makePollHarness({
+      scheduler: 'slurm',
+      exec: cmd => {
+        if (cmd.includes('squeue')) return '';
+        if (cmd.includes('sacct')) return '';
+        if (cmd.includes('scontrol show job')) return 'JobId=54321 JobName=align\n   JobState=COMPLETED Reason=None\n';
+        return '';
+      },
+      hasPendingBinding: () => true,
+    });
+    h.watcher.trackJobs('sess-1', ['54321']);
+    await h.poll();
+
+    expect(h.events()).toHaveLength(1);
+    expect(h.events()[0]).toMatchObject({ jobId: '54321', status: 'DONE' });
+  });
+
+  it('PBS 带主机后缀的 Job ID（如 12345.pbs-master）可正常追踪并识别完成', async () => {
+    let finished = false;
+    const h = makePollHarness({
+      scheduler: 'pbs',
+      exec: cmd => {
+        if (cmd.includes('qstat -u')) {
+          return finished ? '' : '12345.pbs-master align u 00:01 R workq\n';
+        }
+        if (cmd.includes('qstat -x -f')) {
+          return 'job_state = F Exit_status = 0\n';
+        }
+        return '';
+      },
+      hasPendingBinding: () => true,
+    });
+    h.watcher.trackJobs('sess-1', ['12345.pbs-master']);
+    await h.poll();
+    expect(h.events()).toHaveLength(0);
+
+    finished = true;
+    await h.poll();
+    expect(h.events()).toHaveLength(1);
+    expect(h.events()[0]).toMatchObject({ jobId: '12345', status: 'DONE' });
+  });
+
+  it('无调度器（scheduler=none）时通过 ps -p 监控后台 PID 并在进程退出后触发 DONE', async () => {
+    let alive = true;
+    const h = makePollHarness({
+      scheduler: 'none',
+      exec: cmd => {
+        if (cmd.includes('ps -p')) {
+          return alive ? '  99123 S 00:05 python3\n' : '';
+        }
+        return '';
+      },
+      hasPendingBinding: () => true,
+    });
+    h.watcher.trackJobs('sess-1', ['99123']);
+    await h.poll();
+    expect(h.events()).toHaveLength(0);
+
+    alive = false;
+    await h.poll();
+    expect(h.events()).toHaveLength(1);
+    expect(h.events()[0]).toMatchObject({ jobId: '99123', status: 'DONE' });
   });
 });

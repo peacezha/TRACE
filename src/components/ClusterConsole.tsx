@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { Activity, ArrowUpRight, Cpu, HardDrive, Loader2, Plus, RefreshCw, Server, TerminalSquare, WifiOff } from 'lucide-react';
+import { Activity, ArrowUpRight, Cpu, HardDrive, Loader2, LogOut, Plus, RefreshCw, Server, TerminalSquare, WifiOff } from 'lucide-react';
 import ClusterTabStrip, { type ClusterTabItem } from './ClusterTabStrip';
 import type { AllClusterJobsEntry } from '../hooks/useAllClusterJobs';
 import type { ComputeConnectionState } from './ComputeBackendDrawer';
@@ -139,6 +139,22 @@ export default function ClusterConsole({
           >
             <Cpu className="h-3.5 w-3.5" /> 资源管理
           </button>
+          {hasCluster && activeId && (
+            <button
+              type="button"
+              onClick={() => {
+                const label = tabs.find(t => t.id === activeId)?.label || activeId;
+                if (window.confirm(`确定退出并移除集群「${label}」连接吗？已提交的调度器作业不受影响。`)) {
+                  onCloseTab(activeId);
+                }
+              }}
+              className="flex items-center gap-1.5 rounded-lg border border-[rgb(var(--danger-rgb)/0.35)] bg-[rgb(var(--danger-rgb)/0.08)] px-2.5 py-1.5 text-xs text-[var(--color-danger)] transition-colors hover:bg-[rgb(var(--danger-rgb)/0.16)]"
+              title="退出并断开当前集群连接"
+              data-testid="cluster-console-disconnect-btn"
+            >
+              <LogOut className="h-3.5 w-3.5" /> 退出集群
+            </button>
+          )}
         </div>
       </div>
 

@@ -19,6 +19,7 @@ export type DshConfirmationPolicy = 'never' | 'dangerous' | 'state_changes' | 'e
 export interface DshBridgeBinding {
   dshSessionId: string;
   sshSessionId: string;
+  connectionKey?: string;
   workspaceRoot: string;
   conversationKey: string;
   confirmationPolicy: DshConfirmationPolicy;
@@ -35,10 +36,10 @@ export function bridgeStateFile(): string {
   return dataPath('dsh-bridge.json');
 }
 
-/** 服务启动时调用；幂等（重复调用直接返回已生成的状态）。port 缺省取 PORT 环境变量或 3003。 */
+/** 服务启动时调用；幂等（重复调用直接返回已生成的状态）。port 缺省取 PORT 环境变量或 3017。 */
 export function initBridgeState(port?: number): BridgeState {
   if (bridgeState) return { ...bridgeState };
-  const resolvedPort = port ?? Number(process.env.PORT || 3003);
+  const resolvedPort = port ?? Number(process.env.PORT || 3017);
   bridgeState = {
     token: crypto.randomBytes(24).toString('hex'),
     baseUrl: `http://127.0.0.1:${resolvedPort}`,
@@ -69,9 +70,9 @@ export function bindDshSession(binding: Omit<DshBridgeBinding, 'updatedAt'>): Ds
     ...binding,
     dshSessionId,
     sshSessionId,
-    confirmationPolicy: binding.confirmationPolicy === 'dangerous' || binding.confirmationPolicy === 'state_changes' || binding.confirmationPolicy === 'every_command'
+    confirmationPolicy: binding.confirmationPolicy === 'never' || binding.confirmationPolicy === 'dangerous' || binding.confirmationPolicy === 'state_changes' || binding.confirmationPolicy === 'every_command'
       ? binding.confirmationPolicy
-      : 'never',
+      : 'dangerous',
     updatedAt: Date.now(),
   };
   dshBindings.delete(dshSessionId);

@@ -237,6 +237,16 @@ export default function App() {
     } catch { /* ignore transient poll failure */ }
   }, [applyClusterStatuses]);
 
+  const [monitoredBindings, setMonitoredBindings] = useState<Array<{
+    jobId: string;
+    sessionId: string;
+    conversationId?: string;
+    conversationKey?: string;
+    state: 'watching' | 'resuming' | 'resumed' | 'error';
+  }>>([]);
+  const monitoredBindingsRef = useRef(monitoredBindings);
+  monitoredBindingsRef.current = monitoredBindings;
+
   const hasClusterTabs = tabs.some(t => t.kind === 'cluster');
   useEffect(() => {
     if (publicWeb && !hasClusterTabs) return;
@@ -253,16 +263,34 @@ export default function App() {
     const onSnapshot = (payload: { sessions?: ClusterStatusPayload[] }) => {
       if (Array.isArray(payload?.sessions)) applyClusterStatuses(payload.sessions);
     };
+    const onBindingsUpdated = (payload: { allBindings?: typeof monitoredBindings; bindings?: typeof monitoredBindings; sessionId?: string }) => {
+      if (Array.isArray(payload?.allBindings)) {
+        setMonitoredBindings(payload.allBindings);
+      } else if (Array.isArray(payload?.bindings) && payload.sessionId) {
+        setMonitoredBindings(prev => [
+          ...prev.filter(item => item.sessionId !== payload.sessionId),
+          ...payload.bindings!,
+        ]);
+      }
+    };
     const onConnect = () => {
       void syncClusterStatusesFromServer();
+      void fetch('/api/jobs/bindings?all=1', { credentials: 'include' as RequestCredentials })
+        .then(res => (res.ok ? res.json().catch(() => null) : null))
+        .then(data => {
+          if (Array.isArray(data?.bindings)) setMonitoredBindings(data.bindings);
+        })
+        .catch(() => {});
     };
     sock.on('cluster:status', onStatus);
     sock.on('cluster:status-snapshot', onSnapshot);
+    sock.on('job:bindings-updated', onBindingsUpdated);
     sock.on('connect', onConnect);
 
     return () => {
       sock.off('cluster:status', onStatus);
       sock.off('cluster:status-snapshot', onSnapshot);
+      sock.off('job:bindings-updated', onBindingsUpdated);
       sock.off('connect', onConnect);
       sock.disconnect();
       setEventSocket(prev => (prev === sock ? null : prev));
@@ -438,18 +466,53 @@ export default function App() {
       return null;
     });
   }, []);
-  const openRemoteFolder = useCallback((path: string, targetSessionId?: string | null) => {
+  const openLocationSeqRef = useRef(0);
+  const openRemoteFolder = useCallback((rawPath: string, targetSessionId?: string | null) => {
+    const trimmed = rawPath.trim();
+    if (!trimmed) return;
+    const isWinAbs = /^[A-Za-z]:[\\/]/.test(trimmed);
+    const wantLocal = targetSessionId === 'local'
+      || targetSessionId === LOCAL_WORKBENCH_ID
+      || (!targetSessionId && (isWinAbs || !activeClusterTab));
+
+    if (wantLocal) {
+      if (publicWeb) return;
+      const normalizedLocal = /^[A-Za-z]:\\$/.test(trimmed)
+        ? trimmed
+        : trimmed.replace(/[\\/]+$/, '').replace(/\//g, isWinAbs ? '\\' : '/');
+      openLocationSeqRef.current += 1;
+      setFileTransferLocation({
+        sessionId: 'local',
+        path: normalizedLocal || trimmed,
+        requestId: openLocationSeqRef.current,
+      });
+      setFileTransferOpen(true);
+      return;
+    }
+
     const destinationSessionId = targetSessionId || activeClusterTab?.sessionId;
     const destination = tabsRef.current.find(tab => tab.sessionId === destinationSessionId && tab.kind === 'cluster');
-    if (!destination || !path.trim()) return;
+    if (!destination) return;
+
+    let normalizedRemote = trimmed.replace(/\\/g, '/');
+    if (normalizedRemote === '~' && destination.home) {
+      normalizedRemote = destination.home;
+    } else if (normalizedRemote.startsWith('~/') && destination.home) {
+      normalizedRemote = `${destination.home.replace(/\/+$/, '')}/${normalizedRemote.slice(2)}`;
+    }
+    if (normalizedRemote.length > 1) {
+      normalizedRemote = normalizedRemote.replace(/\/+$/, '');
+    }
+
     if (publicWeb) setActiveTabId(destination.sessionId);
+    openLocationSeqRef.current += 1;
     setFileTransferLocation({
       sessionId: destination.sessionId,
-      path: path.trim(),
-      requestId: Date.now(),
+      path: normalizedRemote,
+      requestId: openLocationSeqRef.current,
     });
     setFileTransferOpen(true);
-  }, [activeClusterTab?.sessionId, publicWeb]);
+  }, [activeClusterTab, publicWeb]);
 
   // ─── 主题（白天/黑夜）───
   const [theme, setTheme] = useState<'light' | 'dark'>(() =>
@@ -1045,7 +1108,13 @@ export default function App() {
       backgroundRunningKeysRef.current = liveKeys;
       setHasBackgroundRuns(anyRunning);
 
-      // 同步侧栏任务运行状态：后台在跑的任务保持 'running'，刚跑完的自动翻回 'done'
+      // 同步侧栏任务运行状态：后台在跑的任务保持 'running'，有监控中集群作业的任务标为 'waiting'，全部结束后才翻回 'done'
+      const activeMonitorConvIds = new Set(
+        monitoredBindingsRef.current
+          .filter(b => b.state === 'watching' || b.state === 'resuming')
+          .map(b => b.conversationId)
+          .filter((id): id is string => Boolean(id)),
+      );
       setLabState(state => {
         let changed = false;
         const tasks = state.tasks.map(task => {
@@ -1053,6 +1122,7 @@ export default function App() {
           const ctx = task.snapshot?.conversationContextId;
           const isLive = Boolean((cid && liveKeys.has(cid)) || (ctx && liveKeys.has(ctx)));
           const wasLive = Boolean((cid && prevKeys.has(cid)) || (ctx && prevKeys.has(ctx)));
+          const hasMonitoredJob = Boolean(cid && activeMonitorConvIds.has(cid));
           const matchedFinished = finishedRuns.find(r =>
             (cid && r.conversationId === cid) || (ctx && r.conversationContextId === ctx),
           );
@@ -1060,7 +1130,11 @@ export default function App() {
             changed = true;
             return { ...task, status: 'running' as const, updatedAt: new Date().toISOString() };
           }
-          if (!isLive && task.status === 'running' && (wasLive || matchedFinished)) {
+          if (!isLive && hasMonitoredJob && task.status !== 'waiting') {
+            changed = true;
+            return { ...task, status: 'waiting' as const, updatedAt: new Date().toISOString() };
+          }
+          if (!isLive && !hasMonitoredJob && (task.status === 'running' || task.status === 'waiting') && (wasLive || matchedFinished)) {
             changed = true;
             return { ...task, status: 'done' as const, updatedAt: new Date().toISOString() };
           }
@@ -1175,22 +1249,86 @@ export default function App() {
     setClusterJobsOpen(true);
   }, [handleSidebarTabChange]);
 
-  const openConversationFromNotification = useCallback((conversationId: string) => {
+  // 监听常驻事件通道的 ai:resumed 与作业监控变更：即使用户切在别的任务/页面，后台任务快照也能自动拉回续跑结果并更新状态
+  useEffect(() => {
+    if (!eventSocket) return;
+    const onAiResumed = (payload: { conversationId?: string; sessionId?: string }) => {
+      if (payload?.conversationId) {
+        void syncConversationFromServer(payload.conversationId, payload.sessionId || activeTabIdRef.current || LOCAL_WORKBENCH_ID);
+      }
+      void refreshBackgroundRuns();
+    };
+    eventSocket.on('ai:resumed', onAiResumed);
+    return () => {
+      eventSocket.off('ai:resumed', onAiResumed);
+    };
+  }, [eventSocket, syncConversationFromServer, refreshBackgroundRuns]);
+
+  useEffect(() => {
+    // 监控绑定变化时即时同步侧栏任务等待/完成状态
+    const activeMonitorConvIds = new Set(
+      monitoredBindings
+        .filter(b => b.state === 'watching' || b.state === 'resuming')
+        .map(b => b.conversationId)
+        .filter((id): id is string => Boolean(id)),
+    );
+    setLabState(state => {
+      let changed = false;
+      const tasks = state.tasks.map(task => {
+        const cid = task.snapshot?.activeConversationId;
+        if (!cid) return task;
+        const hasJob = activeMonitorConvIds.has(cid);
+        if (hasJob && task.status !== 'waiting' && task.status !== 'running') {
+          changed = true;
+          return { ...task, status: 'waiting' as const, updatedAt: new Date().toISOString() };
+        }
+        if (!hasJob && task.status === 'waiting') {
+          changed = true;
+          return { ...task, status: 'done' as const, updatedAt: new Date().toISOString() };
+        }
+        return task;
+      });
+      return changed ? { ...state, tasks } : state;
+    });
+  }, [monitoredBindings, setLabState]);
+
+  const openConversationFromNotification = useCallback((conversationId: string, targetSessionId?: string) => {
     setWorkspaceView('chat');
     setWorkbenchSidebarTab('conversations');
-    // 先查出对话归属的计算目标并切换过去，再加载，避免跨目标错载
+    // 若该对话已属于某个 LabTask，直接切换到该任务，避免覆盖当前正在查看的其他任务快照
+    const ownerTask = labStateRef.current.tasks.find(task => task.snapshot?.activeConversationId === conversationId);
+    if (ownerTask) {
+      if (ownerTask.id !== labStateRef.current.taskId) {
+        openTask(ownerTask.id);
+      }
+      void syncConversationFromServer(
+        conversationId,
+        targetSessionId || ownerTask.snapshot?.sessionId || activeTabIdRef.current || LOCAL_WORKBENCH_ID,
+        ownerTask.snapshot?.conversationContextId,
+      );
+      return;
+    }
+    // 否则按对应集群会话拉取对话并切换计算目标
     void (async () => {
+      const headers: Record<string, string> = targetSessionId && targetSessionId !== LOCAL_WORKBENCH_ID
+        ? { 'X-SSH-Session-Id': targetSessionId }
+        : {};
       try {
-        const res = await fetch(`/api/conversations/${conversationId}`, { credentials: 'include' as RequestCredentials });
+        const res = await fetch(`/api/conversations/${conversationId}`, {
+          credentials: 'include' as RequestCredentials,
+          headers,
+        });
         const data = await res.json();
-        const scope = data?.conversation?.scopeKey;
+        const scope = targetSessionId || data?.conversation?.scopeKey;
         if (scope && scope !== activeTabIdRef.current && tabsRef.current.some(t => t.sessionId === scope)) {
+          pendingConversationLoadRef.current = conversationId;
           setActiveTabId(scope);
+          return;
         }
       } catch { /* 查不到就按当前目标加载 */ }
       void handleLoadConversation(conversationId);
     })();
-  }, [handleLoadConversation]);
+  }, [handleLoadConversation, syncConversationFromServer]);
 
   // 聚合对话列表跨集群加载：等目标标签激活后再加载,避免错载到当前标签
   useEffect(() => {
@@ -1202,6 +1340,7 @@ export default function App() {
 
   const jobNotificationCenter = useJobNotificationCenter({
     sockets,
+    eventSocket,
     workbenchSidebarTab,
     activeConversationId: activeTab?.activeConversationId ?? null,
     onOpenJobsView: openJobsView,
@@ -1580,6 +1719,7 @@ export default function App() {
         }}
         onOpenComputeBackend={() => setComputeBackendOpen(true)}
         onReconnectCluster={handleReconnectEndpoint}
+        onDisconnectCluster={id => void handleCloseTab(id)}
         clusterJobsBySession={allClusterJobs.bySessionId}
         onOpenClusterJobs={openClusterJobsBySession}
       />
@@ -1660,7 +1800,7 @@ export default function App() {
               <AIChat
                 isOpen
                 executeCommand={chatCallbacks.executeCommand}
-                socket={activeClusterTab ? (sockets[activeClusterTab.sessionId] ?? null) : null}
+                socket={activeClusterTab ? (sockets[activeClusterTab.sessionId] ?? eventSocket) : eventSocket}
                 sessionId={executionSessionId}
                 onSkillsChange={noopSkillsChange}
                 messages={conversationTab.messages}
@@ -1691,6 +1831,9 @@ export default function App() {
                   <ClusterJobStatusBar
                     sessionId={activeClusterTab?.sessionId}
                     targetLabel={activeComputeLabel}
+                    socket={activeClusterTab ? (sockets[activeClusterTab.sessionId] ?? eventSocket) : eventSocket}
+                    activeConversationId={conversationTab.activeConversationId}
+                    onOpenConversation={openConversationFromNotification}
                     onOpenDetails={() => {
                       if (!activeClusterTab) {
                         setComputeBackendOpen(true);
@@ -1718,7 +1861,7 @@ export default function App() {
                 embedded
                 workflow={selectedWorkflow}
                 sessionId={activeClusterTab?.sessionId}
-                socket={activeClusterTab ? (sockets[activeClusterTab.sessionId] ?? null) : null}
+                socket={activeClusterTab ? (sockets[activeClusterTab.sessionId] ?? eventSocket) : eventSocket}
                 onClose={() => setWorkspaceView('chat')}
                 onRun={handleRunWorkflow}
                 onConnectCompute={() => setComputeBackendOpen(true)}

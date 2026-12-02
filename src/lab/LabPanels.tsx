@@ -2,8 +2,10 @@ import { type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } 
 import {
   Activity,
   ArrowLeft,
+  ArrowUp,
   ArrowUpRight,
   BookOpen,
+  Check,
   CheckSquare,
   ChevronDown,
   ChevronRight,
@@ -13,11 +15,13 @@ import {
   Eye,
   FileText,
   Folder,
+  FolderOpen,
   GitBranch,
   Loader2,
   NotebookPen,
   PanelRightClose,
   PanelRightOpen,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
@@ -29,18 +33,25 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import type { FileEntry } from '../../shared/fileTransfer';
 import { findLatestAgentPlanCheckpoint } from '../../shared/chatPlan';
-import { findLatestWorkflowExecutionContext } from '../../shared/workflowExecution';
 import AgentPlanPanel, { type AgentPlanPanelPlan } from '../components/AgentPlanPanel';
 import { extractFilePaths } from '../components/rich-content';
 import { isWindowsAbsolutePath } from '../components/rich-content/ContentFetcher';
 import { loadAgentWorkspaces } from '../services/agentWorkspace';
-import { statRemote } from '../features/file-transfer/api';
+import { listRemoteFiles, searchRemote, statRemote } from '../features/file-transfer/api';
 import FilePreview from '../features/file-transfer/FilePreview';
 import type { EndpointOption } from '../features/file-transfer/FileTransferWorkspace';
 import { useI18n } from '../i18n';
 import { toDisplayError } from '../utils/displayError';
 import type { AllClusterJobsEntry } from '../hooks/useAllClusterJobs';
 import { openTask, type LabTask, useLab } from './store';
+import {
+  cleanExtractedPath,
+  extractWorkingDirectoryInfo,
+  normalizePosixPath,
+  parentDirOf,
+  resolveLocalPathCandidates,
+  resolveRemotePathCandidates,
+} from './workingDirectory';
 
 export type LabWorkspaceView = 'chat' | 'workflow' | 'workflowManage' | 'cluster' | 'webapis';
 
@@ -511,49 +522,18 @@ function SkillContent({ filename, source, sessionId }: { filename: string; sourc
   return content ? <MarkdownPreview text={content} /> : <p>此技能暂无正文。</p>;
 }
 
-function extractCandidateRemoteBases(
-  messages: Array<{ role?: string; content?: string }>,
-  endpointHome?: string,
-): string[] {
-  const bases: string[] = [];
-  const push = (dir?: string | null) => {
-    if (!dir) return;
-    const cleaned = dir.trim().replace(/\/+$/, '');
-    if (!cleaned || !cleaned.startsWith('/') || cleaned === '/') return;
-    if (!bases.includes(cleaned)) bases.push(cleaned);
-  };
-  const wf = findLatestWorkflowExecutionContext(messages.map(m => ({ role: m.role || 'user', content: m.content || '' })));
-  if (wf?.runDir) {
-    push(`${wf.runDir.replace(/\/+$/, '')}/results`);
-    push(wf.runDir);
-  }
-  // Scan recent messages for explicit working directories or parent dirs of absolute cluster paths
-  const recent = messages.slice(-24).reverse();
-  const absPosixRe = /(?:^|[\s(`"'=:])(\/(?:home|data|scratch|work|mnt|lustre|gpfs|public|share|users|opt|tmp|var|project|projects|storage)\/[A-Za-z0-9._\-\/]+)/g;
-  for (const msg of recent) {
-    const content = msg.content || '';
-    let m: RegExpExecArray | null;
-    absPosixRe.lastIndex = 0;
-    while ((m = absPosixRe.exec(content)) !== null) {
-      const candidate = m[1].replace(/[),.;:`'"]+$/, '');
-      if (!candidate) continue;
-      // If it looks like a file path (has extension), add its parent directory; else add itself
-      if (/\.[a-zA-Z0-9]{1,8}$/.test(candidate)) {
-        const parent = candidate.slice(0, candidate.lastIndexOf('/'));
-        push(parent);
-      } else {
-        push(candidate);
-      }
-      if (bases.length >= 10) break;
-    }
-    if (bases.length >= 10) break;
-  }
-  push(endpointHome);
-  return bases;
+function formatCompactSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
 }
 
-function buildLocalWorkspaceQuery(): string {
-  const workspaces = loadAgentWorkspaces();
+function buildLocalWorkspaceQuery(extraDir?: string): string {
+  const workspaces = [...loadAgentWorkspaces()];
+  if (extraDir && !workspaces.some(w => w.toLowerCase() === extraDir.toLowerCase())) {
+    workspaces.unshift(extraDir);
+  }
   if (workspaces.length === 0) return '';
   const params = new URLSearchParams();
   params.set('workspace', workspaces[0]);
@@ -598,6 +578,14 @@ export default function LabPanels({
   const [previewFeedback, setPreviewFeedback] = useState('');
   const [previewBusy, setPreviewBusy] = useState(false);
   const previewRequest = useRef(0);
+  const [resultTab, setResultTab] = useState<'workdir' | 'cited'>('workdir');
+  const [manualWorkDir, setManualWorkDir] = useState<string | null>(null);
+  const [editingWorkDir, setEditingWorkDir] = useState(false);
+  const [workDirDraft, setWorkDirDraft] = useState('');
+  const [workDirEntries, setWorkDirEntries] = useState<FileEntry[]>([]);
+  const [workDirLoading, setWorkDirLoading] = useState(false);
+  const [workDirError, setWorkDirError] = useState('');
+  const [workDirRefresh, setWorkDirRefresh] = useState(0);
   const [notesPreview, setNotesPreview] = useState(false);
   const [closed, setClosed] = useState<PanelId[]>([]);
   const [skillsOpen, setSkillsOpen] = useState(false);
@@ -615,6 +603,8 @@ export default function LabPanels({
     setFilter('');
     setScope('task');
     setResultLimit(40);
+    setManualWorkDir(null);
+    setEditingWorkDir(false);
     setNotesPreview(false);
     setPreview(null);
     setPreviewFeedback('');
@@ -663,19 +653,103 @@ export default function LabPanels({
     return () => controller.abort();
   }, [skillsOpen, sessionId]);
 
+  const activeTaskSessionId = useMemo(() => {
+    const snapSession = task.snapshot?.sessionId;
+    if (snapSession && snapSession !== 'local-workbench' && storageEndpoints.some(e => e.id === snapSession)) {
+      return snapSession;
+    }
+    if (sessionId && storageEndpoints.some(e => e.id === sessionId)) {
+      return sessionId;
+    }
+    return undefined;
+  }, [task.snapshot?.sessionId, sessionId, storageEndpoints]);
+
+  const activeEndpoint = useMemo(
+    () => (activeTaskSessionId ? storageEndpoints.find(e => e.id === activeTaskSessionId) : undefined),
+    [activeTaskSessionId, storageEndpoints],
+  );
+
+  const workingDirInfo = useMemo(
+    () => extractWorkingDirectoryInfo(task.snapshot?.messages ?? [], {
+      isRemote: Boolean(activeTaskSessionId),
+      endpointHome: activeEndpoint?.home,
+      localWorkspaces: loadAgentWorkspaces(),
+    }),
+    [task.snapshot?.messages, activeTaskSessionId, activeEndpoint?.home],
+  );
+
+  const currentWorkDir = manualWorkDir ?? workingDirInfo.primaryDir;
+
+  // 实时读取当前对话工作目录下的真实文件列表，确保可直接预览、打开与跳转
+  useEffect(() => {
+    if (!visible || closed.includes('results') || !currentWorkDir) {
+      if (!currentWorkDir) {
+        setWorkDirEntries([]);
+        setWorkDirError('');
+      }
+      return;
+    }
+    const controller = new AbortController();
+    let cancelled = false;
+    setWorkDirLoading(true);
+    setWorkDirError('');
+
+    const loadEntries = async () => {
+      try {
+        let fetched: FileEntry[] = [];
+        if (activeTaskSessionId) {
+          const res = await listRemoteFiles(activeTaskSessionId, currentWorkDir, controller.signal);
+          fetched = Array.isArray(res.entries) ? res.entries : [];
+        } else if (window.traceDesktop?.localFiles?.list) {
+          fetched = await window.traceDesktop.localFiles.list(currentWorkDir);
+        } else {
+          const wsQuery = buildLocalWorkspaceQuery(currentWorkDir);
+          const res = await fetch(`/api/local/files/list?path=${encodeURIComponent(currentWorkDir)}${wsQuery}`, {
+            signal: controller.signal,
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error?.message || `HTTP ${res.status}`);
+          fetched = Array.isArray(data.entries) ? data.entries : [];
+        }
+        if (cancelled || controller.signal.aborted) return;
+        const sorted = [...fetched].sort((a, b) => {
+          if (a.kind === 'directory' && b.kind !== 'directory') return -1;
+          if (a.kind !== 'directory' && b.kind === 'directory') return 1;
+          if (sort === 'name') return a.name.localeCompare(b.name, undefined, { numeric: true });
+          return (b.modifiedAt || 0) - (a.modifiedAt || 0);
+        });
+        setWorkDirEntries(sorted);
+      } catch (err) {
+        if (cancelled || controller.signal.aborted) return;
+        setWorkDirEntries([]);
+        setWorkDirError(toDisplayError(err, '无法读取工作目录内容'));
+      } finally {
+        if (!cancelled && !controller.signal.aborted) setWorkDirLoading(false);
+      }
+    };
+
+    void loadEntries();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [visible, closed, currentWorkDir, activeTaskSessionId, sort, workDirRefresh]);
+
   const files = useMemo(() => {
     const matches = new Map<string, {
       key: string;
       path: string;
+      resolvedPath: string;
       name: string;
       local: boolean;
       endpoint?: EndpointOption;
       taskTitle: string;
-      remoteBases: string[];
+      candidateBases: string[];
     }>();
     const tasks = scope === 'task'
       ? [task]
       : state.tasks.filter(item => item.projectId === task.projectId).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    const localWorkspaces = loadAgentWorkspaces();
     for (const item of tasks) {
       const messages = item.snapshot?.messages ?? [];
       for (let index = messages.length - 1; index >= 0; index--) {
@@ -685,30 +759,50 @@ export default function LabPanels({
         const identity = state.storageIdentities?.[source];
         const endpoint = storageEndpoints.find(option => option.id === source)
           ?? (identity ? storageEndpoints.find(option => option.identity === identity) : undefined);
-        const remoteBases = extractCandidateRemoteBases(messages, endpoint?.home);
-        for (const path of extractFilePaths(message.content)) {
-          const local = source === 'local-workbench' || isWindowsAbsolutePath(path);
-          const key = JSON.stringify([local ? 'local' : identity ?? source, path]);
+        const dirInfo = extractWorkingDirectoryInfo(messages, {
+          isRemote: source !== 'local-workbench' && Boolean(endpoint),
+          endpointHome: endpoint?.home,
+          localWorkspaces,
+        });
+        const candidateBases = [
+          ...(item.id === task.id && currentWorkDir ? [currentWorkDir] : []),
+          ...dirInfo.candidateDirs,
+        ];
+        for (const rawExtracted of extractFilePaths(message.content)) {
+          const cleaned = cleanExtractedPath(rawExtracted);
+          if (!cleaned) continue;
+          const local = source === 'local-workbench' || isWindowsAbsolutePath(cleaned);
+          const resolvedCandidates = local
+            ? resolveLocalPathCandidates(cleaned, candidateBases)
+            : resolveRemotePathCandidates(cleaned, candidateBases, endpoint?.home);
+          const resolvedPath = resolvedCandidates[0] || cleaned;
+          const key = JSON.stringify([local ? 'local' : identity ?? source, resolvedPath]);
           if (!matches.has(key)) {
             matches.set(key, {
               key,
-              path,
+              path: cleaned,
+              resolvedPath,
               local,
               endpoint,
-              name: path.split(/[\\/]/).pop() || path,
+              name: cleaned.split(/[\\/]/).pop() || cleaned,
               taskTitle: item.title,
-              remoteBases,
+              candidateBases,
             });
           }
         }
       }
     }
     return [...matches.values()];
-  }, [scope, task, state.tasks, state.storageIdentities, storageEndpoints]);
+  }, [scope, task, state.tasks, state.storageIdentities, storageEndpoints, currentWorkDir]);
 
   const query = filter.trim().toLowerCase();
-  const results = files.filter(file => `${file.path} ${file.taskTitle}`.toLowerCase().includes(query));
+  const results = files.filter(file => `${file.path} ${file.resolvedPath} ${file.taskTitle}`.toLowerCase().includes(query));
   if (sort === 'name') results.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+
+  const filteredWorkDirEntries = useMemo(() => {
+    if (!query) return workDirEntries;
+    return workDirEntries.filter(entry => `${entry.name} ${entry.path}`.toLowerCase().includes(query));
+  }, [workDirEntries, query]);
 
   const plan = useMemo(() => {
     const saved = findLatestAgentPlanCheckpoint((task.snapshot?.messages ?? []).filter(message => message.role === 'system'));
@@ -724,21 +818,23 @@ export default function LabPanels({
   const done = task.todos.filter(item => item.done).length;
   const planDone = plan?.steps.filter(step => step.status === 'done' || step.status === 'skipped').length ?? 0;
 
-  const openPreview = async (rawPath: string, targetSessionId?: string, remoteBases: string[] = []) => {
+  const openPreview = async (
+    rawPath: string,
+    targetSessionId?: string,
+    candidateBases: string[] = [],
+    endpointHome?: string,
+  ) => {
     const request = ++previewRequest.current;
     setPreviewFeedback('');
     setPreviewBusy(true);
     try {
       let file: FileEntry | null = null;
+      const mergedBases = [
+        ...(currentWorkDir ? [currentWorkDir] : []),
+        ...candidateBases,
+      ];
       if (targetSessionId) {
-        const cleanRel = rawPath.replace(/^\.\//, '');
-        const candidates: string[] = rawPath.startsWith('/')
-          ? [rawPath]
-          : [
-              ...remoteBases.map(base => `${base.replace(/\/+$/, '')}/${cleanRel}`),
-              rawPath,
-            ];
-        const uniqueCandidates = [...new Set(candidates)];
+        const uniqueCandidates = resolveRemotePathCandidates(rawPath, mergedBases, endpointHome);
         let lastErr: unknown = null;
         for (const candidate of uniqueCandidates) {
           try {
@@ -748,15 +844,63 @@ export default function LabPanels({
             lastErr = err;
           }
         }
-        if (!file) throw lastErr || new Error(`未找到远程文件：${rawPath}`);
+        // 兜底 1：匹配已加载的当前工作目录实时文件列表（解决相对路径或省略子目录的文件名）
+        if (!file) {
+          const baseName = cleanExtractedPath(rawPath).split(/[\\/]/).pop() || '';
+          const matchedEntry = workDirEntries.find(e => e.kind === 'file' && (e.name === baseName || e.path.endsWith(`/${rawPath.replace(/^\.\//, '')}`)));
+          if (matchedEntry) {
+            file = matchedEntry;
+          }
+        }
+        // 兜底 2：在当前工作目录内按文件名快速检索一次（解决位于 results/ 等子目录里的相对路径）
+        if (!file && currentWorkDir && currentWorkDir.startsWith('/')) {
+          const baseName = cleanExtractedPath(rawPath).split(/[\\/]/).pop() || '';
+          if (baseName && /^[A-Za-z0-9._ -]{1,128}$/.test(baseName)) {
+            try {
+              const found = await searchRemote(targetSessionId, currentWorkDir, baseName);
+              const exact = found.entries.find(e => e.kind === 'file' && e.name === baseName) ?? found.entries[0];
+              if (exact) file = exact;
+            } catch { /* ignore fallback search errors */ }
+          }
+        }
+        if (!file) throw lastErr || new Error(`未找到远程文件：${rawPath}（建议切换到“工作目录”直接浏览打开）`);
       } else {
-        const wsQuery = buildLocalWorkspaceQuery();
-        const response = await fetch(`/api/local/files/info?path=${encodeURIComponent(rawPath)}${wsQuery}`);
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.error?.message || '无法读取文件信息');
-        file = data.entry;
+        const localCandidates = resolveLocalPathCandidates(rawPath, mergedBases);
+        let lastErr: unknown = null;
+        for (const candidate of localCandidates) {
+          // 桌面端优先通过 Electron localFiles.stat 读取，不受 DATA_ROOT 路径白名单限制
+          if (window.traceDesktop?.localFiles?.stat) {
+            try {
+              const statEntry = await window.traceDesktop.localFiles.stat(candidate);
+              if (statEntry) {
+                file = statEntry;
+                break;
+              }
+            } catch (err) {
+              lastErr = err;
+            }
+          }
+          try {
+            const wsQuery = buildLocalWorkspaceQuery(parentDirOf(candidate) || currentWorkDir);
+            const response = await fetch(`/api/local/files/info?path=${encodeURIComponent(candidate)}${wsQuery}`);
+            const data = await response.json().catch(() => ({}));
+            if (response.ok && data.entry) {
+              file = data.entry;
+              break;
+            }
+            lastErr = new Error(data.error?.message || `无法读取文件信息 (${response.status})`);
+          } catch (err) {
+            lastErr = err;
+          }
+        }
+        if (!file) throw lastErr || new Error(`未找到本地文件：${rawPath}`);
       }
-      if (file.kind === 'directory') throw new Error('此路径指向一个目录');
+      if (file.kind === 'directory') {
+        // 如果点击的是目录，直接进入该工作目录浏览，而不是报错
+        setManualWorkDir(file.path);
+        setResultTab('workdir');
+        return;
+      }
       if (request === previewRequest.current) setPreview({ file, sessionId: targetSessionId });
     } catch (failure) {
       if (request === previewRequest.current) setPreviewFeedback(toDisplayError(failure, '无法预览文件'));
@@ -900,29 +1044,147 @@ export default function LabPanels({
 
           {renderPanel(
             'results',
-            files.length,
+            resultTab === 'workdir' ? workDirEntries.length : files.length,
             <>
-              <div className="lab-result-options">
-                <div className="lab-select-wrap">
-                  <select
-                    aria-label="结果范围"
-                    value={scope}
-                    onChange={event => {
-                      setScope(event.target.value as typeof scope);
-                      setResultLimit(40);
+              {/* 当前对话主要工作目录卡片：显示实时路径、切目录与精准跳转文件存储 */}
+              <div className="lab-workdir-box" data-testid="results-workdir-box">
+                <div className="lab-workdir-head">
+                  <span className="lab-workdir-label">
+                    <FolderOpen size={13} />
+                    <span>当前工作目录</span>
+                    <em className="lab-workdir-scope-tag">
+                      {activeTaskSessionId ? (activeEndpoint?.label || '集群') : '本地'}
+                    </em>
+                  </span>
+                  <div className="lab-workdir-tools">
+                    {currentWorkDir && parentDirOf(currentWorkDir) && parentDirOf(currentWorkDir) !== currentWorkDir && (
+                      <button
+                        type="button"
+                        className="lab-icon-button"
+                        title="返回上一级目录"
+                        aria-label="返回上一级目录"
+                        onClick={() => {
+                          const parent = parentDirOf(currentWorkDir);
+                          if (parent) setManualWorkDir(parent);
+                        }}
+                      >
+                        <ArrowUp size={13} />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="lab-icon-button"
+                      title="刷新目录"
+                      aria-label="刷新工作目录"
+                      onClick={() => setWorkDirRefresh(c => c + 1)}
+                    >
+                      <RefreshCw size={12} className={workDirLoading ? 'animate-spin' : ''} />
+                    </button>
+                    <button
+                      type="button"
+                      className="lab-icon-button"
+                      title="手动指定工作目录"
+                      aria-label="编辑工作目录"
+                      onClick={() => {
+                        setWorkDirDraft(currentWorkDir);
+                        setEditingWorkDir(v => !v);
+                      }}
+                    >
+                      <Pencil size={12} />
+                    </button>
+                    {currentWorkDir && onOpenRemoteFolder && (
+                      <button
+                        type="button"
+                        className="lab-icon-button"
+                        title="在文件存储中打开此目录"
+                        aria-label="在文件存储中打开当前工作目录"
+                        onClick={() => onOpenRemoteFolder(currentWorkDir, activeTaskSessionId || 'local')}
+                      >
+                        <ArrowUpRight size={13} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {editingWorkDir ? (
+                  <form
+                    className="lab-workdir-edit"
+                    onSubmit={event => {
+                      event.preventDefault();
+                      const next = cleanExtractedPath(workDirDraft);
+                      if (next) {
+                        const normalized = activeTaskSessionId
+                          ? normalizePosixPath(next, activeEndpoint?.home)
+                          : next;
+                        setManualWorkDir(normalized);
+                        setResultTab('workdir');
+                      }
+                      setEditingWorkDir(false);
                     }}
                   >
-                    <option value="task">当前任务</option>
-                    <option value="project">整个项目</option>
-                  </select>
-                </div>
+                    <input
+                      autoFocus
+                      value={workDirDraft}
+                      onChange={e => setWorkDirDraft(e.target.value)}
+                      placeholder={activeTaskSessionId ? '/home/user/project' : 'E:\\workspace'}
+                      aria-label="输入工作目录路径"
+                    />
+                    <button type="submit" className="lab-icon-button" title="确认">
+                      <Check size={13} />
+                    </button>
+                    <button type="button" className="lab-icon-button" title="取消" onClick={() => setEditingWorkDir(false)}>
+                      <X size={13} />
+                    </button>
+                  </form>
+                ) : (
+                  <div className="lab-workdir-path" title={currentWorkDir || '尚未检测到工作目录'}>
+                    {currentWorkDir || '尚未检测到工作目录（可点右上角编辑指定）'}
+                  </div>
+                )}
+              </div>
+
+              {/* 视图切换：工作目录真实文件 vs 对话中引用的路径 */}
+              <div className="lab-result-tabs" role="tablist" aria-label="结果视图切换">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={resultTab === 'workdir'}
+                  onClick={() => setResultTab('workdir')}
+                >
+                  工作目录 <small>{workDirEntries.length}</small>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={resultTab === 'cited'}
+                  onClick={() => setResultTab('cited')}
+                >
+                  对话引用 <small>{files.length}</small>
+                </button>
+              </div>
+
+              <div className="lab-result-options">
+                {resultTab === 'cited' && (
+                  <div className="lab-select-wrap">
+                    <select
+                      aria-label="结果范围"
+                      value={scope}
+                      onChange={event => {
+                        setScope(event.target.value as typeof scope);
+                        setResultLimit(40);
+                      }}
+                    >
+                      <option value="task">当前任务</option>
+                      <option value="project">整个项目</option>
+                    </select>
+                  </div>
+                )}
                 <div className="lab-select-wrap">
                   <select
                     aria-label="结果排序"
                     value={sort}
                     onChange={event => setSort(event.target.value as typeof sort)}
                   >
-                    <option value="latest">最近发现</option>
+                    <option value="latest">{resultTab === 'workdir' ? '按修改时间' : '最近发现'}</option>
                     <option value="name">按文件名</option>
                   </select>
                 </div>
@@ -937,31 +1199,126 @@ export default function LabPanels({
                   onChange={event => setFilter(event.target.value)}
                 />
               </label>
-              {results.length > 0 ? (
+
+              {resultTab === 'workdir' ? (
+                workDirLoading && workDirEntries.length === 0 ? (
+                  <p className="lab-empty" role="status">正在读取工作目录文件…</p>
+                ) : workDirError ? (
+                  <div className="lab-panel-empty">
+                    <Folder size={17} strokeWidth={1.6} />
+                    <span>{workDirError}</span>
+                  </div>
+                ) : filteredWorkDirEntries.length > 0 ? (
+                  <ul className="lab-result-list" data-testid="results-workdir-list">
+                    {filteredWorkDirEntries.slice(0, resultLimit).map(entry => {
+                      const isDir = entry.kind === 'directory';
+                      const wsQuery = !activeTaskSessionId ? buildLocalWorkspaceQuery(currentWorkDir) : '';
+                      const href = !activeTaskSessionId
+                        ? `/api/local/files/download?path=${encodeURIComponent(entry.path)}${wsQuery}`
+                        : `/api/files/download?path=${encodeURIComponent(entry.path)}&sessionId=${encodeURIComponent(activeTaskSessionId)}`;
+                      return (
+                        <li key={entry.path} className="lab-result-row">
+                          {isDir
+                            ? <Folder size={14} className="lab-result-icon text-amber-400" />
+                            : <FileText size={14} className="lab-result-icon" />}
+                          <button
+                            type="button"
+                            className="lab-result-meta lab-result-clickable"
+                            title={entry.path}
+                            onClick={() => {
+                              if (isDir) {
+                                setManualWorkDir(entry.path);
+                              } else {
+                                setPreviewFeedback('');
+                                setPreview({ file: entry, sessionId: activeTaskSessionId });
+                              }
+                            }}
+                          >
+                            <b>{entry.name}</b>
+                            <small>
+                              {isDir ? '文件夹 · 点击进入' : (formatCompactSize(entry.size) || '文件')}
+                            </small>
+                          </button>
+                          <div className="lab-result-actions">
+                            {isDir ? (
+                              onOpenRemoteFolder && (
+                                <button
+                                  type="button"
+                                  className="lab-icon-button"
+                                  title="在文件存储中打开此文件夹"
+                                  aria-label={`在文件存储中打开 ${entry.name}`}
+                                  onClick={() => onOpenRemoteFolder(entry.path, activeTaskSessionId || 'local')}
+                                >
+                                  <ArrowUpRight size={14} />
+                                </button>
+                              )
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  className="lab-icon-button"
+                                  title="预览文件"
+                                  aria-label={`预览 ${entry.name}`}
+                                  onClick={() => {
+                                    setPreviewFeedback('');
+                                    setPreview({ file: entry, sessionId: activeTaskSessionId });
+                                  }}
+                                >
+                                  <Eye size={14} />
+                                </button>
+                                <a
+                                  className="lab-icon-button"
+                                  href={href}
+                                  download={entry.name}
+                                  title="下载文件"
+                                  aria-label={`下载 ${entry.name}`}
+                                >
+                                  <Download size={14} />
+                                </a>
+                              </>
+                            )}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : (
+                  <div className="lab-panel-empty">
+                    <FolderOpen size={17} strokeWidth={1.6} />
+                    <span>{filter ? '工作目录中没有匹配的文件' : currentWorkDir ? '该目录当前为空' : '开始对话或指定工作目录后，目录文件会显示在这里'}</span>
+                  </div>
+                )
+              ) : results.length > 0 ? (
                 <ul className="lab-result-list">
                   {results.slice(0, resultLimit).map(file => {
                     const available = file.local || Boolean(file.endpoint);
                     const targetSessionId = file.local ? undefined : file.endpoint?.id;
-                    const resolvedRemotePath = !file.local && !file.path.startsWith('/') && file.remoteBases[0]
-                      ? `${file.remoteBases[0].replace(/\/+$/, '')}/${file.path.replace(/^\.\//, '')}`
-                      : file.path;
-                    const folder = resolvedRemotePath.startsWith('/')
-                      ? (resolvedRemotePath.slice(0, resolvedRemotePath.lastIndexOf('/')) || '/')
-                      : undefined;
-                    const wsQuery = file.local ? buildLocalWorkspaceQuery() : '';
+                    const resolvedPath = file.resolvedPath;
+                    const folder = parentDirOf(resolvedPath) || currentWorkDir || undefined;
+                    const wsQuery = file.local ? buildLocalWorkspaceQuery(folder) : '';
                     const href = file.local
-                      ? `/api/local/files/download?path=${encodeURIComponent(file.path)}${wsQuery}`
-                      : `/api/files/download?path=${encodeURIComponent(resolvedRemotePath)}&sessionId=${encodeURIComponent(targetSessionId ?? '')}`;
+                      ? `/api/local/files/download?path=${encodeURIComponent(resolvedPath)}${wsQuery}`
+                      : `/api/files/download?path=${encodeURIComponent(resolvedPath)}&sessionId=${encodeURIComponent(targetSessionId ?? '')}`;
                     return (
                       <li key={file.key} className="lab-result-row">
                         <FileText size={14} className="lab-result-icon" />
-                        <div className="lab-result-meta" title={file.local ? file.path : resolvedRemotePath}>
+                        <button
+                          type="button"
+                          className="lab-result-meta lab-result-clickable"
+                          title={resolvedPath}
+                          disabled={!available || previewBusy}
+                          onClick={() => {
+                            if (available) {
+                              void openPreview(file.path, targetSessionId, file.candidateBases, file.endpoint?.home);
+                            }
+                          }}
+                        >
                           <b>{file.name}</b>
                           <small>
                             {file.local ? '本地' : file.endpoint?.label || '来源集群未连接'}
                             {scope === 'project' && ` · ${file.taskTitle}`}
                           </small>
-                        </div>
+                        </button>
                         {available && (
                           <div className="lab-result-actions">
                             <button
@@ -970,17 +1327,17 @@ export default function LabPanels({
                               disabled={previewBusy}
                               title="预览文件"
                               aria-label={`预览 ${file.name}`}
-                              onClick={() => void openPreview(file.path, targetSessionId, file.remoteBases)}
+                              onClick={() => void openPreview(file.path, targetSessionId, file.candidateBases, file.endpoint?.home)}
                             >
                               <Eye size={14} />
                             </button>
-                            {folder && targetSessionId && onOpenRemoteFolder && (
+                            {folder && onOpenRemoteFolder && (
                               <button
                                 type="button"
                                 className="lab-icon-button"
-                                title="打开所在目录"
+                                title={`在文件存储中打开目录：${folder}`}
                                 aria-label={`打开 ${file.name} 所在目录`}
-                                onClick={() => onOpenRemoteFolder(folder, targetSessionId)}
+                                onClick={() => onOpenRemoteFolder(folder, targetSessionId || 'local')}
                               >
                                 <Folder size={14} />
                               </button>
@@ -1006,15 +1363,25 @@ export default function LabPanels({
                   <span>{filter ? '没有匹配的文件' : '对话中引用的结果文件会显示在这里'}</span>
                 </div>
               )}
-              {results.length > resultLimit && (
+              {(resultTab === 'workdir' ? filteredWorkDirEntries.length : results.length) > resultLimit && (
                 <button type="button" className="lab-text-button" onClick={() => setResultLimit(limit => limit + 40)}>
-                  显示更多（剩余 {results.length - resultLimit}）
+                  显示更多（剩余 {(resultTab === 'workdir' ? filteredWorkDirEntries.length : results.length) - resultLimit}）
                 </button>
               )}
               {previewBusy && <p className="lab-empty" role="status">正在读取文件信息…</p>}
               {previewFeedback && <p className="lab-empty" role="alert">{previewFeedback}</p>}
-              <button type="button" className="lab-panel-link" onClick={onFiles}>
-                浏览文件存储
+              <button
+                type="button"
+                className="lab-panel-link"
+                onClick={() => {
+                  if (currentWorkDir && onOpenRemoteFolder) {
+                    onOpenRemoteFolder(currentWorkDir, activeTaskSessionId || 'local');
+                  } else {
+                    onFiles();
+                  }
+                }}
+              >
+                {currentWorkDir ? '在文件存储中打开当前目录' : '浏览文件存储'}
                 <ArrowUpRight size={14} />
               </button>
             </>,

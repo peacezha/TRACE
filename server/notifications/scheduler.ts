@@ -113,13 +113,51 @@ export function parseJobsOutput(scheduler: SchedulerType, raw: string): JobEntry
 
 /** sacct 补查 Slurm 作业最终状态（squeue 中作业一结束即消失，无法区分成功/失败） */
 export function slurmFinalStateCommand(jobId: string): string {
-  // jobId 只可能是数字（来自 squeue %i），无注入风险
-  return `timeout ${REMOTE_FINAL_STATE_TIMEOUT_S} sacct -j ${jobId} --format=State --noheader -X 2>/dev/null | head -1`;
+  const safe = /^[\d._]+$/.test(jobId) ? jobId : '';
+  return safe
+    ? `timeout ${REMOTE_FINAL_STATE_TIMEOUT_S} sacct -j ${safe} --format=State --noheader -X 2>/dev/null | head -1`
+    : 'false';
 }
 
-/** PBS 作业离开 qstat 后补查：-x 含历史，Exit_status=0 判 DONE。 */
-export function pbsFinalStateCommand(jobId: string): string {
+/** Slurm 无 slurmdbd/sacct 时的兜底查询：从 scontrol show job 读取 JobState 或 Invalid job id */
+export function slurmControlStateCommand(jobId: string): string {
   const safe = /^[\d._]+$/.test(jobId) ? jobId : '';
+  return safe
+    ? `timeout ${REMOTE_FINAL_STATE_TIMEOUT_S} scontrol show job ${safe} 2>&1 | grep -oE 'JobState=[A-Z_]+|Invalid job id' | head -1`
+    : 'false';
+}
+
+/** 无调度器 Linux 服务器按 PID 轮询后台 nohup 任务 */
+export function noneJobsByPidsCommand(pids: string[]): string {
+  const safe = pids.map(id => String(id).trim()).filter(id => /^\d+$/.test(id)).slice(0, 100);
+  return safe.length
+    ? `timeout ${REMOTE_POLL_TIMEOUT_S} ps -p ${safe.join(',')} -o pid=,stat=,comm= 2>/dev/null; true`
+    : 'true';
+}
+
+export function parseNoneJobsByPidsOutput(raw: string): JobEntry[] {
+  const jobs: JobEntry[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const m = line.trim().match(/^(\d+)\s+(\S+)\s+(.+)$/);
+    if (!m) continue;
+    const stat = m[2].toUpperCase();
+    // 僵尸进程 (Z) 视为已结束，其余运行/睡眠态均视为 RUN
+    if (stat.startsWith('Z')) continue;
+    jobs.push({
+      jobId: m[1],
+      name: m[3].trim(),
+      status: 'RUN',
+      cores: 1,
+      queue: 'nohup',
+      runtime: '',
+    });
+  }
+  return jobs;
+}
+
+/** PBS 作业离开 qstat 后补查：-x 含历史，Exit_status=0 判 DONE（兼容 12345.pbs-master 格式）。 */
+export function pbsFinalStateCommand(jobId: string): string {
+  const safe = /^[A-Za-z0-9._-]+$/.test(jobId) ? jobId : '';
   return safe
     ? `timeout ${REMOTE_FINAL_STATE_TIMEOUT_S} qstat -x -f ${safe} 2>/dev/null | grep -E 'job_state|Exit_status' | tr '\\n' ' '`
     : 'false';

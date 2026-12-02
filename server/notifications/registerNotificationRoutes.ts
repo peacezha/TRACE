@@ -126,11 +126,36 @@ function sendError(res: Response, status: number, message: string): void {
 
 const CHANNELS = ['serverchan', 'pushplus', 'wecom', 'feishu', 'email'];
 
+export interface MonitoredJobBindingView {
+  jobId: string;
+  sessionId: string;
+  host?: string;
+  username?: string;
+  conversationId?: string;
+  conversationKey?: string;
+  engine: 'legacy' | 'dsh' | 'workflow';
+  submittedAt: number;
+  resumeCount: number;
+  workflowId?: string;
+  runId?: string;
+  runDir?: string;
+  state: 'watching' | 'resuming' | 'resumed' | 'error';
+  detail?: string;
+}
+
+export interface JobBindingRouteDeps {
+  listMonitoredJobs: (sessionId?: string) => MonitoredJobBindingView[];
+  cancelBinding: (sessionId: string, jobId: string) => boolean;
+  checkNow: (sessionId: string) => Promise<boolean>;
+  resumeNow: (sessionId: string, jobId: string) => Promise<{ ok: boolean; message: string }>;
+}
+
 export function registerNotificationRoutes(
   app: Express,
   resolveSession: ResolveSession,
   listSessions?: ListClusterSessions,
   onSchedulerChange?: (sessionId: string, scheduler: SchedulerType) => void,
+  bindingDeps?: JobBindingRouteDeps,
 ): void {
   const withSession = (req: any, res: Response): NotifyRouteSession | undefined => {
     const sessionId = resolveRequestSessionId({
@@ -318,5 +343,67 @@ export function registerNotificationRoutes(
     } catch (err: any) {
       sendError(res, 500, err.message || String(err));
     }
+  });
+
+  // ── 作业自动监控与完成后自动续跑绑定接口 ────────────────────────────
+  app.get('/api/jobs/bindings', (req, res) => {
+    if (!bindingDeps) {
+      res.json({ success: true, bindings: [] });
+      return;
+    }
+    const all = req.query.all === '1' || req.query.all === 'true';
+    const sessionId = all
+      ? undefined
+      : resolveRequestSessionId({
+          cookie: (req.session as any)?.sshSessionId,
+          header: req.get('X-SSH-Session-Id'),
+          auth: undefined,
+        }, id => Boolean(resolveSession(id)));
+    res.json({
+      success: true,
+      bindings: bindingDeps.listMonitoredJobs(sessionId),
+      updatedAt: Date.now(),
+    });
+  });
+
+  app.delete('/api/jobs/bindings/:jobId', (req, res) => {
+    if (!bindingDeps) { sendError(res, 404, '监控绑定服务未启用'); return; }
+    const sessionId = resolveRequestSessionId({
+      cookie: (req.session as any)?.sshSessionId,
+      header: req.get('X-SSH-Session-Id'),
+      auth: undefined,
+    }, id => Boolean(resolveSession(id)));
+    if (!sessionId) { sendError(res, 401, '需要活跃的 SSH 会话'); return; }
+    const jobId = String(req.params.jobId || '').trim();
+    if (!jobId) { sendError(res, 400, '缺少作业号'); return; }
+    const removed = bindingDeps.cancelBinding(sessionId, jobId);
+    res.json({ success: true, removed });
+  });
+
+  app.post('/api/jobs/check-now', async (req, res) => {
+    if (!bindingDeps) { sendError(res, 404, '监控服务未启用'); return; }
+    const sessionId = resolveRequestSessionId({
+      cookie: (req.session as any)?.sshSessionId,
+      header: req.get('X-SSH-Session-Id'),
+      auth: undefined,
+    }, id => Boolean(resolveSession(id)));
+    if (!sessionId) { sendError(res, 401, '需要活跃的 SSH 会话'); return; }
+    const checked = await bindingDeps.checkNow(sessionId);
+    res.json({ success: true, checked });
+  });
+
+  app.post('/api/jobs/bindings/:jobId/resume', async (req, res) => {
+    if (!bindingDeps) { sendError(res, 404, '自动续跑服务未启用'); return; }
+    const sessionId = resolveRequestSessionId({
+      cookie: (req.session as any)?.sshSessionId,
+      header: req.get('X-SSH-Session-Id'),
+      auth: undefined,
+    }, id => Boolean(resolveSession(id)));
+    if (!sessionId) { sendError(res, 401, '需要活跃的 SSH 会话'); return; }
+    const jobId = String(req.params.jobId || '').trim();
+    if (!jobId) { sendError(res, 400, '缺少作业号'); return; }
+    const result = await bindingDeps.resumeNow(sessionId, jobId);
+    if (result.ok) res.json({ success: true, message: result.message });
+    else sendError(res, 400, result.message);
   });
 }

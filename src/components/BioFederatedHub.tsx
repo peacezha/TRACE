@@ -17,6 +17,7 @@ import {
   FlaskConical,
   GitBranch,
   Globe,
+  Image as ImageIcon,
   LayoutGrid,
   Leaf,
   Loader2,
@@ -30,6 +31,11 @@ import {
   XCircle,
 } from 'lucide-react';
 import DataResultVisualizer from './DataResultVisualizer';
+import BioVisualGallery, {
+  type FederatedAnalytics,
+  type FederatedPortalWindow,
+  type FederatedVisualAsset,
+} from './BioVisualGallery';
 
 export type FederatedToolId =
   | 'all'
@@ -139,6 +145,9 @@ interface FederatedHit {
   tags: string[];
   score?: number;
   scoreLabel?: string;
+  thumbnailUrl?: string;
+  interactiveUrl?: string;
+  interactiveLabel?: string;
   raw?: unknown;
 }
 
@@ -164,7 +173,56 @@ interface FederatedSearchResult {
     species: Array<{ key: string; count: number }>;
   };
   hits: FederatedHit[];
+  visualGallery?: FederatedVisualAsset[];
+  portalLinks?: FederatedPortalWindow[];
+  analytics?: FederatedAnalytics;
 }
+
+interface VisualShowcasePreset {
+  query: string;
+  tool: FederatedToolId;
+  badge: string;
+  title: string;
+  desc: string;
+}
+
+const VISUAL_SHOWCASE_PRESETS: VisualShowcasePreset[] = [
+  {
+    query: 'TP53',
+    tool: 'all',
+    badge: '3D + PPI + 文献',
+    title: 'TP53 抑癌基因全景',
+    desc: 'PDB 3D 结构、STRING 互作网络、AlphaFold PAE 与高引文献时间轴',
+  },
+  {
+    query: '4HHB',
+    tool: 'protein',
+    badge: 'RCSB 3D',
+    title: '4HHB 血红蛋白晶体',
+    desc: '生物组装体渲染图 + 一键侧边打开 Mol* 交互 3D 视窗',
+  },
+  {
+    query: 'apoptosis',
+    tool: 'pathway',
+    badge: 'KEGG + Reactome',
+    title: '细胞凋亡信号通路',
+    desc: '自动抓取 KEGG 通路图谱与 Reactome 级联流程图',
+  },
+  {
+    query: 'aspirin',
+    tool: 'compound',
+    badge: '2D 结构 + 化学空间',
+    title: '阿司匹林分子图谱',
+    desc: 'PubChem / ChEMBL 2D 结构 + Lipinski MW-LogP 成药性散点图',
+  },
+  {
+    query: 'Lr34',
+    tool: 'plant_microbe',
+    badge: '植物与作物',
+    title: '小麦抗锈基因 Lr34',
+    desc: '聚合 askWheat、Gramene 与 Plant Reactome 跨库记录',
+  },
+];
 
 const DATA_TYPE_COLORS: Record<string, string> = {
   '基因': 'bio-pill-emerald',
@@ -215,8 +273,9 @@ export default function BioFederatedHub({
   const [selectedTypes, setSelectedTypes] = useState<string[]>([]);
   const [selectedSpecies, setSelectedSpecies] = useState<string[]>([]);
   const [expandedHitIds, setExpandedHitIds] = useState<Record<string, boolean>>({});
+  const [failedThumbIds, setFailedThumbIds] = useState<Record<string, boolean>>({});
   const [showBatchVisualizer, setShowBatchVisualizer] = useState(false);
-  const [hitViewMode, setHitViewMode] = useState<'cards' | 'table'>('cards');
+  const [hitViewMode, setHitViewMode] = useState<'cards' | 'gallery' | 'table'>('cards');
 
   const currentToolMeta = useMemo(
     () => BIO_FUNCTION_TOOLS.find(t => t.id === activeTool) ?? BIO_FUNCTION_TOOLS[0],
@@ -232,6 +291,7 @@ export default function BioFederatedHub({
     setSelectedTypes([]);
     setSelectedSpecies([]);
     setExpandedHitIds({});
+    setFailedThumbIds({});
     setShowBatchVisualizer(false);
     try {
       const res = await fetch('/api/webapis/federated', {
@@ -417,6 +477,42 @@ export default function BioFederatedHub({
         </div>
       )}
 
+      {/* Curated Visual Workbench Showcase Strip (shown before search) */}
+      {!result && !searching && (
+        <div className="rounded-xl border border-scholar-700/65 bg-scholar-900/45 p-3" data-testid="bio-visual-showcase">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <span className="flex items-center gap-1.5 text-[11px] font-semibold text-scholar-100">
+              <ImageIcon className="h-3.5 w-3.5 text-accent" /> 科学图谱与多库可视化速览
+            </span>
+            <span className="text-[10px] text-scholar-400">
+              实时拉取 RCSB 3D、STRING 互作网、KEGG / Reactome 通路图、PubChem / ChEMBL 分子结构与 AlphaFold PAE
+            </span>
+          </div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
+            {VISUAL_SHOWCASE_PRESETS.map(preset => (
+              <button
+                key={preset.query}
+                type="button"
+                onClick={() => {
+                  setActiveTool(preset.tool);
+                  setQuery(preset.query);
+                  void runSearch(preset.query, preset.tool);
+                }}
+                className="group flex flex-col items-start gap-1 rounded-lg border border-scholar-700/75 bg-scholar-950/60 p-2.5 text-left transition-all hover:border-accent/55 hover:bg-accent/10"
+              >
+                <span className="rounded-full border bio-pill-sky px-2 py-0.5 text-[9px] font-medium">
+                  {preset.badge}
+                </span>
+                <div className="text-xs font-semibold text-scholar-50 group-hover:text-accent">
+                  {preset.title}
+                </div>
+                <p className="line-clamp-2 text-[10px] leading-4 text-scholar-400">{preset.desc}</p>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Live Federated Visual Results */}
       {result && (
         <div className="flex flex-col gap-3 border-t border-scholar-700/70 pt-3.5" data-testid="federated-results">
@@ -441,6 +537,18 @@ export default function BioFederatedHub({
                       }`}
                     >
                       <LayoutGrid className="h-3 w-3" /> 卡片
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setHitViewMode('gallery')}
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
+                        hitViewMode === 'gallery' ? 'bg-accent/20 text-scholar-50 font-medium' : 'text-scholar-400 hover:text-scholar-200'
+                      }`}
+                    >
+                      <ImageIcon className="h-3 w-3" /> 图谱视窗
+                      {(result.visualGallery?.length || 0) > 0 && (
+                        <span className="font-mono text-[10px] opacity-80">({result.visualGallery!.length})</span>
+                      )}
                     </button>
                     <button
                       type="button"
@@ -543,6 +651,17 @@ export default function BioFederatedHub({
             </div>
           </div>
 
+          {/* Scientific Image Gallery, Interactive Portal Windows & Multi-Chart Analytics */}
+          <BioVisualGallery
+            query={result.query}
+            visualGallery={result.visualGallery}
+            portalLinks={result.portalLinks}
+            analytics={result.analytics}
+            onOpenWebPanel={onOpenWebPanel}
+            onAskAi={onAskAi}
+            expanded={hitViewMode === 'gallery'}
+          />
+
           {/* Optional Batch DataResultVisualizer */}
           {showBatchVisualizer && (
             <DataResultVisualizer
@@ -567,7 +686,8 @@ export default function BioFederatedHub({
             />
           )}
 
-          {/* AskWheat 2-Column Facets + Hit Stream */}
+          {/* 2-Column Facets + Hit Stream (hidden in pure gallery-focus mode when visual assets exist) */}
+          {(hitViewMode !== 'gallery' || !(result.visualGallery?.length || result.portalLinks?.length)) && (
           <div className="grid gap-4 md:grid-cols-[210px_minmax(0,1fr)]">
             {/* Left Facets Sidebar */}
             <aside className="flex flex-col gap-3 rounded-xl border border-scholar-700/70 bg-scholar-900/50 p-3 text-xs">
@@ -721,56 +841,77 @@ export default function BioFederatedHub({
                       key={hit.id}
                       className="rounded-xl border border-scholar-700/75 bg-scholar-900/65 p-3 transition-colors hover:border-accent/40"
                     >
-                      <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
                         <div className="min-w-0 flex-1">
-                          {hit.url ? (
-                            <button
-                              type="button"
-                              onClick={() => openUrl(hit.url!, hit.title)}
-                              className="inline-flex items-center gap-1 text-left text-xs font-semibold text-accent hover:underline"
-                            >
-                              <span className="break-words">{highlightMatch(hit.title, result.query)}</span>
-                              <ExternalLink className="h-3 w-3 shrink-0" />
-                            </button>
-                          ) : (
-                            <div className="text-xs font-semibold text-scholar-50">
-                              {highlightMatch(hit.title, result.query)}
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              {hit.url ? (
+                                <button
+                                  type="button"
+                                  onClick={() => openUrl(hit.url!, hit.title)}
+                                  className="inline-flex items-center gap-1 text-left text-xs font-semibold text-accent hover:underline"
+                                >
+                                  <span className="break-words">{highlightMatch(hit.title, result.query)}</span>
+                                  <ExternalLink className="h-3 w-3 shrink-0" />
+                                </button>
+                              ) : (
+                                <div className="text-xs font-semibold text-scholar-50">
+                                  {highlightMatch(hit.title, result.query)}
+                                </div>
+                              )}
+                              {hit.subtitle && (
+                                <div className="mt-0.5 font-mono text-[10px] text-scholar-400">{hit.subtitle}</div>
+                              )}
                             </div>
-                          )}
-                          {hit.subtitle && (
-                            <div className="mt-0.5 font-mono text-[10px] text-scholar-400">{hit.subtitle}</div>
-                          )}
+
+                            {hit.score !== undefined && (
+                              <span className="shrink-0 rounded-md border border-accent/35 bg-accent/10 px-2 py-0.5 font-mono text-[10px] text-accent">
+                                {hit.scoreLabel ? `${hit.scoreLabel}: ` : ''}{hit.score}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                            <span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${typeStyle}`}>
+                              {hit.dataType}
+                            </span>
+                            <span className="rounded-full border border-scholar-700 bg-scholar-800/80 px-2 py-0.5 text-[10px] text-scholar-200">
+                              {hit.sourceName}
+                            </span>
+                            {hit.species && (
+                              <span className="rounded-full border border-scholar-700/70 bg-scholar-950/60 px-2 py-0.5 text-[10px] italic text-scholar-300">
+                                {hit.species}
+                              </span>
+                            )}
+                            {hit.tags.slice(0, 3).map(tag => (
+                              <span key={tag} className="rounded bg-scholar-800/60 px-1.5 py-0.5 font-mono text-[10px] text-scholar-400">
+                                {tag}
+                              </span>
+                            ))}
+                          </div>
+
+                          <p className="mt-1.5 text-xs leading-5 text-scholar-300">
+                            {highlightMatch(hit.description, result.query)}
+                          </p>
                         </div>
 
-                        {hit.score !== undefined && (
-                          <span className="shrink-0 rounded-md border border-accent/35 bg-accent/10 px-2 py-0.5 font-mono text-[10px] text-accent">
-                            {hit.scoreLabel ? `${hit.scoreLabel}: ` : ''}{hit.score}
-                          </span>
+                        {hit.thumbnailUrl && !failedThumbIds[hit.id] && (
+                          <button
+                            type="button"
+                            onClick={() => openUrl(hit.interactiveUrl || hit.url || hit.thumbnailUrl!, hit.title)}
+                            title={hit.interactiveLabel || '查看科学图像与交互视窗'}
+                            className="shrink-0 overflow-hidden rounded-lg border border-scholar-700/75 bg-white p-1 transition-transform hover:scale-[1.03]"
+                          >
+                            <img
+                              src={hit.thumbnailUrl}
+                              alt={hit.title}
+                              loading="lazy"
+                              onError={() => setFailedThumbIds(prev => ({ ...prev, [hit.id]: true }))}
+                              className="h-20 w-24 object-contain"
+                            />
+                          </button>
                         )}
                       </div>
-
-                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                        <span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${typeStyle}`}>
-                          {hit.dataType}
-                        </span>
-                        <span className="rounded-full border border-scholar-700 bg-scholar-800/80 px-2 py-0.5 text-[10px] text-scholar-200">
-                          {hit.sourceName}
-                        </span>
-                        {hit.species && (
-                          <span className="rounded-full border border-scholar-700/70 bg-scholar-950/60 px-2 py-0.5 text-[10px] italic text-scholar-300">
-                            {hit.species}
-                          </span>
-                        )}
-                        {hit.tags.slice(0, 3).map(tag => (
-                          <span key={tag} className="rounded bg-scholar-800/60 px-1.5 py-0.5 font-mono text-[10px] text-scholar-400">
-                            {tag}
-                          </span>
-                        ))}
-                      </div>
-
-                      <p className="mt-1.5 text-xs leading-5 text-scholar-300">
-                        {highlightMatch(hit.description, result.query)}
-                      </p>
 
                       <div className="mt-2 flex flex-wrap items-center gap-3 border-t border-scholar-800/70 pt-1.5 text-[11px]">
                         {hit.raw !== undefined && (
@@ -781,6 +922,15 @@ export default function BioFederatedHub({
                           >
                             {isExpanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
                             {isExpanded ? '收起可视化详情' : '可视化详情'}
+                          </button>
+                        )}
+                        {hit.interactiveUrl && (
+                          <button
+                            type="button"
+                            onClick={() => openUrl(hit.interactiveUrl!, hit.title)}
+                            className="inline-flex items-center gap-1 font-medium text-emerald-400 hover:underline"
+                          >
+                            <Sparkles className="h-3 w-3" /> {hit.interactiveLabel || '交互视窗'}
                           </button>
                         )}
                         {hit.url && (
@@ -825,6 +975,7 @@ export default function BioFederatedHub({
               )}
             </div>
           </div>
+          )}
         </div>
       )}
     </section>

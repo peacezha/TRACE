@@ -2135,6 +2135,9 @@ describe('local mode (no cluster session)', () => {
       'ask_user',
       'call_mcp_tool',
       'call_web_api',
+      'edit_local_file',
+      'get_workflow',
+      'github_mirror_scout',
       'list_local_files',
       'read_local_file',
       'read_skill',
@@ -2142,6 +2145,7 @@ describe('local mode (no cluster session)', () => {
       'reset_plan',
       'run_local_command',
       'save_skill',
+      'search_local_files',
       'search_mcp_tools',
       'search_public_resources',
       'search_skills',
@@ -2149,6 +2153,7 @@ describe('local mode (no cluster session)', () => {
       'search_web_apis',
       'set_plan',
       'update_plan_step',
+      'wheatomics_query',
       'write_local_file',
     ]);
     // 集群工具一律不可用
@@ -2569,15 +2574,20 @@ describe('steering injection', () => {
 
     mockStreamText.mockImplementation((options: any) => ({
       fullStream: (async function* () {
-        expect(options.prepareStep).toBeUndefined();
+        const step = options.prepareStep
+          ? await options.prepareStep({ messages: [], stepNumber: 0, steps: [], model: undefined, experimental_context: undefined })
+          : undefined;
+        expect(step).toBeUndefined();
         yield { type: 'text-delta', text: '无插话通道' };
       })(),
     }));
+    const onErr = vi.fn();
     await runAgent(
       baseCtx() as any,
-      { onText: vi.fn(), onReason: vi.fn(), onToolCall: vi.fn(), onToolResult: vi.fn(), onStep: vi.fn(), onAsk: vi.fn(), onDone: vi.fn(), onErr: vi.fn(), sig: () => undefined } as any,
+      { onText: vi.fn(), onReason: vi.fn(), onToolCall: vi.fn(), onToolResult: vi.fn(), onStep: vi.fn(), onAsk: vi.fn(), onDone: vi.fn(), onErr, sig: () => undefined } as any,
       [{ role: 'user', content: 'x' }],
     );
+    expect(onErr).not.toHaveBeenCalled();
   });
 });
 

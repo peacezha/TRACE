@@ -236,6 +236,34 @@ export function registerLocalFileRoutes(app: Express, options: LocalFileRouteOpt
     }
   });
 
+  app.get('/api/local/files/list', (req, res) => {
+    try {
+      const input = requiredPath(req.query.path);
+      const roots = allowedRoots(dataRoot, req.query.workspace, req.query.workspaces);
+      const dirPath = resolveLocalChatFilePath(input, roots);
+      const stat = fs.statSync(dirPath);
+      if (!stat.isDirectory()) throw new HttpLocalFileError(400, 'LOCAL_FILE_NOT_DIRECTORY', 'path is not a directory');
+      const dirents = fs.readdirSync(dirPath, { withFileTypes: true });
+      const entries: Array<{ name: string; path: string; kind: 'file' | 'directory' | 'symlink'; size: number; modifiedAt: number }> = [];
+      for (const dirent of dirents.slice(0, 400)) {
+        const full = path.join(dirPath, dirent.name);
+        try {
+          const s = fs.statSync(full);
+          entries.push({
+            name: dirent.name,
+            path: full,
+            kind: dirent.isDirectory() ? 'directory' : dirent.isSymbolicLink() ? 'symlink' : 'file',
+            size: s.size,
+            modifiedAt: s.mtimeMs,
+          });
+        } catch { /* skip unreadable entry */ }
+      }
+      res.json({ path: dirPath, entries });
+    } catch (error) {
+      sendRouteError(res, error);
+    }
+  });
+
   app.get('/api/local/files/download', async (req, res) => {
     try {
       const input = requiredPath(req.query.path);

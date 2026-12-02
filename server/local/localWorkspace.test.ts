@@ -7,11 +7,13 @@ import {
   LOCAL_LIST_MAX_ENTRIES,
   LOCAL_WORKSPACE_NOT_SET_MESSAGE,
   LocalWorkspaceError,
+  editLocalWorkspaceFile,
   listLocalWorkspaceFiles,
   readLocalWorkspaceFile,
   resolveWorkspaceEntry,
   resolveWorkspaceRoot,
   runLocalWorkspaceCommand,
+  searchLocalWorkspaceFiles,
   writeLocalWorkspaceFile,
 } from './localWorkspace';
 
@@ -262,5 +264,44 @@ describe('runLocalWorkspaceCommand', () => {
 
   it('exposes the command timeout constant used by the agent tool description', () => {
     expect(LOCAL_COMMAND_TIMEOUT_MS).toBe(120_000);
+  });
+});
+
+describe('editLocalWorkspaceFile', () => {
+  it('replaces a unique match cleanly and rejects ambiguous matches without replaceAll', () => {
+    writeLocalWorkspaceFile(workspace, 'script.py', 'alpha = 1\nbeta = 2\nalpha = 1\n');
+    expect(() => editLocalWorkspaceFile(workspace, 'script.py', 'alpha = 1', 'alpha = 9'))
+      .toThrowError(expect.objectContaining({ failure: 'ambiguous' }));
+
+    const single = editLocalWorkspaceFile(workspace, 'script.py', 'beta = 2', 'beta = 42');
+    expect(single.replacements).toBe(1);
+    expect(fs.readFileSync(path.join(workspace, 'script.py'), 'utf8')).toContain('beta = 42');
+
+    const all = editLocalWorkspaceFile(workspace, 'script.py', 'alpha = 1', 'alpha = 9', { replaceAll: true });
+    expect(all.replacements).toBe(2);
+    expect(fs.readFileSync(path.join(workspace, 'script.py'), 'utf8')).toBe('alpha = 9\nbeta = 42\nalpha = 9\n');
+  });
+
+  it('rejects edits outside workspace or when oldString is absent', () => {
+    writeLocalWorkspaceFile(workspace, 'only.txt', 'hello world');
+    expect(() => editLocalWorkspaceFile(workspace, 'only.txt', 'missing', 'new'))
+      .toThrowError(expect.objectContaining({ failure: 'notfound' }));
+    expect(() => editLocalWorkspaceFile(workspace, '../outside.txt', 'a', 'b'))
+      .toThrowError(expect.objectContaining({ failure: 'outside' }));
+  });
+});
+
+describe('searchLocalWorkspaceFiles', () => {
+  it('searches by filename pattern and by text query while skipping node_modules', () => {
+    writeLocalWorkspaceFile(workspace, 'src/gene.py', 'GENE = "TraesCS3D02G123400"\nprint(GENE)\n');
+    writeLocalWorkspaceFile(workspace, 'docs/readme.md', 'wheat gene annotation\n');
+    writeLocalWorkspaceFile(workspace, 'node_modules/pkg/index.js', 'TraesCS3D02G123400\n');
+
+    const byName = searchLocalWorkspaceFiles(workspace, { pattern: '*.py' });
+    expect(byName.hits.map(h => h.path)).toEqual(['src/gene.py']);
+
+    const byText = searchLocalWorkspaceFiles(workspace, { text: 'TraesCS3D02G123400' });
+    expect(byText.hits).toHaveLength(1);
+    expect(byText.hits[0]).toMatchObject({ path: 'src/gene.py', line: 1 });
   });
 });

@@ -16,15 +16,20 @@ vi.mock('./api', () => ({
   walkRemote: vi.fn(), preflightRemoteCopy: vi.fn(),
 }));
 vi.mock('./FileTransferDrawer', () => ({ default: ({ children }: { children: React.ReactNode }) => <div>{children}</div> }));
-type PaneProps = { onNavigate: (path: string, entries: FileEntry[]) => void };
-vi.mock('./LocalFilePane', () => ({ default: ({ onNavigate }: PaneProps) => <div data-testid="local-file-pane">
+type PaneProps = {
+  paneState?: { path: string };
+  refreshToken?: number;
+  sessionId?: string;
+  onNavigate: (path: string, entries: FileEntry[]) => void;
+};
+vi.mock('./LocalFilePane', () => ({ default: ({ paneState, refreshToken, onNavigate }: PaneProps) => <div data-testid="local-file-pane" data-pane-path={paneState?.path ?? ''} data-refresh-token={String(refreshToken ?? 0)}>
   <button onClick={() => onNavigate('C:\\lab', [
     createFileEntry({ name: 'report.tsv', path: 'C:\\lab\\report.tsv' }),
     createFileEntry({ name: 'existing.tsv', path: 'C:\\lab\\existing.tsv' }),
     createFileEntry({ name: 'draft.tsv', path: 'C:\\lab\\draft.tsv' }),
   ])}>打开本地测试目录</button>
 </div> }));
-vi.mock('./RemoteFilePane', () => ({ default: ({ onNavigate }: PaneProps) => <div data-testid="remote-file-pane">
+vi.mock('./RemoteFilePane', () => ({ default: ({ sessionId, paneState, refreshToken, onNavigate }: PaneProps) => <div data-testid="remote-file-pane" data-session-id={sessionId ?? ''} data-pane-path={paneState?.path ?? ''} data-refresh-token={String(refreshToken ?? 0)}>
   <button onClick={() => onNavigate('/home/u/results', [
     createFileEntry({ name: 'existing.tsv', path: '/home/u/results/existing.tsv' }),
   ])}>打开集群测试目录</button>
@@ -202,5 +207,35 @@ describe('FileTransferWorkspace UX', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('openLocation 精准跳转远端目录（含 ~/ 展开与切集群）和本地目录，不被端切换竞态覆盖', () => {
+    const endpoints = [
+      { id: 'local', label: '本地' },
+      { id: 's1', label: '集群A', home: '/home/alice' },
+      { id: 's2', label: '集群B', home: '/public1/home/bob' },
+    ];
+    const { rerender } = render(
+      <FileTransferWorkspace
+        {...workspaceProps()}
+        endpoints={endpoints}
+        openLocation={{ sessionId: 's2', path: '~/projects/wheat/run09', requestId: 1 }}
+      />,
+    );
+
+    const remotePane = screen.getByTestId('remote-file-pane');
+    expect(remotePane).toHaveAttribute('data-session-id', 's2');
+    expect(remotePane).toHaveAttribute('data-pane-path', '/public1/home/bob/projects/wheat/run09');
+
+    // 再发一次跳转到本地目录
+    rerender(
+      <FileTransferWorkspace
+        {...workspaceProps()}
+        endpoints={endpoints}
+        openLocation={{ sessionId: 'local', path: 'E:\\bio\\outputs', requestId: 2 }}
+      />,
+    );
+    const localPane = screen.getByTestId('local-file-pane');
+    expect(localPane).toHaveAttribute('data-pane-path', 'E:\\bio\\outputs');
   });
 });

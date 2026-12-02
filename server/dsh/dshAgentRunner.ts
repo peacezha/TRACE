@@ -46,6 +46,10 @@ export interface DshAgentOptions {
   locale: 'zh-CN' | 'en-US';
   /** 本次 agent 请求对应的集群 SSH 会话（桥路由靠它定位目标连接） */
   sshSessionId?: string;
+  /** 集群连接标识（user@host:port），用于重连后自动恢复作业绑定 */
+  connectionKey?: string;
+  /** 当前本地 TRACE 服务地址（供 DSH 插件调用本地 /api/*） */
+  traceBaseUrl?: string;
   /** 用户选择的本地工作区（dsh 会话 cwd；不同目录映射不同 dsh 会话） */
   workspace?: string;
   /** 当前激活的 TRACE 对话 id（作业唤醒时回写续跑内容用；可能未保存过） */
@@ -154,6 +158,7 @@ export async function runDshAgent(opts: DshAgentOptions): Promise<DshAgentOutcom
     extraEnv,
     provider: 'deepseek-official',
     model: opts.profile.model,
+    traceBaseUrl: opts.traceBaseUrl,
   });
   if (!sidecar.ok) {
     // sidecar 不可用：不发 error 事件，由调用方无缝回退 legacy 引擎重跑本轮。
@@ -178,8 +183,12 @@ export async function runDshAgent(opts: DshAgentOptions): Promise<DshAgentOutcom
     const sessionMap = readSessionMap(mapFile);
     const mappedSessionId = sessionMap[mapKey];
     let sessionId = mappedSessionId;
+    let isFreshSession = false;
     if (sessionId && !(await resumeMappedSession(client, sessionId))) sessionId = undefined;
-    if (!sessionId) sessionId = newSessionId();
+    if (!sessionId) {
+      sessionId = newSessionId();
+      isFreshSession = true;
+    }
 
     // 会话目录对齐到当前工作区（未知 sessionId 会被该调用创建；恢复的旧会话
     // 沿用存储目录时，这里把有效目录切回用户本轮选择的工作区）。
@@ -197,6 +206,7 @@ export async function runDshAgent(opts: DshAgentOptions): Promise<DshAgentOutcom
     bindDshSession({
       dshSessionId: sessionId,
       sshSessionId: opts.sshSessionId,
+      connectionKey: opts.connectionKey,
       workspaceRoot: sessionCwd,
       conversationKey: opts.conversationKey,
       confirmationPolicy: opts.confirmationPolicy || 'dangerous',
@@ -220,6 +230,19 @@ export async function runDshAgent(opts: DshAgentOptions): Promise<DshAgentOutcom
     const finalInstruction = zh
       ? '最后一条回复必须直接给出简短结果总结：完成了什么、证据是什么、还有什么阻碍。不要把内部推理、中间分析或重复思考当作最终答复。'
       : 'End with a concise result summary: what completed, the evidence and any blocker. Never use internal reasoning, intermediate analysis or repeated thinking as the final answer.';
+    const priorTurnsBlock = (() => {
+      if (!isFreshSession || !Array.isArray(opts.recentMessages) || opts.recentMessages.length <= 1) return '';
+      const prior = opts.recentMessages
+        .slice(0, -1)
+        .filter(m => (m.role === 'user' || m.role === 'assistant') && m.content?.trim())
+        .slice(-8)
+        .map(m => `[${m.role === 'user' ? (zh ? '用户' : 'User') : 'Assistant'}]\n${m.content.trim().slice(0, 1200)}`)
+        .join('\n\n');
+      if (!prior) return '';
+      return zh
+        ? `\n\n以下是切换到 DSH 引擎之前的近期对话上下文（请无缝衔接）：\n${prior}`
+        : `\n\nRecent conversation context prior to switching to DSH (continue seamlessly):\n${prior}`;
+    })();
     const text = languageInstruction
       + '\n' + finalInstruction
       + '\nQUESTION POLICY: For one or more decisions needed from the user, call ask_user_question with all independent questions together in one request. Give each question a concise header and concrete options with short descriptions. Where there is a justified recommendation for a single-choice decision, put it first, mark its label as 推荐 (or Recommended in English), and explain why in its description. Reuse answers already given. Explain user follow-up questions before requesting a decision. Before asking, present a short public diagnosis with verified evidence, completed actions, remaining blocker and recommended next action, never private reasoning. Use concrete options naming the action and its effect, with a description of each option. Do not replace an explanation or repair plan with a question. Never repeat a question already answered unless a materially new input is missing. A request to explain is not authorization; approvals remain separate. After a valid answer, continue the existing safe task rather than asking the same permission again.'
@@ -232,6 +255,7 @@ export async function runDshAgent(opts: DshAgentOptions): Promise<DshAgentOutcom
       + `\n${zh ? '审批结果必须精确区分用户主动拒绝、策略自动拦截、超时、取消和通道故障，禁止猜测用户犹豫或点了拒绝。只在收到执行结果并核验状态后说操作已完成。PEND 是待调度，USUSP/SSUSP/PSUSP 是挂起，不等于 RUN；挂起作业可能保留资源，以调度器实测为准。bjobs 中作业消失/not found 不证明 DONE，需 bhist/bacct 或其他终态证据及产物验收。取消待调度作业不会删除已有结果，也不证明某路线的结果全部放弃；说明实际影响和仍存在的产物。未提交执行的命令应称“已尝试请求执行，未执行”，不可称“已经执行”。' : 'Distinguish explicit user rejection, policy denial, expiry, cancellation and transport failure; never speculate about user hesitation. Claim an operation completed only after execution evidence and state verification. PEND is pending; USUSP/SSUSP/PSUSP are suspended, not RUN, and may retain allocations. A job disappearing from bjobs or returning not found does not prove DONE: inspect bhist/bacct or equivalent terminal evidence and validate outputs. Cancelling a pending job does not delete existing outputs or prove all results of a route are abandoned. A blocked command was requested, not executed.'}`
       + (opts.routingGuide ? `\n\n${opts.routingGuide}` : '')
       + (opts.summary ? `\n\n${zh ? '对话摘要：' : 'Conversation summary: '}${opts.summary}` : '')
+      + priorTurnsBlock
       + `\n\n${opts.userText}`;
     return await runEventLoop(opts, client, sessionId, zh, text);
   } catch (err) {
@@ -394,6 +418,7 @@ function runEventLoop(opts: DshAgentOptions, client: DshSdkClient, sessionId: st
               initJobAgentBindings(opts.dataRoot);
               const added = addBindings(jobIds, {
                 sshSessionId: opts.sshSessionId || '',
+                connectionKey: opts.connectionKey,
                 conversationKey: opts.conversationKey,
                 dshSessionId: sessionId,
                 engine: 'dsh',

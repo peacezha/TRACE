@@ -33,6 +33,7 @@ describe('langgraphRunner', () => {
   it('正式流程上下文存在时仍可由调用方选择原生引擎（本引擎不处理 workflowRun）', () => {
     const fs = require('node:fs');
     const source = fs.readFileSync(require('node:path').join(__dirname, '..', '..', 'server.ts'), 'utf-8');
-    expect(source).toContain("agentConfig?.engine === 'langgraph' && !workflowRunContext");
+    expect(source).toContain("requestedEngine === 'langgraph'");
+    expect(source).toContain('!workflowRunContext');
   });
 });

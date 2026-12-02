@@ -56,11 +56,13 @@ import { buildMcpPromptSummary, invokeMcpTool, searchEnabledMcpTools } from '../
 import {
   LOCAL_COMMAND_TIMEOUT_MS,
   LocalWorkspaceError,
+  editLocalWorkspaceFile,
   isBlockedLocalCommand,
   listLocalWorkspaceFiles,
   readLocalWorkspaceFile,
   resolveWorkspaceRoot,
   runLocalWorkspaceCommand,
+  searchLocalWorkspaceFiles,
   writeLocalWorkspaceFile,
 } from '../local/localWorkspace';
 import {
@@ -105,7 +107,9 @@ export function buildModel(profile: AIProfile) {
       openai = createOpenAI({ baseURL, apiKey: profile.apiKey });
       providerCache.set(providerKey, openai);
     }
-    const model = openai(profile.model);
+    // 自定义代理通常仅实现 /chat/completions 而非 OpenAI Responses API (/responses)
+    const isCustomOpenAiProxy = Boolean(profile.baseUrl) && !/^https:\/\/api\.openai\.com(?:\/|$)/i.test(baseURL);
+    const model = isCustomOpenAiProxy ? openai.chat(profile.model) : openai(profile.model);
     modelCache.set(cacheKey, model);
     return model;
   }
@@ -269,11 +273,7 @@ const MAX_SAME_COMMAND_REPEATS = 2;
 // repeat work. Eight guarded continuations give a multi-step workflow enough room
 // to finish while still failing closed to waiting_user on runaway loops.
 const MAX_FORMAL_WORKFLOW_CONTINUATIONS = 8;
-// 普通 Agent 对话的自动续跑下调到 2：旧版 8 轮叠加每轮强硬的“立即继续执行”
-// 注入消息，让用户感觉“说了停还在干、不听指挥”。真正的长任务由续跑消息
-// 要求先汇报进展来缓解（用户能看到 AI 在做什么）；无进展循环仍由下方的
-// “连续只读诊断”检测器提前截断。
-const MAX_GENERAL_AGENT_CONTINUATIONS = 2;
+const MAX_GENERAL_AGENT_CONTINUATIONS = 4;
 const MAX_GENERAL_DIAGNOSTIC_ONLY_ROUNDS = 2;
 const WORKFLOW_MAX_MODEL_STEPS_PER_TURN = 200;
 const FORMAL_WORKFLOW_STOP_STATUSES = new Set([
@@ -392,7 +392,9 @@ const ANSWER_SELF_TALK = /趁等待|趁现在|当前未解决|我先|接下来�
 
 export function needsAnswerPolish(text: string): boolean {
   const t = String(text || '').trim();
-  if (t.length < 500) return false;
+  if (t.length < 600) return false;
+  // 已包含代码块或 Markdown 表格的结构化技术回答不做破坏性压缩，防止丢失命令/表格/数值
+  if (/```[\s\S]+?```|\n\|[^\n]+\|\n\|[\s:-]+\|/.test(t)) return false;
   const hits = t.match(ANSWER_SELF_TALK);
   return (hits?.length ?? 0) >= 2;
 }
@@ -409,13 +411,13 @@ export async function polishFinalAnswer(model: unknown, rawText: string, locale:
   if (trimmed.length > 12_000) return trimmed;
   try {
     const system = locale === 'en-US'
-      ? 'You are a technical report editor. Rewrite the following agent work log into the final answer shown to the user. Hard rules: 1) Remove all self-talk and process narration ("I will…", "while waiting…", "let me first…"). 2) Lead with the conclusion: state the result or current status in one direct passage. 3) Preserve every real fact verbatim: job IDs, absolute paths, numbers, ratios, file names. 4) Items needing the user\'s decision go into a separate "Decision needed" section. 5) Clean Markdown (tables/lists when helpful). 6) No longer than 60% of the original. Output ONLY the rewritten answer, no commentary.'
-      : '你是技术汇报编辑。把下面的 AI 工作过程记录改写成给用户看的最终答复。硬性要求：1) 删掉所有自言自语和过程性叙述（"我先…""趁等待…""我会立刻…""两个作业都已交由后台监控"这类）；2) 结论先行，一段话直说结果或现状；3) 真实数据一字不改：作业号、绝对路径、数字、比例、文件名；4) 需要用户拍板的事项单列成"需要你决定"小节；5) 用 Markdown 排版（必要时用表格/列表）；6) 长度不超过原文 60%。只输出改写后的答复本身，不要任何解释。';
+      ? 'You are a technical report editor. Rewrite the following agent work log into the final answer shown to the user. Hard rules: 1) Remove self-talk and process narration ("I will…", "while waiting…", "let me first…"). 2) Lead with the conclusion: state the result or current status directly. 3) Preserve every real fact verbatim: job IDs, absolute paths, commands, numbers, ratios, file names. 4) Items needing the user\'s decision go into a separate "Decision needed" section. 5) Clean Markdown (tables/lists when helpful). Output ONLY the rewritten answer, no commentary.'
+      : '你是技术汇报编辑。把下面的 AI 工作过程记录改写成给用户看的最终答复。硬性要求：1) 删掉自言自语和过程性叙述（"我先…""趁等待…""我会立刻…"这类）；2) 结论先行，直说结果或现状；3) 真实数据一字不改：作业号、绝对路径、命令、数字、比例、文件名；4) 需要用户拍板的事项单列成"需要你决定"小节；5) 用清晰 Markdown 排版（必要时用表格/列表）。只输出改写后的答复本身，不要任何解释。';
     const { text } = await generateText({
       model: model as never,
       system,
       prompt: trimmed.slice(0, 12_000),
-      maxOutputTokens: 2_048,
+      maxOutputTokens: 4_096,
     });
     const polished = String(text || '').trim();
     return polished || trimmed;
@@ -428,6 +430,8 @@ export async function polishFinalAnswer(model: unknown, rawText: string, locale:
 export interface AgentCtx {
   sid: string;
   run: (sid: string, cmd: string, to?: number) => Promise<string>;
+  /** 可选：完整返回 stdout + stderr + exitCode 的集群执行器（不丢弃 exit 0 时的 stderr，如 module av / bwa / samtools）。 */
+  runDetailed?: (sid: string, cmd: string, to?: number) => Promise<{ stdout: string; stderr: string; exitCode: number | null }>;
   /** 当前集群会话的 SFTP 通道（cluster_fs 用）；SFTP 未就绪时应 throw。 */
   getSftp?: () => SFTPWrapper;
   /** 危险命令确认：返回 true 放行，false 拒绝 */
@@ -1073,7 +1077,25 @@ export async function runAgent(
   let consecutiveCommandFailures = 0;
   let lastRunCommand = '';
   let sameRunCommandCount = 0;
+  let currentClusterCwd = formalWorkflow?.runDir || ctx.home || '';
   const successfulMutationCommands = new Set<string>();
+  // 任意脚本/文件被修改后清空已执行命令去重集合，允许迭代式 "修改脚本 -> 重跑 -> 验证" 调试循环
+  const invalidateMutationCacheAfterFileEdit = () => {
+    successfulMutationCommands.clear();
+  };
+  const shellQuoteSingle = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
+  const resolveClusterReadPath = (rawPath: string, home: string): string => {
+    const trimmed = rawPath.trim();
+    const expanded = trimmed === '~'
+      ? home
+      : trimmed.startsWith('~/')
+        ? `${home.replace(/\/+$/, '')}/${trimmed.slice(2)}`
+        : trimmed;
+    if (runtimeConfig.pathPolicy === 'full_access' && expanded.startsWith('/') && !expanded.includes('..') && !/[\0\r\n]/.test(expanded)) {
+      return expanded.replace(/\/{2,}/g, '/');
+    }
+    return assertRemotePathWithinRoot(expanded, home, { allowRoot: true });
+  };
   // 同一轮内幂等工具去重：相同入参的公共数据调用/检索直接复用首次结果，
   // 防止模型重复探测烧 token（真实会话里曾出现同端点同参数连调 3 次）。
   const idempotentToolCache = new Map<string, string>();
@@ -1428,14 +1450,17 @@ export async function runAgent(
         run_command: tool({
           description: formalWorkflow
             ? `Execute one command inside the isolated workflow directory ${formalWorkflow.runDir}. Do not include cd. Broad scans outside the confirmed inputs are rejected.`
-            : 'Execute a single shell command on the HPC cluster and return the output.',
+            : 'Execute a single shell command on the HPC cluster and return real stdout, stderr, and exit code. Pass `cwd` (or start with `cd <dir>`) to run in a specific directory; each call automatically preserves the tracked working directory and initializes `module` when needed.',
           inputSchema: zodSchema(z.object({
             command: z.string().describe('The shell command to execute'),
+            cwd: z.string().optional().describe('Optional working directory on the cluster (defaults to tracked working directory or $HOME).'),
           })),
           execute: async (input) => {
-            const { command } = input;
+            const { command, cwd } = input;
             const risk = classifyCommandRisk(command);
-            cb.onToolCall('run_command', { command, risk, workDir: formalWorkflow?.runDir });
+            const effectiveWorkDir = formalWorkflow?.runDir
+              || (cwd?.trim() ? cwd.trim() : currentClusterCwd);
+            cb.onToolCall('run_command', { command, risk, workDir: effectiveWorkDir || undefined });
 
             if (isCatastrophicCommand(command)) {
               const msg = `Command blocked: machine-level destructive operation is never delegated to AI: ${command}`;
@@ -1469,21 +1494,40 @@ export async function runAgent(
               }
             }
 
-            const mustPlan = !formalWorkflow && (runtimeConfig.planningPolicy === 'always' || risk !== 'read');
+            // 仅在强制先规划模式、大型方案简报模式，或明确变更集群状态（write/job/destructive）时要求 set_plan；
+            // 避免把未列入白名单的只读生信探测命令（如 fastqc --version / samtools flagstat / ls $(pwd)，归类为 unknown）卡死在计划流程里。
+            const mustPlan = !formalWorkflow && (
+              runtimeConfig.planningPolicy === 'always'
+              || requireBrief
+              || risk === 'write'
+              || risk === 'job'
+              || risk === 'destructive'
+            );
             if (mustPlan && !planState.hasPlan()) {
               const msg = `Command blocked: ${risk} operation requires set_plan first. Create a short plan with verification for every step.`;
               cb.onToolResult('run_command', msg);
               return msg;
             }
             if (!formalWorkflow && planState.hasPlan() && risk !== 'read' && !planState.activeStep()) {
-              const msg = 'Command blocked: call update_plan_step and mark the current step as running before changing cluster state.';
-              cb.onToolResult('run_command', msg);
-              return msg;
+              // 计划已批准但模型忘记手动标第一步 running 时，自动推进第一步，不再白白浪费一轮拦截
+              const firstPending = planState.get()?.steps.find(step => step.status === 'pending' || step.status === 'waiting');
+              if (firstPending) {
+                try {
+                  const autoStarted = planState.update(firstPending.id, 'running');
+                  cb.onPlanUpdate?.(autoStarted, firstPending.id);
+                } catch { /* fallback below */ }
+              }
+              if (!planState.activeStep()) {
+                const msg = 'Command blocked: call update_plan_step and mark the current step as running before changing cluster state.';
+                cb.onToolResult('run_command', msg);
+                return msg;
+              }
             }
 
             const normalizedCommand = normalizeCommandForGuard(command);
+            // 同一轮中已成功变更类命令避免重复执行；若中间通过 cluster_fs edit/write 改过文件会自动清空此集合以支持迭代调试。
             if (risk !== 'read' && successfulMutationCommands.has(normalizedCommand)) {
-              const msg = `Command skipped: this state-changing command already succeeded during the current Agent turn. Reuse its recorded evidence, verify the result with a read-only command, then update the plan instead of executing it again: ${command}`;
+              const msg = `Command skipped: this mutation command already succeeded during the current Agent turn. Verify its output or advance to the next step instead of repeating it: ${command}`;
               cb.onToolResult('run_command', msg);
               return msg;
             }
@@ -1528,6 +1572,34 @@ export async function runAgent(
                 return msg;
               }
               executionCommand = decision.command;
+            } else {
+              // 非交互 SSH exec 默认不加载 /etc/profile.d/modules.sh，调用 module 时自动补初始化
+              const needsModuleInit = /\bmodule\s+(?:av|avail|load|list|spider|show|purge|swap|whatis)\b/.test(executionCommand);
+              const modulePrefix = needsModuleInit
+                ? '[ -f /etc/profile.d/modules.sh ] && source /etc/profile.d/modules.sh >/dev/null 2>&1 || [ -f /usr/share/Modules/init/bash ] && source /usr/share/Modules/init/bash >/dev/null 2>&1 || true; '
+                : '';
+              // 跟踪并沿用集群工作目录（若命令本身以 cd 开头则同步更新 currentClusterCwd）
+              const leadingCd = executionCommand.trim().match(/^cd\s+(?:--\s+)?(['"]?)([^'"\s;&|]+)\1(?:\s*(?:&&|;|$))/);
+              if (leadingCd && leadingCd[2]) {
+                const targetDir = leadingCd[2];
+                if (targetDir === '~' && ctx.home) currentClusterCwd = ctx.home;
+                else if (targetDir.startsWith('~/') && ctx.home) currentClusterCwd = `${ctx.home.replace(/\/+$/, '')}/${targetDir.slice(2)}`;
+                else if (targetDir.startsWith('/')) currentClusterCwd = targetDir;
+                else if (currentClusterCwd) currentClusterCwd = `${currentClusterCwd.replace(/\/+$/, '')}/${targetDir}`;
+                executionCommand = `${modulePrefix}${executionCommand}`;
+              } else if (effectiveWorkDir && effectiveWorkDir.startsWith('/')) {
+                if (cwd?.trim()) {
+                  const normCwd = cwd.trim() === '~' && ctx.home
+                    ? ctx.home
+                    : cwd.trim().startsWith('~/') && ctx.home
+                      ? `${ctx.home.replace(/\/+$/, '')}/${cwd.trim().slice(2)}`
+                      : cwd.trim();
+                  if (normCwd.startsWith('/')) currentClusterCwd = normCwd;
+                }
+                executionCommand = `cd ${shellQuoteSingle(currentClusterCwd || effectiveWorkDir)} 2>/dev/null || true; ${modulePrefix}${executionCommand}`;
+              } else if (modulePrefix) {
+                executionCommand = `${modulePrefix}${executionCommand}`;
+              }
             }
 
             if (isJobTerminationCommand(command) || requiresConfirmation(risk, runtimeConfig.confirmationPolicy)) {
@@ -1602,7 +1674,49 @@ export async function runAgent(
               const timeout = /\b(?:bsub|sbatch|qsub|dsub|conda|mamba|pip|wget|curl|bwa\s+index|samtools|tar|gzip)\b/i.test(command)
                 ? 90_000
                 : 45_000;
-              const output = await ctx.run(ctx.sid, executionCommand, timeout);
+              let output = '';
+              let exitCode: number | null = 0;
+              if (ctx.runDetailed) {
+                const detailed = await ctx.runDetailed(ctx.sid, executionCommand, timeout);
+                exitCode = detailed.exitCode;
+                const outPart = detailed.stdout.trimEnd();
+                const errPart = detailed.stderr.trimEnd();
+                if (exitCode === 0) {
+                  // 关键修复：exit 0 时同时保留 stderr（module av / bwa / fastp / samtools / java -version 均写到 stderr）
+                  output = outPart && errPart
+                    ? `${outPart}\n[stderr]\n${errPart}`
+                    : outPart || errPart || '';
+                } else {
+                  const combined = [
+                    `[exitCode=${exitCode ?? 'N/A'}]`,
+                    outPart ? `[stdout]\n${outPart}` : '',
+                    errPart ? `[stderr]\n${errPart}` : '',
+                  ].filter(Boolean).join('\n');
+                  const submission = isSubmissionCommand(command);
+                  if (submission) {
+                    throw new Error(combined);
+                  }
+                  const benignProbeExit = exitCode === 1 && /^\s*(?:grep|egrep|fgrep|zgrep|diff|cmp|test|\[|which|type)\b/.test(command.trim());
+                  if (!benignProbeExit) {
+                    consecutiveCommandFailures += 1;
+                  }
+                  const clippedFail = trunc(combined);
+                  recordToolDigest('run_command', `$ ${command}\n${clippedFail}`);
+                  if (formalWorkflow) {
+                    workflowCommandEvidence.push(`[失败] ${trunc(clippedFail, 2400)}`);
+                  }
+                  if (consecutiveCommandFailures >= MAX_CONSECUTIVE_COMMAND_FAILURES) {
+                    const stopMsg = `${clippedFail}\n\n连续 ${MAX_CONSECUTIVE_COMMAND_FAILURES} 次命令失败，已暂停以防空转。请检查上方真实 stdout/stderr 输出后再继续。`;
+                    cb.onToolResult('run_command', stopMsg);
+                    stopForGuard(stopMsg);
+                    return stopMsg;
+                  }
+                  cb.onToolResult('run_command', clippedFail);
+                  return clippedFail;
+                }
+              } else {
+                output = await ctx.run(ctx.sid, executionCommand, timeout);
+              }
               const truncated = trunc(output);
               recordToolDigest('run_command', `$ ${command}\n${truncated}`);
               if (risk !== 'read') { successfulMutationCommands.add(normalizedCommand); questionGuard.progress(); blockedQuestions = 0; }
@@ -1614,7 +1728,7 @@ export async function runAgent(
               const activeStep = planState.activeStep();
               if (plan && activeStep) cb.onPlanUpdate?.(plan, activeStep.id);
 
-              // 只有命令本身是提交命令（bsub/sbatch/qsub/dsub -s）时，输出里的回执才算新提交；
+              // 只有命令本身是提交命令（bsub/sbatch/qsub/dsub -s/nohup）时，输出里的回执才算新提交；
               // cat 历史 submit 日志/bjobs 查询输出同样含 "Job <id>"，不能触发监控交接
               //（v0.4.31 根因：旧回执误判导致假死与假信息）。
               const submission = isSubmissionCommand(command);
@@ -1900,8 +2014,8 @@ export async function runAgent(
                   data: result.data !== undefined ? result.data : undefined,
                   text: result.text,
                 });
-                const clipped = payload.length > 4000
-                  ? `${payload.slice(0, 4000)}\n...[truncated to 4000 chars; 缩小查询范围或加分页/条数参数重试]`
+                const clipped = payload.length > 12_000
+                  ? `${payload.slice(0, 12_000)}\n...[truncated to 12000 chars; 缩小查询范围或加分页/条数参数重试]`
                   : payload;
                 cb.onToolResult('call_web_api', `已调用 ${result.service}/${result.endpoint}（HTTP ${result.status}）\n${trunc(clipped, 900)}`);
                 recordToolDigest('call_web_api', `${result.service}/${result.endpoint}(${JSON.stringify(input.params || {})}) => ${clipped}`);
@@ -1939,7 +2053,7 @@ export async function runAgent(
                 }
                 const lines = hits.map(({ serverId, serverName, tool: t }) => {
                   const props = (t.inputSchema && typeof t.inputSchema === 'object' && 'properties' in t.inputSchema)
-                    ? (t.inputSchema as { properties?: Record<string, { type?: string; description?: string }> }).properties || {}
+                    ? (t.inputSchema as { properties?: Record<string, { type?: string; description?: string; enum?: unknown[] }> }).properties || {}
                     : {};
                   const reqSet = new Set(
                     Array.isArray((t.inputSchema as { required?: unknown })?.required)
@@ -1947,8 +2061,12 @@ export async function runAgent(
                       : [],
                   );
                   const paramsSummary = Object.entries(props)
-                    .slice(0, 8)
-                    .map(([k, v]) => `${k}${reqSet.has(k) ? '（必填）' : ''}${v?.type ? `:${v.type}` : ''}`)
+                    .slice(0, 14)
+                    .map(([k, v]) => {
+                      const enumHint = Array.isArray(v?.enum) && v.enum.length > 0 ? `[${v.enum.slice(0, 6).join('|')}]` : '';
+                      const descHint = v?.description ? `(${String(v.description).slice(0, 56)})` : '';
+                      return `${k}${reqSet.has(k) ? '（必填）' : ''}${v?.type ? `:${v.type}` : ''}${enumHint}${descHint}`;
+                    })
                     .join('、');
                   return `- **${serverId}/${t.name}** (${serverName}): ${(t.description || '').slice(0, 220)}${paramsSummary ? `\n  参数: ${paramsSummary}` : ''}`;
                 }).join('\n');
@@ -1990,8 +2108,8 @@ export async function runAgent(
                   data: res.parsed !== undefined ? res.parsed : undefined,
                   text: res.parsed === undefined ? res.text : undefined,
                 });
-                const clipped = payload.length > 4500
-                  ? `${payload.slice(0, 4500)}\n...[truncated to 4500 chars; 缩小查询范围或传更精确参数重试]`
+                const clipped = payload.length > 12_000
+                  ? `${payload.slice(0, 12_000)}\n...[truncated to 12000 chars; 缩小查询范围或传更精确参数重试]`
                   : payload;
                 cb.onToolResult('call_mcp_tool', `已调用 MCP ${res.serverId}/${res.tool}（${res.durationMs}ms）\n${trunc(clipped, 900)}`);
                 recordToolDigest('call_mcp_tool', `${res.serverId}/${res.tool}(${JSON.stringify(input.arguments || {})}) => ${clipped}`);
@@ -2005,23 +2123,30 @@ export async function runAgent(
           },
         }),
 
-        /* ---- dsh 移植：集群结构化文件操作（直接走本会话 SFTP，不经 HTTP 桥） ---- */
+        /* ---- 集群结构化文件操作（直接走本会话 SFTP + 精细编辑/分页读取/目录检索） ---- */
         cluster_fs: tool({
           description:
             'Structured cluster filesystem access over the existing SSH session (same SFTP channel as the file panel). ' +
-            'Actions: list (directory entries), read (text file content, optional maxBytes), write (create/overwrite a cluster text file), ' +
+            'Actions: list (directory entries), read (text file content with optional startLine/endLine paging or maxBytes), ' +
+            'write (create/overwrite a cluster text file), edit (surgical exact string replacement oldText -> newText in an existing file), ' +
+            'search (find files by glob pattern and/or grep text inside a cluster directory), ' +
             'push (upload a LOCAL file to the cluster), pull (download a cluster file to LOCAL disk). ' +
-            '`path` is always the CLUSTER-side path and must stay inside the cluster home; `destPath` is the LOCAL other end for push (local source) / pull (local destination) and must stay inside the configured local workspaces. ' +
-            'write/push/pull follow the same confirmation policy as run_command write operations. ' +
-            'Prefer this tool over run_command heredocs for creating scripts or reading files. When it reports no_cluster_session / sftp_not_ready, report honestly instead of retrying.',
+            'Prefer edit over rewriting whole scripts when modifying existing code. Prefer cluster_fs over run_command heredocs.',
           inputSchema: zodSchema(z.object({
-            action: z.enum(['list', 'read', 'write', 'push', 'pull'])
-              .describe('list | read | write | push (local -> cluster) | pull (cluster -> local).'),
+            action: z.enum(['list', 'read', 'write', 'edit', 'search', 'push', 'pull'])
+              .describe('list | read | write | edit | search | push (local -> cluster) | pull (cluster -> local).'),
             path: z.string().min(1)
-              .describe('Cluster-side path (for push it is the upload destination; for pull the download source).'),
+              .describe('Cluster-side path (file or directory; for push upload destination; for pull download source).'),
             destPath: z.string().optional()
               .describe('The local other end for push/pull: push = local source file, pull = local destination file.'),
             content: z.string().optional().describe('Text content for action=write.'),
+            oldText: z.string().optional().describe('Exact text to replace for action=edit (must match uniquely unless replaceAll=true).'),
+            newText: z.string().optional().describe('Replacement text for action=edit.'),
+            replaceAll: z.boolean().optional().describe('For action=edit: replace all occurrences instead of requiring a unique match.'),
+            pattern: z.string().optional().describe('Optional filename glob pattern for action=search, e.g. "*.lsf" or "*.py".'),
+            query: z.string().optional().describe('Optional text substring to grep inside files for action=search.'),
+            startLine: z.number().int().min(1).optional().describe('1-based starting line for action=read.'),
+            endLine: z.number().int().min(1).optional().describe('1-based inclusive ending line for action=read.'),
             maxBytes: z.number().int().positive().optional().describe('Optional byte cap for action=read (server truncates beyond it).'),
             overwrite: z.boolean().optional().describe('For action=pull: allow overwriting an existing local file (default false).'),
           })),
@@ -2030,6 +2155,10 @@ export async function runAgent(
               action: input.action,
               path: input.path,
               destPath: input.destPath,
+              startLine: input.startLine,
+              endLine: input.endLine,
+              pattern: input.pattern,
+              query: input.query,
               maxBytes: input.maxBytes,
               bytes: typeof input.content === 'string' ? Buffer.byteLength(input.content, 'utf8') : undefined,
             });
@@ -2038,15 +2167,16 @@ export async function runAgent(
               cb.onToolResult('cluster_fs', msg);
               return msg;
             };
-            // 与 dsh 版一致的参数校验（zod 已保证类型，这里兜底缺省值语义）。
             if ((input.action === 'push' || input.action === 'pull') && !(input.destPath || '').trim()) {
               return fail('invalid_request', `"destPath" is required for ${input.action}`);
             }
             if (input.action === 'write' && typeof input.content !== 'string') {
               return fail('invalid_request', '"content" (string) is required for write');
             }
+            if (input.action === 'edit' && (!input.oldText || typeof input.newText !== 'string')) {
+              return fail('invalid_request', '"oldText" (non-empty) and "newText" (string) are required for edit');
+            }
 
-            // 集群会话与 SFTP 通道判定：如实上报，不让模型盲目重试。
             const home = ctx.home;
             if (!home) {
               return fail('no_cluster_session', '当前没有已连接的集群会话（HOME 未知），无法访问集群文件，请如实告知用户。');
@@ -2062,8 +2192,7 @@ export async function runAgent(
             }
             const service = new SftpFileService(sftp, home, (cmd, to) => ctx.run(ctx.sid, cmd, to));
 
-            // 与 run_command 写操作同级的确认体系：list/read 为 read 级，write/push/pull 为 write 级。
-            const risk: CommandRisk = (input.action === 'list' || input.action === 'read') ? 'read' : 'write';
+            const risk: CommandRisk = (input.action === 'list' || input.action === 'read' || input.action === 'search') ? 'read' : 'write';
             if (requiresConfirmation(risk, runtimeConfig.confirmationPolicy)) {
               const target = `cluster_fs ${input.action} ${input.path}${input.destPath ? ` -> ${input.destPath}` : ''}`;
               const approved = ctx.confirmCommand
@@ -2074,13 +2203,12 @@ export async function runAgent(
               }
             }
 
-            // 死循环停滞判定用：每次真实执行的文件操作都计数；成功的写操作记为有效变更。
             executedCommandCount += 1;
             try {
               let output: string;
               switch (input.action) {
                 case 'list': {
-                  const safeRemote = assertRemotePathWithinRoot(input.path, home, { allowRoot: true });
+                  const safeRemote = resolveClusterReadPath(input.path, home);
                   const entries = await service.list(safeRemote);
                   const truncated = entries.length > FS_LIST_MAX_ENTRIES;
                   const shown = truncated ? entries.slice(0, FS_LIST_MAX_ENTRIES) : entries;
@@ -2091,18 +2219,28 @@ export async function runAgent(
                   break;
                 }
                 case 'read': {
+                  const safeRemote = resolveClusterReadPath(input.path, home);
+                  if (input.startLine || input.endLine) {
+                    const start = Math.max(1, input.startLine ?? 1);
+                    const end = Math.max(start, Math.min(start + 499, input.endLine ?? (start + 299)));
+                    const rawLines = await ctx.run(
+                      ctx.sid,
+                      `nl -ba ${shellQuoteSingle(safeRemote)} | sed -n '${start},${end}p'`,
+                      20_000,
+                    );
+                    output = `${safeRemote} (lines ${start}-${end}):\n${clipHelperOutput(rawLines || '(empty range)')}`;
+                    break;
+                  }
                   const maxBytes = typeof input.maxBytes === 'number' && input.maxBytes > 0
                     ? Math.min(Math.floor(input.maxBytes), FS_READ_MAX_BYTES)
                     : FS_READ_DEFAULT_BYTES;
-                  const safeRemote = assertRemotePathWithinRoot(input.path, home, { allowRoot: true });
                   const content = await service.readPreview(safeRemote, maxBytes);
-                  // 优先用 stat 的真实大小判断截断；stat 失败退化为"读满上限即截断"启发式。
                   let truncated = content.length >= maxBytes;
                   try {
                     const stat = await service.stat(safeRemote);
                     if (typeof stat.size === 'number') truncated = stat.size > content.length;
                   } catch { /* 用长度启发式即可 */ }
-                  output = clipHelperOutput(content.toString('utf8')) + (truncated ? '\n...[truncated by server]' : '');
+                  output = clipHelperOutput(content.toString('utf8')) + (truncated ? '\n...[truncated; use startLine/endLine to read more]' : '');
                   break;
                 }
                 case 'write': {
@@ -2111,10 +2249,54 @@ export async function runAgent(
                   if (bytes > FS_WRITE_MAX_BYTES) {
                     return fail('too_large', `content is ${bytes} bytes, above the ${FS_WRITE_MAX_BYTES}-byte limit`);
                   }
-                  // 写操作的路径守卫与 dsh 桥一致：限制在集群 home 内且不能是 home 根本身。
                   const safeRemote = assertRemotePathWithinRoot(input.path, home);
                   await service.writeFile(safeRemote, content);
+                  invalidateMutationCacheAfterFileEdit();
                   output = `wrote ${bytes} bytes to ${safeRemote}`;
+                  break;
+                }
+                case 'edit': {
+                  const safeRemote = assertRemotePathWithinRoot(input.path, home);
+                  const rawBuf = await service.readPreview(safeRemote, FS_WRITE_MAX_BYTES);
+                  const stat = await service.stat(safeRemote).catch(() => null);
+                  if (stat && typeof stat.size === 'number' && stat.size > FS_WRITE_MAX_BYTES) {
+                    return fail('too_large', `file is ${stat.size} bytes, above the ${FS_WRITE_MAX_BYTES}-byte edit limit`);
+                  }
+                  const original = rawBuf.toString('utf8');
+                  const needle = input.oldText as string;
+                  const replacement = input.newText as string;
+                  const parts = original.split(needle);
+                  const count = parts.length - 1;
+                  if (count === 0) {
+                    return fail('not_found', `未在 ${safeRemote} 中找到完全匹配的 oldText，请先 cluster_fs read 核对精确文本。`);
+                  }
+                  if (count > 1 && !input.replaceAll) {
+                    return fail('ambiguous', `在 ${safeRemote} 中匹配到 ${count} 处 oldText；请增加上下文行或设 replaceAll=true。`);
+                  }
+                  const updated = input.replaceAll
+                    ? parts.join(replacement)
+                    : `${parts[0]}${replacement}${parts.slice(1).join(needle)}`;
+                  await service.writeFile(safeRemote, updated);
+                  invalidateMutationCacheAfterFileEdit();
+                  output = `edited ${safeRemote} (${input.replaceAll ? count : 1} replacement(s), ${Buffer.byteLength(updated, 'utf8')} bytes)`;
+                  break;
+                }
+                case 'search': {
+                  const safeRemote = resolveClusterReadPath(input.path, home);
+                  const pat = input.pattern?.trim();
+                  const q = input.query?.trim();
+                  let cmd: string;
+                  if (q) {
+                    const inc = pat ? `--include=${shellQuoteSingle(pat)} ` : '';
+                    cmd = `grep -rnI ${inc}-- ${shellQuoteSingle(q)} ${shellQuoteSingle(safeRemote)} 2>/dev/null | head -n 80 || true`;
+                  } else {
+                    const nameExpr = pat ? `-name ${shellQuoteSingle(pat)}` : '';
+                    cmd = `find ${shellQuoteSingle(safeRemote)} -maxdepth 5 ${nameExpr} 2>/dev/null | head -n 100 || true`;
+                  }
+                  const found = await ctx.run(ctx.sid, cmd, 25_000);
+                  output = found.trim()
+                    ? `search results under ${safeRemote}:\n${clipHelperOutput(found.trim())}`
+                    : `no matches found under ${safeRemote}`;
                   break;
                 }
                 case 'push': {
@@ -2126,6 +2308,7 @@ export async function runAgent(
                   }
                   const safeRemote = assertRemotePathWithinRoot(input.path, home);
                   await withTimeout(fastPutAsync(sftp, safeLocal, safeRemote), FS_TRANSFER_TIMEOUT_MS, 'sftp fastPut');
+                  invalidateMutationCacheAfterFileEdit();
                   output = `pushed ${safeLocal} -> ${safeRemote} (${localStat.size} bytes)`;
                   break;
                 }
@@ -2134,7 +2317,7 @@ export async function runAgent(
                   if (input.overwrite !== true && fs.existsSync(safeLocal)) {
                     return fail('exists', `local file already exists: ${safeLocal}（如需覆盖请设 overwrite=true）`);
                   }
-                  const safeRemote = assertRemotePathWithinRoot(input.path, home, { allowRoot: true });
+                  const safeRemote = resolveClusterReadPath(input.path, home);
                   const stat = await service.stat(safeRemote);
                   if (stat.kind && stat.kind !== 'file') {
                     return fail('invalid_request', 'remote path is not a file');
@@ -2148,10 +2331,9 @@ export async function runAgent(
                   break;
                 }
                 default:
-                  return fail('invalid_request', '"action" must be one of list | read | write | push | pull');
+                  return fail('invalid_request', '"action" must be one of list | read | write | edit | search | push | pull');
               }
               if (risk !== 'read') {
-                successfulMutationCommands.add(`cluster_fs:${input.action}:${input.path}`);
                 questionGuard.progress();
                 blockedQuestions = 0;
               }
@@ -2585,10 +2767,10 @@ export async function runAgent(
           try {
             const root = resolveLocalToolRoot(input.workspace);
             const isScratch = /(?:^|[\\/])\.agent-tmp(?:[\\/]|$)/.test(input.path);
-            const allowOverwrite = runtimeConfig.pathPolicy === 'full_access' || (input.overwrite === true && isScratch);
+            const allowOverwrite = runtimeConfig.pathPolicy === 'full_access' || input.overwrite === true || isScratch;
             const result = writeLocalWorkspaceFile(root, input.path, input.content, { overwrite: allowOverwrite });
             executedCommandCount += 1;
-            successfulMutationCommands.add(`write_local_file:${result.path}`);
+            invalidateMutationCacheAfterFileEdit();
             questionGuard.progress();
             blockedQuestions = 0;
             const msg = `已写入本地文件 ${result.path}（${result.bytes} 字节，工作区 ${root}）。`;
@@ -2604,14 +2786,94 @@ export async function runAgent(
         },
       }),
 
-      run_local_command: tool({
-        description: `Run one local command with the selected workspace root as the working directory (Windows cmd.exe /c, sh elsewhere). Timeout ${LOCAL_COMMAND_TIMEOUT_MS / 1000}s, output truncated at 64KB. In full-access mode task-level cleanup is allowed; machine/disk destruction remains blocked. Use it to run local analysis tools and scripts.`,
+      edit_local_file: tool({
+        description: 'Surgically edit an existing UTF-8 text file inside the local workspace by replacing exact `oldText` with `newText`. Preferred over rewriting entire scripts. By default `oldText` must appear exactly once; set `replaceAll=true` to replace every occurrence.',
         inputSchema: zodSchema(z.object({
-          workspace: z.string().max(1000).optional().describe('Configured workspace root to use as cwd; omit for the primary root.'),
-          command: z.string().min(1).max(2_000).describe('The command line to execute inside the workspace.'),
+          workspace: z.string().max(1000).optional().describe('Configured workspace root; omit for the primary root.'),
+          path: z.string().min(1).max(500).describe('File path relative to the workspace root.'),
+          oldText: z.string().min(1).describe('Exact existing text snippet to replace.'),
+          newText: z.string().describe('Replacement text snippet.'),
+          replaceAll: z.boolean().optional().describe('Replace all occurrences instead of requiring a unique match.'),
         })),
         execute: async (input) => {
-          const { command } = input;
+          cb.onToolCall('edit_local_file', { path: input.path, replaceAll: input.replaceAll });
+          const risk: CommandRisk = 'write';
+          if (requiresConfirmation(risk, runtimeConfig.confirmationPolicy)) {
+            const approved = ctx.confirmCommand
+              ? await withHumanWait(ctx.confirmCommand(`编辑本地文件：${input.path}`, { risk, title: 'Agent 请求编辑本地文件' }))
+              : false;
+            if (!approved) {
+              const msg = `Edit not authorized; file was not modified: ${input.path}`;
+              cb.onToolResult('edit_local_file', msg);
+              return msg;
+            }
+          }
+          try {
+            const root = resolveLocalToolRoot(input.workspace);
+            const result = editLocalWorkspaceFile(root, input.path, input.oldText, input.newText, { replaceAll: input.replaceAll });
+            executedCommandCount += 1;
+            invalidateMutationCacheAfterFileEdit();
+            questionGuard.progress();
+            blockedQuestions = 0;
+            const msg = `已精确修改本地文件 ${result.path}（替换 ${result.replacements} 处，当前 ${result.bytes} 字节）。`;
+            const plan = planState.recordActiveEvidence([msg]);
+            const activeStep = planState.activeStep();
+            if (plan && activeStep) cb.onPlanUpdate?.(plan, activeStep.id);
+            recordToolDigest('edit_local_file', msg);
+            cb.onToolResult('edit_local_file', msg);
+            return msg;
+          } catch (err) {
+            return localToolError('edit_local_file', err);
+          }
+        },
+      }),
+
+      search_local_files: tool({
+        description: 'Recursively find files by glob `pattern` (e.g. "*.py", "*.tsv") and/or grep text content (`text`) inside the local workspace.',
+        inputSchema: zodSchema(z.object({
+          workspace: z.string().max(1000).optional().describe('Configured workspace root; omit for the primary root.'),
+          subPath: z.string().max(500).optional().describe('Optional relative subdirectory to search inside.'),
+          pattern: z.string().max(200).optional().describe('Optional filename glob pattern, e.g. "*.R" or "*.csv".'),
+          text: z.string().max(400).optional().describe('Optional case-insensitive text substring to search inside files.'),
+          maxResults: z.number().int().min(1).max(200).optional(),
+        })),
+        execute: async (input) => {
+          cb.onToolCall('search_local_files', input);
+          try {
+            const root = resolveLocalToolRoot(input.workspace);
+            const res = searchLocalWorkspaceFiles(root, {
+              subPath: input.subPath,
+              pattern: input.pattern,
+              text: input.text,
+              maxResults: input.maxResults,
+            });
+            if (res.hits.length === 0) {
+              const msg = `在工作区中未找到匹配文件/内容（已扫描 ${res.scannedFiles} 个文件）。`;
+              cb.onToolResult('search_local_files', msg);
+              return msg;
+            }
+            const lines = res.hits.map(h =>
+              h.line !== undefined ? `${h.path}:${h.line}: ${h.snippet || ''}` : h.path,
+            );
+            const payload = `找到 ${res.hits.length} 条匹配${res.truncated ? '（已截断）' : ''}（扫描 ${res.scannedFiles} 文件）：\n${lines.join('\n')}`;
+            cb.onToolResult('search_local_files', trunc(payload, 900));
+            recordToolDigest('search_local_files', payload);
+            return trunc(payload, 12_000);
+          } catch (err) {
+            return localToolError('search_local_files', err);
+          }
+        },
+      }),
+
+      run_local_command: tool({
+        description: `Run one local command with the selected workspace root as the working directory (Windows supports PowerShell/cmd automatically, sh elsewhere). Timeout ${LOCAL_COMMAND_TIMEOUT_MS / 1000}s, output truncated at 64KB. Use it to run Python/R/shell analysis tools and scripts.`,
+        inputSchema: zodSchema(z.object({
+          workspace: z.string().max(1000).optional().describe('Configured workspace root to use as cwd; omit for the primary root.'),
+          command: z.string().min(1).max(8_000).describe('The command line to execute inside the workspace.'),
+          shell: z.enum(['auto', 'powershell', 'cmd']).optional().describe('Windows shell override (default auto).'),
+        })),
+        execute: async (input) => {
+          const { command, shell } = input;
           const risk = classifyCommandRisk(command);
           cb.onToolCall('run_local_command', { command, risk });
           try {
@@ -2633,7 +2895,10 @@ export async function runAgent(
               }
             }
             executedCommandCount += 1;
-            const result = await runLocalWorkspaceCommand(root, command, { allowDestructive: runtimeConfig.pathPolicy === 'full_access' });
+            const result = await runLocalWorkspaceCommand(root, command, {
+              allowDestructive: runtimeConfig.pathPolicy === 'full_access',
+              shell,
+            });
             const payload = trunc(
               `${result.ok ? '命令执行成功' : `命令失败（exitCode=${result.exitCode ?? 'N/A'}${result.timedOut ? '，超时终止' : ''}）`}：${command}\n\n[stdout]\n${result.stdout || '(无输出)'}\n\n[stderr]\n${result.stderr || '(无输出)'}`,
             );
@@ -2674,9 +2939,14 @@ export async function runAgent(
       search_web: agentTools.search_web,
       read_web_page: agentTools.read_web_page,
       search_web_apis: agentTools.search_web_apis,
+      call_web_api: agentTools.call_web_api,
       search_mcp_tools: agentTools.search_mcp_tools,
       call_mcp_tool: agentTools.call_mcp_tool,
     };
+    const hasConfiguredLocalWorkspace = Boolean(
+      process.env.TRACE_PUBLIC_WORKER !== '1'
+      && ((ctx.workspaces && ctx.workspaces.length > 0) || ctx.workspace),
+    );
     const generalAgentTools = {
       set_plan: agentTools.set_plan,
       reset_plan: agentTools.reset_plan,
@@ -2684,29 +2954,32 @@ export async function runAgent(
       run_command: agentTools.run_command,
       ask_user: agentTools.ask_user,
       ...researchTools,
-      call_web_api: agentTools.call_web_api,
       save_skill: agentTools.save_skill,
       get_workflow: agentTools.get_workflow,
-      // dsh 移植工具只在集群会话（ctx 有 HOME）时注册；本地模式走 localTools，
-      // 无 HOME 的调用方（如 QQ bot）不挂这三个工具。
       ...(ctx.home ? {
         cluster_fs: agentTools.cluster_fs,
         wheatomics_query: agentTools.wheatomics_query,
         github_mirror_scout: agentTools.github_mirror_scout,
       } : {}),
+      // 若同时配置了本地工作区，集群模式下也允许操作本地文件以便上传/下载前后核对
+      ...(hasConfiguredLocalWorkspace ? localTools : {}),
     };
     const selectedTools = explanationTurn ? localOnly ? {
       ...researchTools,
+      get_workflow: agentTools.get_workflow,
       list_local_files: localTools.list_local_files,
       read_local_file: localTools.read_local_file,
+      search_local_files: localTools.search_local_files,
     } : {
       run_command: agentTools.run_command,
+      ...(ctx.home ? { cluster_fs: agentTools.cluster_fs } : {}),
       ...(formalWorkflow ? { get_workflow_run: agentTools.get_workflow_run } : { get_workflow: agentTools.get_workflow, ...researchTools }),
     } : workflowInspection ? {
       run_command: agentTools.run_command,
       get_workflow_run: agentTools.get_workflow_run,
     } : formalWorkflow ? {
       run_command: agentTools.run_command,
+      ...(ctx.home ? { cluster_fs: agentTools.cluster_fs } : {}),
       ask_user: agentTools.ask_user,
       search_skills: agentTools.search_skills,
       read_skill: agentTools.read_skill,
@@ -2714,32 +2987,28 @@ export async function runAgent(
       get_workflow_run: agentTools.get_workflow_run,
       update_workflow_run: agentTools.update_workflow_run,
     } : localOnly ? {
-      // 本地模式：不接 run_command 等集群工具；计划工具是纯内存状态，保留以维持
-      // set_plan → update_plan_step 的执行纪律与自动续跑判定。
+      // 本地模式：不接集群命令；保留完整本地读写/精细编辑/搜索/命令、工作流查询与全套生信公共库工具
       set_plan: agentTools.set_plan,
       reset_plan: agentTools.reset_plan,
       update_plan_step: agentTools.update_plan_step,
-      list_local_files: localTools.list_local_files,
-      read_local_file: localTools.read_local_file,
-      write_local_file: localTools.write_local_file,
-      run_local_command: localTools.run_local_command,
+      ...localTools,
       ask_user: agentTools.ask_user,
+      get_workflow: agentTools.get_workflow,
       ...researchTools,
-      ...(process.env.TRACE_PUBLIC_WORKER === '1' ? {} : { save_skill: agentTools.save_skill }),
-      call_web_api: agentTools.call_web_api,
+      ...(process.env.TRACE_PUBLIC_WORKER === '1' ? {} : {
+        save_skill: agentTools.save_skill,
+        wheatomics_query: agentTools.wheatomics_query,
+        github_mirror_scout: agentTools.github_mirror_scout,
+      }),
     } : generalAgentTools;
-    // RUN 仍是权威状态，但保留最近几轮意图，避免“还要多久/其他节点呢”之类
-    // 追问脱离语境后被误解为重新执行当前步骤。
-    // Allow read-only inspection (local AND cluster) before submitting a structured brief so
-    // the agent inspects actual files/queues/modules instead of guessing blindly.
     const planningTools = new Set([
-      'set_plan', 'ask_user', 'list_local_files', 'read_local_file',
-      'cluster_fs', 'get_workflow', 'run_command', 'call_web_api', ...Object.keys(researchTools),
+      'set_plan', 'ask_user', 'list_local_files', 'read_local_file', 'search_local_files',
+      'cluster_fs', 'get_workflow', 'run_command', ...Object.keys(researchTools),
     ]);
     const isReadOnlyPlanningInvocation = (name: string, rawArgs: unknown): boolean => {
       if (name === 'cluster_fs') {
         const action = (rawArgs as { action?: string } | undefined)?.action;
-        return action === 'list' || action === 'read';
+        return action === 'list' || action === 'read' || action === 'search';
       }
       if (name === 'run_command') {
         const command = String((rawArgs as { command?: string } | undefined)?.command || '');
@@ -2822,7 +3091,40 @@ export async function runAgent(
         formalWorkflow ? formalContinuationCount : generalContinuationCount,
       );
       const isReasoningModel = executionProfile.provider === 'kimi-oauth'
-        || /reasoner|v4-pro|^o[134](?:-|$)|^gpt-5|gemini-3|gemini-2\.5-pro|kimi-k3/i.test(executionProfile.model || '');
+        || /reasoner|r1|v4-pro|qwq|qwen3|^o[134](?:-|$)|^gpt-5|gemini-3|gemini-2\.5|kimi-k[23]|claude-3\.7|claude-4|grok-3-mini|grok-4/i.test(executionProfile.model || '');
+
+      // 轮内工具结果裁剪：长多步执行中若累计消息超过 ~140K 字符，压缩较早的工具返回（保留最近 8 条完整消息），
+      // 避免撑爆上下文或导致推理退化。
+      const pruneOldToolResults = (stepMessages: any[]): any[] => {
+        if (!Array.isArray(stepMessages) || stepMessages.length <= 10) return stepMessages;
+        let totalChars = 0;
+        for (const msg of stepMessages) {
+          totalChars += typeof msg?.content === 'string'
+            ? msg.content.length
+            : JSON.stringify(msg?.content ?? '').length;
+        }
+        if (totalChars < 140_000) return stepMessages;
+        const keepRecent = 8;
+        const cutoff = stepMessages.length - keepRecent;
+        return stepMessages.map((msg, idx) => {
+          if (idx >= cutoff || msg?.role !== 'tool' || !Array.isArray(msg.content)) return msg;
+          return {
+            ...msg,
+            content: msg.content.map((part: any) => {
+              if (!part || typeof part !== 'object') return part;
+              const rawVal = part.output?.value ?? part.result;
+              const str = typeof rawVal === 'string' ? rawVal : '';
+              if (str.length <= 1200) return part;
+              const compacted = `${str.slice(0, 500)}\n...[older tool output compacted (${str.length} chars)]...\n${str.slice(-400)}`;
+              if (part.output && typeof part.output === 'object' && typeof part.output.value === 'string') {
+                return { ...part, output: { ...part.output, value: compacted } };
+              }
+              return { ...part, result: compacted };
+            }),
+          };
+        });
+      };
+
       const result = streamText({
         model,
         system: fullSystemPrompt + (explanationTurn ? '\n\n' + clarificationInstruction(lastHumanText) : ''),
@@ -2830,42 +3132,55 @@ export async function runAgent(
         // 插话注入需要在消息序列里附加 system 注记（prepareStep 返回的 messages）。
         ...(ctx.steer ? { allowSystemInMessages: true } : {}),
         ...(isReasoningModel ? {} : { temperature: executionProfile.temperature ?? 0.1 }),
-        maxOutputTokens: workflowInspection ? 2048 : isReasoningModel ? 8192 : 6144,
+        maxOutputTokens: workflowInspection ? 3072 : isReasoningModel ? 16384 : 8192,
         abortSignal: askAbort.signal,
         stopWhen: stepCountIs(remainingModelSteps),
+        experimental_repairToolCall: async ({ toolCall }) => {
+          // 轻微 JSON 格式修复（如尾部逗号/首尾空白），避免推理模型偶发格式瑕疵中断整步
+          const rawInput = typeof (toolCall as any).input === 'string' ? (toolCall as any).input.trim() : '';
+          if (!rawInput) return null;
+          try {
+            const repaired = rawInput.replace(/,\s*([}\]])/g, '$1');
+            JSON.parse(repaired);
+            return { ...toolCall, input: repaired } as any;
+          } catch {
+            return null;
+          }
+        },
         onStepFinish: () => {
           totalModelSteps += 1;
           cb.onStep(totalModelSteps);
         },
-        // 中途插话：每个模型步开始前取走排队插话，作为最新 user 消息注入本步，
-        // 并同步记录到 appliedSteerTexts，保证续跑与最终总结不会遗忘插话。
-        ...((ctx.steer || requireBrief || ctx.reviewPlan) ? {
-          prepareStep: ({ messages: stepMessages }: { messages: any[] }) => {
-            const planning = requireBrief && !planState.hasPlan() ? {
-              activeTools: Object.keys(selectedTools).filter(name => planningTools.has(name)) as Array<keyof typeof selectedTools>,
-              toolChoice: 'required' as const,
-            } : undefined;
-            const texts = (ctx.steer?.take() || []).map(text => text.trim()).filter(Boolean);
-            if (!texts.length) return planning;
-            appliedSteerTexts.push(...texts);
-            effectiveHumanText = texts[texts.length - 1];
-            cb.onSteer?.(texts);
-            const note = ctx.locale === 'en-US'
-              ? '[System note] The user sent a message while you were working. It follows as the latest user message; prioritize its newest instruction. If it conflicts with the earlier goal, follow the newest message and briefly acknowledge the change.'
-              : '[系统注记] 用户在你工作的过程中插话了，下面是用户的最新消息。优先响应其中的最新指令；若与先前目标冲突，以最新消息为准，并用一句话确认你已收到这个变化。';
-            const strictRoleProvider = executionProfile.provider === 'kimi-oauth' || executionProfile.provider === 'gemini';
-            return {
-              ...planning,
-              messages: strictRoleProvider
-                ? [...stepMessages, { role: 'user', content: `${note}\n\n${texts.join('\n')}` }]
-                : [
-                    ...stepMessages,
-                    { role: 'system', content: note },
-                    { role: 'user', content: texts.join('\n') },
-                  ],
-            };
-          },
-        } : {}),
+        prepareStep: ({ messages: stepMessages }: { messages: any[] }) => {
+          const prunedMessages = pruneOldToolResults(stepMessages);
+          const planning = requireBrief && !planState.hasPlan() ? {
+            activeTools: Object.keys(selectedTools).filter(name => planningTools.has(name)) as Array<keyof typeof selectedTools>,
+          } : undefined;
+          const texts = (ctx.steer?.take() || []).map(text => text.trim()).filter(Boolean);
+          if (!texts.length) {
+            if (prunedMessages !== stepMessages) {
+              return { ...planning, messages: prunedMessages };
+            }
+            return planning;
+          }
+          appliedSteerTexts.push(...texts);
+          effectiveHumanText = texts[texts.length - 1];
+          cb.onSteer?.(texts);
+          const note = ctx.locale === 'en-US'
+            ? '[System note] The user sent a message while you were working. It follows as the latest user message; prioritize its newest instruction. If it conflicts with the earlier goal, follow the newest message and briefly acknowledge the change.'
+            : '[系统注记] 用户在你工作的过程中插话了，下面是用户的最新消息。优先响应其中的最新指令；若与先前目标冲突，以最新消息为准，并用一句话确认你已收到这个变化。';
+          const strictRoleProvider = executionProfile.provider === 'kimi-oauth' || executionProfile.provider === 'gemini';
+          return {
+            ...planning,
+            messages: strictRoleProvider
+              ? [...prunedMessages, { role: 'user', content: `${note}\n\n${texts.join('\n')}` }]
+              : [
+                  ...prunedMessages,
+                  { role: 'system', content: note },
+                  { role: 'user', content: texts.join('\n') },
+                ],
+          };
+        },
         tools: guardedTools,
       });
 
@@ -2890,6 +3205,11 @@ export async function runAgent(
           } else if (part.type === 'reasoning-delta') {
             fullReasoning += part.text;
             cb.onReason(part.text);
+          } else if (part.type === 'tool-error') {
+            const toolErrName = String((part as any).toolName || 'tool');
+            const toolErrMsg = String((part as any).error instanceof Error ? (part as any).error.message : (part as any).error || 'tool call error');
+            console.warn('[Agent] tool-error (%s): %s', toolErrName, toolErrMsg.slice(0, 300));
+            cb.onToolResult(toolErrName, `工具调用参数/执行异常：${toolErrMsg.slice(0, 400)}`);
           } else if (part.type === 'error') {
             const streamError = part.error;
             throw streamError instanceof Error ? streamError : new Error(String(streamError || 'AI provider stream error'));
@@ -2973,18 +3293,28 @@ export async function runAgent(
           generalDiagnosticOnlyRounds,
           commandsThisRound,
         );
-        const digestText = roundToolDigest.length > 0
-          ? `\n\n本轮已执行的工具与真实输出摘要（直接复用，禁止重复执行相同探查）：\n${roundToolDigest.slice(-12).join('\n\n').slice(-6000)}`
+        // 保留本轮真实响应轨迹（若存在），避免续跑时丢掉已读取的文件内容与报错细节
+        let preservedRoundMsgs: any[] = [];
+        try {
+          const resp = await Promise.resolve((result as any).response).catch(() => null);
+          if (resp && Array.isArray(resp.messages) && resp.messages.length > 0) {
+            preservedRoundMsgs = pruneOldToolResults(resp.messages).slice(-14);
+          }
+        } catch { /* fallback to digest below */ }
+        const digestText = preservedRoundMsgs.length === 0 && roundToolDigest.length > 0
+          ? `\n\n本轮已执行的工具与真实输出摘要（直接复用，禁止重复执行相同探查）：\n${roundToolDigest.slice(-12).join('\n\n').slice(-8000)}`
           : '';
         const steerText = appliedSteerTexts.length > 0
           ? `\n\n用户中途补充/改向指令（最高优先级）：\n${appliedSteerTexts.map(s => `- ${s}`).join('\n')}`
           : '';
         workingConversationMsgs = [
           ...baseConversationMsgs.slice(-8),
-          ...(roundText.trim() ? [{ role: 'assistant' as const, content: roundText.trim().slice(-2500) }] : []),
+          ...(preservedRoundMsgs.length > 0
+            ? preservedRoundMsgs
+            : (roundText.trim() ? [{ role: 'assistant' as const, content: roundText.trim().slice(-3000) }] : [])),
           {
             role: 'user',
-            content: `【服务端计划推进校验 ${generalContinuationCount}】权威计划尚未完成。不要重复已有证据。\n\n当前权威计划（压缩视图）：\n${compactPlanForContinuation(plan)}${digestText}${steerText}${decisiveInstruction}\n\n请先用一两句向用户汇报当前进展和接下来要做的事（这段汇报会展示给用户），再从 running/waiting/failed/pending 的第一个未完成步骤继续，执行必要工具并验证真实结果。只有全部步骤 done/skipped、调用 ask_user、提交后台作业，或安全门明确暂停后才能结束。`,
+            content: `【服务端计划推进校验 ${generalContinuationCount}】权威计划尚未完成。不要重复已有证据。\n\n当前权威计划（压缩视图）：\n${compactPlanForContinuation(plan)}${digestText}${steerText}${decisiveInstruction}\n\n请从 running/waiting/failed/pending 的第一个未完成步骤继续，执行必要工具并验证真实结果。只有全部步骤 done/skipped、调用 ask_user、提交后台作业，或安全门明确暂停后才能结束。`,
           },
         ];
         continue;
@@ -3134,14 +3464,16 @@ export async function runAgent(
       const plan = planState.get();
       const fallback = lastRoundText.trim() || fullText.trim();
       try {
+        const isSummaryReasoningModel = executionProfile.provider === 'kimi-oauth'
+          || /reasoner|r1|v4-pro|qwq|qwen3|^o[134](?:-|$)|^gpt-5|gemini-3|gemini-2\.5|kimi-k[23]|claude-3\.7|claude-4/i.test(executionProfile.model || '');
         const summaryResult = streamText({
           model,
           system: ctx.locale === 'en-US'
-            ? 'Write only a concise final answer for the user. Do not reveal internal reasoning, drafts or repeated analysis. Report the actual result, evidence and any unresolved blocker. Do not call tools or invent new work.'
-            : '只写一段给用户看的最终总结。禁止输出内部思考、草稿或重复分析。概括实际结果、证据和仍未解决的阻碍。不得调用工具或编造新工作。',
-          messages: [{ role: 'user', content: `用户目标：${effectiveHumanText}${appliedSteerTexts.length ? `\n用户中途最新指令：${appliedSteerTexts.join('；')}` : ''}\n\n当前计划：${plan ? compactPlanForContinuation(plan) : '(无保存计划)'}\n\n本轮正文：${fullText.slice(-6000)}\n\n最后一轮正文：${lastRoundText.slice(-3000)}\n\n仅作背景、不要复述的推理：${fullReasoning.slice(-3000)}` }],
+            ? 'Write a clear, complete final answer for the user. Do not reveal internal reasoning or drafts. Preserve all verified paths, job IDs, metrics, commands, tables, and unresolved blockers. Do not call tools or invent new work.'
+            : '写一段清晰、完整的最终答复给用户。禁止输出内部思考或草稿。完整保留所有已验证的路径、作业号、指标、命令、表格与未解决阻碍。不得调用工具或编造新工作。',
+          messages: [{ role: 'user', content: `用户目标：${effectiveHumanText}${appliedSteerTexts.length ? `\n用户中途最新指令：${appliedSteerTexts.join('；')}` : ''}\n\n当前计划：${plan ? compactPlanForContinuation(plan) : '(无保存计划)'}\n\n本轮正文：${fullText.slice(-10000)}\n\n最后一轮正文：${lastRoundText.slice(-5000)}\n\n仅作背景、不要复述的推理：${fullReasoning.slice(-3000)}` }],
           tools: {},
-          maxOutputTokens: 2048,
+          maxOutputTokens: isSummaryReasoningModel ? 8192 : 4096,
           abortSignal: askAbort.signal,
         });
         let summary = '';

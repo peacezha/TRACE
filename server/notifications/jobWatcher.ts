@@ -4,9 +4,10 @@ import path from 'node:path';
 import { dataPath } from '../paths';
 import {
   loadSchedulerType, jobsCommand, parseJobsOutput, lsfFinalStateCommand, slurmFinalStateCommand,
-  pbsFinalStateCommand, lsfOutputTailCommand, slurmOutputTailCommand, lsfJobsByIdsCommand,
-  parseLsfJobsByIdsOutput, donauJobsByIdsCommand, parseDonauJobsByIdsOutput,
-  donauFinalStateCommand, parseDjobFinalState, donauOutputTailCommand, parsePbsAccountingState, type SchedulerType,
+  slurmControlStateCommand, pbsFinalStateCommand, lsfOutputTailCommand, slurmOutputTailCommand,
+  lsfJobsByIdsCommand, parseLsfJobsByIdsOutput, donauJobsByIdsCommand, parseDonauJobsByIdsOutput,
+  donauFinalStateCommand, parseDjobFinalState, donauOutputTailCommand, parsePbsAccountingState,
+  noneJobsByPidsCommand, parseNoneJobsByPidsOutput, type SchedulerType,
 } from './scheduler';
 import type { JobEntry } from '../ai/types';
 import { loadNotifyConfig, sendNotification, type NotifyConfig } from './notifyService';
@@ -122,6 +123,16 @@ export class JobWatcher {
     if (session) session.scheduler = scheduler;
   }
 
+  private slurmMissingPolls = new Map<string, number>();
+
+  /** 立即触发一次会话轮询（供 UI「立即检查」按钮或作业提交后快速验证）。 */
+  async pollNow(sessionId: string): Promise<boolean> {
+    const session = this.sessions.get(sessionId);
+    if (!session) return false;
+    await this.poll(sessionId, session);
+    return true;
+  }
+
   /**
    * Agent 拿到提交回执时立即登记作业，避免短作业在两个 45 秒轮询之间
    * 提交并结束后既没进入上次快照、也不会触发终态事件。
@@ -129,8 +140,9 @@ export class JobWatcher {
   trackJobs(sessionId: string, jobIds: string[]): void {
     const prev = [...(this.prevJobs.get(sessionId) || [])];
     const known = new Set(prev.map(job => job.jobId));
-    for (const jobId of jobIds) {
-      if (!/^[\d._]+$/.test(jobId) || known.has(jobId)) continue;
+    for (const rawId of jobIds) {
+      const jobId = String(rawId || '').trim();
+      if (!/^[A-Za-z0-9._-]+$/.test(jobId) || known.has(jobId)) continue;
       prev.push({
         jobId,
         name: `Agent Job ${jobId}`,
@@ -150,6 +162,9 @@ export class JobWatcher {
     this.timers.delete(sessionId);
     this.sessions.delete(sessionId);
     this.prevJobs.delete(sessionId);
+    for (const key of [...this.slurmMissingPolls.keys()]) {
+      if (key.startsWith(`${sessionId}:`)) this.slurmMissingPolls.delete(key);
+    }
   }
 
   stopAll(): void {
@@ -175,17 +190,59 @@ export class JobWatcher {
     }
   }
 
-  /** Slurm 作业从 squeue 消失后用 sacct 补查；空结果或活跃态仍待核查。 */
-  private async resolveSlurmFinalStatus(session: WatchSessionLike, jobId: string): Promise<'DONE' | 'EXIT' | undefined> {
+  /** Slurm 作业从 squeue 消失后先查 sacct，无 slurmdbd 时回退 scontrol show job；仅在显式终态或控制器明确报 Invalid job id 时判结。 */
+  private async resolveSlurmFinalStatus(
+    session: WatchSessionLike,
+    jobId: string,
+    sessionId = '',
+  ): Promise<'DONE' | 'EXIT' | undefined> {
+    const missKey = sessionId ? `${sessionId}:${jobId}` : '';
     try {
       const raw = await session.cluster.exec(slurmFinalStateCommand(jobId), FINAL_STATE_EXEC_TIMEOUT_MS);
       const state = raw.trim().split(/\s+/)[0]?.toUpperCase() || '';
-      if (state === 'COMPLETED') return 'DONE';
-      if (/^(FAILED|CANCELLED|TIMEOUT|OUT_OF_MEMORY|NODE_FAIL|PREEMPTED|BOOT_FAIL|DEADLINE|REVOKED)(?:[+]|$)/.test(state)) return 'EXIT';
-      return undefined;
-    } catch {
-      return undefined;
-    }
+      if (state === 'COMPLETED') {
+        if (missKey) this.slurmMissingPolls.delete(missKey);
+        return 'DONE';
+      }
+      if (/^(FAILED|CANCELLED|TIMEOUT|OUT_OF_MEMORY|NODE_FAIL|PREEMPTED|BOOT_FAIL|DEADLINE|REVOKED)(?:[+]|$)/.test(state)) {
+        if (missKey) this.slurmMissingPolls.delete(missKey);
+        return 'EXIT';
+      }
+      if (/^(RUNNING|PENDING|COMPLETING|CONFIGURING|SUSPENDED)/.test(state)) {
+        if (missKey) this.slurmMissingPolls.delete(missKey);
+        return undefined;
+      }
+    } catch { /* fall through to scontrol */ }
+
+    // 兜底：无 slurmdbd/sacct 的集群通过 scontrol show job 查询终态
+    try {
+      const ctrlRaw = await session.cluster.exec(slurmControlStateCommand(jobId), FINAL_STATE_EXEC_TIMEOUT_MS);
+      const ctrlMatch = ctrlRaw.match(/JobState=([A-Z_]+)/i);
+      const ctrlState = ctrlMatch?.[1]?.toUpperCase() || '';
+      if (ctrlState === 'COMPLETED') {
+        if (missKey) this.slurmMissingPolls.delete(missKey);
+        return 'DONE';
+      }
+      if (/^(FAILED|CANCELLED|TIMEOUT|OUT_OF_MEMORY|NODE_FAIL|PREEMPTED|BOOT_FAIL|DEADLINE|REVOKED)/.test(ctrlState)) {
+        if (missKey) this.slurmMissingPolls.delete(missKey);
+        return 'EXIT';
+      }
+      if (/^(RUNNING|PENDING|COMPLETING|CONFIGURING|SUSPENDED)/.test(ctrlState)) {
+        if (missKey) this.slurmMissingPolls.delete(missKey);
+        return undefined;
+      }
+      // 仅当 scontrol 明确返回 Invalid job id（已从 Slurm 控制器清除且无 accounting）连续 2 次时才判定 DONE
+      if (missKey && /Invalid job id/i.test(ctrlRaw)) {
+        const misses = (this.slurmMissingPolls.get(missKey) || 0) + 1;
+        this.slurmMissingPolls.set(missKey, misses);
+        if (misses >= 2) {
+          this.slurmMissingPolls.delete(missKey);
+          return 'DONE';
+        }
+      }
+    } catch { /* ignore */ }
+
+    return undefined;
   }
 
   /** PBS 作业离开 qstat 后用 qstat -x -f 补查：Exit_status=0 判 DONE。 */
@@ -241,7 +298,19 @@ export class JobWatcher {
     const watchIds = scheduler === 'lsf' || scheduler === 'donau'
       ? (prev ?? []).filter(j => j.status !== 'DONE' && j.status !== 'EXIT').map(j => j.jobId)
       : [];
-    if (watchIds.length > 0) {
+    if (scheduler === 'none') {
+      const pidList = (prev ?? []).filter(j => j.status !== 'DONE' && j.status !== 'EXIT' && /^\d+$/.test(j.jobId)).map(j => j.jobId);
+      if (pidList.length > 0) {
+        try {
+          const raw = await session.cluster.exec(noneJobsByPidsCommand(pidList), POLL_EXEC_TIMEOUT_MS);
+          jobs = parseNoneJobsByPidsOutput(raw);
+        } catch {
+          return;
+        }
+      } else {
+        jobs = [];
+      }
+    } else if (watchIds.length > 0) {
       let raw: string;
       try {
         raw = await session.cluster.exec(
@@ -287,7 +356,18 @@ export class JobWatcher {
       }));
     }
 
-    this.prevJobs.set(sessionId, jobs);
+    // 竞态修复：在异步 exec 期间新通过 trackJobs 登记的作业号绝不能被本次旧快照覆盖丢弃
+    const latestPrev = this.prevJobs.get(sessionId) || [];
+    const prevSnapshotIds = new Set((prev ?? []).map(j => j.jobId));
+    const mergedJobs = [...jobs];
+    const mergedIds = new Set(mergedJobs.map(j => j.jobId));
+    for (const item of latestPrev) {
+      if (!prevSnapshotIds.has(item.jobId) && !mergedIds.has(item.jobId)) {
+        mergedJobs.push(item);
+        mergedIds.add(item.jobId);
+      }
+    }
+    this.prevJobs.set(sessionId, mergedJobs);
     if (!prev) {
       // 首轮只记录基线：已经在 DONE/EXIT 的历史作业不提醒。
       // 例外：挂着未唤醒 job-agent 绑定的作业（重启恢复期间结束的）首轮也要发事件，
@@ -310,19 +390,31 @@ export class JobWatcher {
 
     const candidates = detectFinishedJobs(prev, jobs);
     const finished: typeof candidates = [];
-    // Slurm 的 squeue 只显示活跃作业，结束即消失，失败会被"消失=DONE"误判，用 sacct 补查
+    // Slurm 的 squeue 只显示活跃作业，结束即消失，失败会被"消失=DONE"误判，用 sacct/scontrol 补查
     const nextIds = new Set(jobs.map(j => j.jobId));
     for (const job of candidates) {
       if (nextIds.has(job.jobId)) { finished.push(job); continue; }
+      // PBS 兼容：若 prev 存的是 12345.pbs-master 而 qstat 返回 12345，
+      // 仅当 12345 仍在运行/排队/未决时跳过；若 12345 已在当前快照中确认终态则直接上报。
+      if (scheduler === 'pbs' && job.jobId.includes('.')) {
+        const baseId = job.jobId.split('.')[0];
+        const baseMatch = jobs.find(j => j.jobId === baseId);
+        if (baseMatch) {
+          if (baseMatch.status === 'DONE' || baseMatch.status === 'EXIT') {
+            finished.push({ ...job, status: baseMatch.status });
+          }
+          continue;
+        }
+      }
       let finalStatus: 'DONE' | 'EXIT' | undefined;
       if (scheduler === 'slurm') {
-        finalStatus = await this.resolveSlurmFinalStatus(session, job.jobId);
+        finalStatus = await this.resolveSlurmFinalStatus(session, job.jobId, sessionId);
       } else if (scheduler === 'pbs') {
         finalStatus = await this.resolvePbsFinalStatus(session, job.jobId);
       } else if (scheduler === 'donau') {
         finalStatus = await this.resolveDonauFinalStatus(session, job.jobId);
       } else if (scheduler === 'none') {
-        finalStatus = 'DONE'; // 无调度器：进程消失即结束，成败由后续验证产物判定
+        finalStatus = 'DONE'; // 无调度器：ps 确认进程退出即结束，成败由后续验证产物判定
       } else {
         finalStatus = await this.resolveLsfFinalStatus(session, job.jobId);
       }

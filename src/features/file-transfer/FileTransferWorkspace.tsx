@@ -615,31 +615,70 @@ export default function FileTransferWorkspace({
   const endpointHome = (id: string): string =>
     endpoints.find(e => e.id === id)?.home || '/home';
 
+  const lastAppliedOpenRequestRef = useRef<number | null>(null);
+  const prevEndpointsRef = useRef({ left: leftEndpoint, right: rightEndpoint });
+
   useEffect(() => {
-    if (!openLocation?.path || !endpoints.some(endpoint => endpoint.id === openLocation.sessionId)) return;
-    // 确保目标集群在右侧激活（若当前在左侧则激活左侧或切到右侧）
-    if (reconciledTabs.leftIds.includes(openLocation.sessionId)) {
+    if (!openLocation?.path || !openLocation.requestId) return;
+    if (lastAppliedOpenRequestRef.current === openLocation.requestId) return;
+    if (!endpoints.some(endpoint => endpoint.id === openLocation.sessionId)) return;
+
+    lastAppliedOpenRequestRef.current = openLocation.requestId;
+    let targetPath = openLocation.path.trim();
+    if (openLocation.sessionId !== 'local') {
+      const home = endpointHome(openLocation.sessionId).replace(/\/+$/, '');
+      targetPath = targetPath.replace(/\\/g, '/');
+      if (targetPath === '~') targetPath = home;
+      else if (targetPath.startsWith('~/')) targetPath = `${home}/${targetPath.slice(2)}`;
+      if (targetPath.length > 1) targetPath = targetPath.replace(/\/+$/, '');
+    } else if (targetPath.length > 3 && !/^[A-Za-z]:\\$/.test(targetPath)) {
+      targetPath = targetPath.replace(/[\\/]+$/, '');
+    }
+
+    const onLeft = reconciledTabs.leftIds.includes(openLocation.sessionId);
+    if (onLeft) {
+      // 切换前先保护原端点路径，再立即推进 prevEndpointsRef，避免切换 effect 把目标路径覆写回旧记忆
+      if (prevEndpointsRef.current.left && prevEndpointsRef.current.left !== openLocation.sessionId) {
+        rememberEndpointPath(endpointPathsRef.current, prevEndpointsRef.current.left, state.local.path);
+      }
+      rememberEndpointPath(endpointPathsRef.current, openLocation.sessionId, targetPath);
+      prevEndpointsRef.current = { ...prevEndpointsRef.current, left: openLocation.sessionId };
       setLeftEndpoint(openLocation.sessionId);
-      rememberEndpointPath(endpointPathsRef.current, openLocation.sessionId, openLocation.path);
+      dispatch({ type: 'pane/deselectAll', side: 'local' });
       dispatch({
         type: 'pane/navigate',
         side: 'local',
-        path: openLocation.path,
+        path: targetPath,
         entries: [],
         loading: true,
       });
+      setPaneRefreshToken(token => token + 1);
       return;
     }
+
+    if (prevEndpointsRef.current.right && prevEndpointsRef.current.right !== openLocation.sessionId) {
+      rememberEndpointPath(endpointPathsRef.current, prevEndpointsRef.current.right, state.remote.path);
+    }
+    rememberEndpointPath(endpointPathsRef.current, openLocation.sessionId, targetPath);
+    prevEndpointsRef.current = { ...prevEndpointsRef.current, right: openLocation.sessionId };
     setRightEndpoint(openLocation.sessionId);
-    rememberEndpointPath(endpointPathsRef.current, openLocation.sessionId, openLocation.path);
+    dispatch({ type: 'pane/deselectAll', side: 'remote' });
     dispatch({
       type: 'pane/navigate',
       side: 'remote',
-      path: openLocation.path,
+      path: targetPath,
       entries: [],
       loading: true,
     });
-  }, [openLocation?.requestId]); // eslint-disable-line react-hooks/exhaustive-deps -- requestId 是一次明确导航事件
+    setPaneRefreshToken(token => token + 1);
+  }, [
+    openLocation?.requestId,
+    openLocation?.sessionId,
+    openLocation?.path,
+    endpoints,
+    reconciledTabs.leftIds,
+    reconciledTabs.rightIds,
+  ]); // eslint-disable-line react-hooks/exhaustive-deps -- requestId 去重确保每次定位只触发一次且不丢首次挂载
 
   const askConflictPolicy = useCallback((request: {
     sourcePath: string;
@@ -1509,7 +1548,6 @@ export default function FileTransferWorkspace({
   }, [connected, state.local.path, state.remote.path, leftEndpoint, rightEndpoint]);
 
   // 端点切换时先保存离开端点的路径，再恢复进入端点的上次路径。
-  const prevEndpointsRef = useRef({ left: leftEndpoint, right: rightEndpoint });
   useEffect(() => {
     const prev = prevEndpointsRef.current;
     if (prev.left !== leftEndpoint) {

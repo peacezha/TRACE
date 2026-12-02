@@ -4,6 +4,7 @@
 
 import { invokeWebApi, type WebApiInvokeSuccess } from './invoke';
 import { invokeMcpTool } from '../mcp/mcpRegistry';
+import { buildBioImageProxyUrl } from './imageProxy';
 
 export type FederatedBioToolId =
   | 'all'
@@ -103,6 +104,61 @@ export type FederatedDataType =
   | '植物/作物'
   | '微生物';
 
+export type FederatedVisualKind =
+  | 'structure_3d'
+  | 'ppi_network'
+  | 'pathway_map'
+  | 'compound_2d'
+  | 'go_dag'
+  | 'alphafold_pae';
+
+export interface FederatedVisualAsset {
+  id: string;
+  kind: FederatedVisualKind;
+  title: string;
+  subtitle: string;
+  sourceName: string;
+  /** 经本地白名单代理后的安全图像地址（规避 CORS/Referer 拦截） */
+  imageUrl: string;
+  /** 上游权威站点原始图像地址 */
+  directImageUrl: string;
+  /** 交互式可视化门户窗口链接（如 RCSB 3D Mol*、AlphaFold 3D、STRING 互作网、Reactome 通路浏览器） */
+  interactiveUrl?: string;
+  interactiveLabel?: string;
+  tags?: string[];
+}
+
+export interface FederatedPortalWindow {
+  id: string;
+  label: string;
+  category: string;
+  description: string;
+  url: string;
+}
+
+export interface FederatedAnalytics {
+  publicationTimeline: Array<{ year: string; count: number; citations: number }>;
+  topCitedPapers: Array<{ title: string; year: string; citations: number; source: string; url?: string }>;
+  compoundProperties: Array<{
+    id: string;
+    name: string;
+    mw?: number;
+    logP?: number;
+    maxPhase?: number;
+    formula?: string;
+    imageUrl?: string;
+    url?: string;
+  }>;
+  proteinLengths: Array<{
+    accession: string;
+    name: string;
+    length: number;
+    reviewed: boolean;
+    pdbCount: number;
+    url?: string;
+  }>;
+}
+
 export interface FederatedHit {
   id: string;
   title: string;
@@ -116,6 +172,11 @@ export interface FederatedHit {
   tags: string[];
   score?: number;
   scoreLabel?: string;
+  /** 条目关联的科学缩略图（如 3D 结构渲染图、分子式 2D 图、KEGG/Reactome 通路图、GO 本体 DAG 图） */
+  thumbnailUrl?: string;
+  /** 交互式可视化窗口直链（用于卡片一键在侧边栏打开 3D/通路浏览器） */
+  interactiveUrl?: string;
+  interactiveLabel?: string;
   raw?: unknown;
 }
 
@@ -146,6 +207,12 @@ export interface FederatedSearchResponse {
     species: FederatedFacetBucket[];
   };
   hits: FederatedHit[];
+  /** 聚合来自外部权威数据库生成的科学图像（3D 结构、互作网络、通路图、分子图、GO 图等） */
+  visualGallery: FederatedVisualAsset[];
+  /** 基于本次命中实体的交互式可视化门户快捷窗口 */
+  portalLinks: FederatedPortalWindow[];
+  /** 面向多维科学图表（文献趋势、高引排行、化学空间散点、蛋白长度）的聚合指标 */
+  analytics: FederatedAnalytics;
 }
 
 export interface FederatedSearchDeps {
@@ -248,16 +315,21 @@ function normalizeGeneOntology(data: unknown): FederatedHit[] {
   return docs.slice(0, 6).map((item, idx) => {
     const r = asObj(item) || {};
     const goId = String(r.id || `GO-${idx + 1}`);
+    const isGo = /^GO:\d+$/.test(goId);
+    const chartDirect = isGo ? `https://www.ebi.ac.uk/QuickGO/services/ontology/go/terms/${encodeURIComponent(goId)}/chart` : undefined;
     return {
       id: `go:${goId}`,
       title: `${goId} · ${String(r.label || '')}`.trim(),
       subtitle: String(r.category || 'Gene Ontology'),
       description: stripHtml(r.label || goId),
-      url: /^GO:\d+/.test(goId) ? `https://amigo.geneontology.org/amigo/term/${encodeURIComponent(goId)}` : undefined,
+      url: isGo ? `https://www.ebi.ac.uk/QuickGO/term/${encodeURIComponent(goId)}` : undefined,
       sourceId: 'geneontology',
       sourceName: 'Gene Ontology',
       dataType: '基因',
       tags: ['GO Term', String(r.category || '')].filter(Boolean),
+      thumbnailUrl: chartDirect ? buildBioImageProxyUrl(chartDirect) : undefined,
+      interactiveUrl: isGo ? `https://www.ebi.ac.uk/QuickGO/term/${encodeURIComponent(goId)}` : undefined,
+      interactiveLabel: isGo ? 'QuickGO 交互图谱' : undefined,
       raw: r,
     };
   });
@@ -277,29 +349,50 @@ function normalizeUniProt(data: unknown): FederatedHit[] {
     const geneSym = asObj(asObj(genes[0])?.geneName)?.value;
     const org = asObj(r.organism);
     const species = org?.scientificName ? String(org.scientificName) : undefined;
+    const taxonId = typeof org?.taxonId === 'number' ? org.taxonId : undefined;
     const seq = asObj(r.sequence);
     const length = typeof seq?.length === 'number' ? seq.length : undefined;
     const reviewed = String(r.entryType || '').toLowerCase().includes('swiss-prot');
+    const xrefs = Array.isArray(r.uniProtKBCrossReferences) ? r.uniProtKBCrossReferences : [];
+    const pdbIds = xrefs
+      .map(x => asObj(x))
+      .filter(x => x && String(x.database || '').toUpperCase() === 'PDB' && typeof x.id === 'string')
+      .map(x => String(x!.id).toUpperCase())
+      .slice(0, 6);
+    const features = Array.isArray(r.features) ? r.features : [];
+    const firstPdb = pdbIds[0];
+    const thumbDirect = firstPdb
+      ? `https://cdn.rcsb.org/images/structures/${firstPdb.toLowerCase()}_assembly-1.jpeg`
+      : undefined;
     return {
       id: `uniprot:${acc}`,
       title: geneSym ? `${String(geneSym)} — ${titleName}` : titleName,
-      subtitle: `UniProt ${acc}${r.uniProtkbId ? ` (${r.uniProtkbId})` : ''}`,
+      subtitle: `UniProt ${acc}${r.uniProtkbId ? ` (${r.uniProtkbId})` : ''}${pdbIds.length > 0 ? ` · ${pdbIds.length} PDB` : ''}`,
       description: `${species || 'Unknown organism'}${length ? ` · 长度 ${length} aa` : ''}${reviewed ? ' · Swiss-Prot 已审编' : ''}`,
       url: `https://www.uniprot.org/uniprotkb/${encodeURIComponent(acc)}`,
       sourceId: 'uniprot',
       sourceName: 'UniProtKB',
       dataType: '蛋白',
       species,
-      tags: [reviewed ? 'Swiss-Prot' : 'TrEMBL', acc],
+      tags: [reviewed ? 'Swiss-Prot' : 'TrEMBL', acc, ...(firstPdb ? [`PDB:${firstPdb}`] : [])],
       score: length,
       scoreLabel: length ? '长度(aa)' : undefined,
+      thumbnailUrl: thumbDirect ? buildBioImageProxyUrl(thumbDirect) : undefined,
+      interactiveUrl: firstPdb
+        ? `https://www.rcsb.org/3d-view/${encodeURIComponent(firstPdb)}`
+        : `https://alphafold.ebi.ac.uk/entry/${encodeURIComponent(acc)}`,
+      interactiveLabel: firstPdb ? `3D 结构 (${firstPdb})` : 'AlphaFold 3D',
       raw: {
+        primaryAccession: acc,
         accession: acc,
         entryType: r.entryType,
         gene: geneSym,
         proteinName: titleName,
         organism: species,
+        taxonId,
         length,
+        pdbIds,
+        features,
         sequence: seq?.value,
         url: `https://www.uniprot.org/uniprotkb/${acc}`,
       },
@@ -338,6 +431,11 @@ function normalizeAlphaFold(data: unknown): FederatedHit[] {
     if (!r || !r.entryId) return [];
     const entryId = String(r.entryId);
     const acc = String(r.uniprotAccession || '');
+    const paeDirect = typeof r.paeImageUrl === 'string' && r.paeImageUrl.startsWith('https://')
+      ? r.paeImageUrl
+      : acc
+        ? `https://alphafold.ebi.ac.uk/files/AF-${encodeURIComponent(acc)}-F1-predicted_aligned_error_v4.png`
+        : undefined;
     return [{
       id: `alphafold:${entryId || idx}`,
       title: `${String(r.gene || acc || entryId)} · AlphaFold 3D 预测模型`,
@@ -349,6 +447,9 @@ function normalizeAlphaFold(data: unknown): FederatedHit[] {
       dataType: '结构模型',
       species: r.organismScientificName ? String(r.organismScientificName) : undefined,
       tags: ['3D Structure', acc].filter(Boolean),
+      thumbnailUrl: paeDirect ? buildBioImageProxyUrl(paeDirect) : undefined,
+      interactiveUrl: `https://alphafold.ebi.ac.uk/entry/${encodeURIComponent(acc || entryId)}`,
+      interactiveLabel: 'AlphaFold 3D 交互模型',
       raw: r,
     }];
   });
@@ -361,6 +462,7 @@ function normalizeRcsb(data: unknown): FederatedHit[] {
   const struct = asObj(r.struct);
   const info = asObj(r.rcsb_entry_info);
   const res = Array.isArray(info?.resolution_combined) ? Number(info.resolution_combined[0]) : undefined;
+  const imgDirect = `https://cdn.rcsb.org/images/structures/${id.toLowerCase()}_assembly-1.jpeg`;
   return [{
     id: `rcsb:${id}`,
     title: `PDB ${id} — ${String(struct?.title || id)}`,
@@ -373,6 +475,9 @@ function normalizeRcsb(data: unknown): FederatedHit[] {
     tags: ['PDB', id],
     score: Number.isFinite(res) ? Number(res!.toFixed(2)) : undefined,
     scoreLabel: Number.isFinite(res) ? '分辨率(Å)' : undefined,
+    thumbnailUrl: buildBioImageProxyUrl(imgDirect),
+    interactiveUrl: `https://www.rcsb.org/3d-view/${encodeURIComponent(id)}`,
+    interactiveLabel: 'RCSB Mol* 3D 视窗',
     raw: r,
   }];
 }
@@ -385,17 +490,24 @@ function normalizeKeggFind(text?: string, dbLabel = 'KEGG Pathway', dataType: Fe
     const id = (rawId || `kegg-${idx}`).trim();
     const desc = rest.join(' · ').trim() || id;
     const cleanId = id.replace(/^path:/, '');
+    const isPathway = dataType === '通路' || /^(?:map|ko|hsa|mmu|ath|osa|taes)\d{4,5}$/i.test(cleanId);
+    const pathwayImgDirect = isPathway ? `https://rest.kegg.jp/get/${encodeURIComponent(cleanId)}/image` : undefined;
     return {
       id: `kegg:${id}`,
       title: `${cleanId} — ${desc}`,
       subtitle: dbLabel,
       description: desc,
-      url: `https://www.kegg.jp/entry/${encodeURIComponent(cleanId)}`,
+      url: isPathway
+        ? `https://www.kegg.jp/pathway/${encodeURIComponent(cleanId)}`
+        : `https://www.kegg.jp/entry/${encodeURIComponent(cleanId)}`,
       sourceId: 'kegg',
       sourceName: 'KEGG',
       dataType,
       tags: ['KEGG', cleanId],
-      raw: { id, entry: cleanId, description: desc, url: `https://www.kegg.jp/entry/${cleanId}` },
+      thumbnailUrl: pathwayImgDirect ? buildBioImageProxyUrl(pathwayImgDirect) : undefined,
+      interactiveUrl: isPathway ? `https://www.kegg.jp/pathway/${encodeURIComponent(cleanId)}` : undefined,
+      interactiveLabel: isPathway ? 'KEGG 交互通路图' : undefined,
+      raw: { id, entry: cleanId, description: desc, pathwayImageUrl: pathwayImgDirect, url: `https://www.kegg.jp/entry/${cleanId}` },
     };
   });
 }
@@ -414,6 +526,10 @@ function normalizeReactome(data: unknown, sourceId: 'reactome' | 'plantreactome'
       const name = stripHtml(r.name || stId);
       const species = Array.isArray(r.species) ? String(r.species[0] || '') : (r.species ? String(r.species) : undefined);
       const baseHost = sourceId === 'plantreactome' ? 'https://plantreactome.gramene.org' : 'https://reactome.org';
+      const hasDiagram = /^R-[A-Z]{3}-\d+$/i.test(stId);
+      const diagramDirect = hasDiagram
+        ? `${baseHost}/ContentService/exporter/diagram/${encodeURIComponent(stId)}.png?quality=6`
+        : undefined;
       out.push({
         id: `${sourceId}:${stId}`,
         title: name,
@@ -425,6 +541,9 @@ function normalizeReactome(data: unknown, sourceId: 'reactome' | 'plantreactome'
         dataType: sourceId === 'plantreactome' ? '植物/作物' : '通路',
         species: species || undefined,
         tags: [String(r.exactType || 'Pathway'), stId],
+        thumbnailUrl: diagramDirect ? buildBioImageProxyUrl(diagramDirect) : undefined,
+        interactiveUrl: hasDiagram ? `${baseHost}/PathwayBrowser/#/${encodeURIComponent(stId)}` : undefined,
+        interactiveLabel: hasDiagram ? 'Reactome 通路浏览器' : undefined,
         raw: r,
       });
     }
@@ -444,6 +563,9 @@ function normalizeChembl(data: unknown): FederatedHit[] {
     const mw = Number(props?.full_mwt);
     const formula = props?.full_molformula ? String(props.full_molformula) : '';
     const name = String(r.pref_name || id);
+    const svgDirect = /^CHEMBL\d+$/i.test(id)
+      ? `https://www.ebi.ac.uk/chembl/api/data/image/${encodeURIComponent(id)}.svg`
+      : undefined;
     return {
       id: `chembl:${id}`,
       title: name,
@@ -456,12 +578,19 @@ function normalizeChembl(data: unknown): FederatedHit[] {
       tags: [id, ...(formula ? [formula] : [])],
       score: Number.isFinite(mw) ? Math.round(mw * 10) / 10 : undefined,
       scoreLabel: Number.isFinite(mw) ? '分子量(Da)' : undefined,
+      thumbnailUrl: svgDirect ? buildBioImageProxyUrl(svgDirect) : undefined,
+      interactiveUrl: `https://www.ebi.ac.uk/chembl/compound_report_card/${encodeURIComponent(id)}/`,
+      interactiveLabel: 'ChEMBL 药物报告',
       raw: {
+        molecule_chembl_id: id,
         chembl_id: id,
         name,
         formula,
         molecular_weight: Number.isFinite(mw) ? mw : undefined,
         alogp: props?.alogp,
+        hbd: props?.hbd,
+        hba: props?.hba,
+        psa: props?.psa,
         max_phase: r.max_phase,
         smiles: structs?.canonical_smiles,
         url: `https://www.ebi.ac.uk/chembl/compound_report_card/${id}/`,
@@ -478,6 +607,9 @@ function normalizePubChem(data: unknown): FederatedHit[] {
     const r = asObj(item) || {};
     const cid = String(r.CID || idx);
     const mw = Number(r.MolecularWeight);
+    const pngDirect = /^\d+$/.test(cid)
+      ? `https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/cid/${encodeURIComponent(cid)}/PNG?image_size=large`
+      : undefined;
     return {
       id: `pubchem:${cid}`,
       title: String(r.IUPACName || `PubChem CID ${cid}`),
@@ -490,6 +622,9 @@ function normalizePubChem(data: unknown): FederatedHit[] {
       tags: [`CID:${cid}`, String(r.MolecularFormula || '')].filter(Boolean),
       score: Number.isFinite(mw) ? Math.round(mw * 10) / 10 : undefined,
       scoreLabel: Number.isFinite(mw) ? '分子量(Da)' : undefined,
+      thumbnailUrl: pngDirect ? buildBioImageProxyUrl(pngDirect) : undefined,
+      interactiveUrl: /^\d+$/.test(cid) ? `https://pubchem.ncbi.nlm.nih.gov/compound/${encodeURIComponent(cid)}#section=3D-Conformer` : undefined,
+      interactiveLabel: 'PubChem 3D 构象',
       raw: r,
     };
   });
@@ -709,6 +844,403 @@ function normalizeAskWheat(parsed: unknown): FederatedHit[] {
   });
 }
 
+function buildVisualGalleryAndPortals(
+  query: string,
+  tool: FederatedBioToolId,
+  hits: FederatedHit[],
+): { visualGallery: FederatedVisualAsset[]; portalLinks: FederatedPortalWindow[] } {
+  const gallery: FederatedVisualAsset[] = [];
+  const seenImg = new Set<string>();
+  const pushVisual = (item: FederatedVisualAsset) => {
+    if (seenImg.has(item.directImageUrl) || gallery.length >= 16) return;
+    seenImg.add(item.directImageUrl);
+    gallery.push(item);
+  };
+
+  const portals: FederatedPortalWindow[] = [];
+  const seenPortal = new Set<string>();
+  const pushPortal = (item: FederatedPortalWindow) => {
+    if (seenPortal.has(item.url) || portals.length >= 10) return;
+    seenPortal.add(item.url);
+    portals.push(item);
+  };
+
+  let primaryGeneSymbol = '';
+  let primaryTaxonId = 9606;
+  let primaryEntrez = '';
+  let primaryUniprot = '';
+  let primaryPdb = '';
+  let primaryCid = '';
+  let primaryPathwayId = '';
+  let primaryReactomeId = '';
+
+  // 1. 提取实体标识符并直接收集命中条目的官方科学图像
+  for (const hit of hits) {
+    const raw = asObj(hit.raw);
+
+    if (hit.sourceId === 'mygene' && raw) {
+      if (!primaryGeneSymbol && typeof raw.symbol === 'string') primaryGeneSymbol = raw.symbol;
+      if (typeof raw.taxid === 'number' && primaryTaxonId === 9606) primaryTaxonId = raw.taxid;
+      if (!primaryEntrez && (typeof raw.entrezgene === 'number' || typeof raw.entrezgene === 'string')) {
+        primaryEntrez = String(raw.entrezgene);
+      }
+    }
+
+    if (hit.sourceId === 'uniprot' && raw) {
+      const acc = String(raw.primaryAccession || raw.accession || '');
+      const geneSym = typeof raw.gene === 'string' ? raw.gene : '';
+      if (!primaryUniprot && acc) primaryUniprot = acc;
+      if (!primaryGeneSymbol && geneSym) primaryGeneSymbol = geneSym;
+      if (typeof raw.taxonId === 'number' && primaryTaxonId === 9606) primaryTaxonId = raw.taxonId;
+      const pdbIds = Array.isArray(raw.pdbIds) ? raw.pdbIds.map(String) : [];
+      for (const pdbId of pdbIds.slice(0, 2)) {
+        if (!primaryPdb) primaryPdb = pdbId;
+        const direct = `https://cdn.rcsb.org/images/structures/${pdbId.toLowerCase()}_assembly-1.jpeg`;
+        pushVisual({
+          id: `pdb-3d:${pdbId}`,
+          kind: 'structure_3d',
+          title: `PDB ${pdbId} · 3D 晶体结构`,
+          subtitle: `${geneSym || acc} (${String(raw.organism || 'UniProt')})`,
+          sourceName: 'RCSB PDB',
+          imageUrl: buildBioImageProxyUrl(direct),
+          directImageUrl: direct,
+          interactiveUrl: `https://www.rcsb.org/3d-view/${encodeURIComponent(pdbId)}`,
+          interactiveLabel: '打开 Mol* 3D 视窗',
+          tags: ['PDB', pdbId, acc].filter(Boolean),
+        });
+      }
+    }
+
+    if (hit.sourceId === 'rcsb' && raw && typeof raw.rcsb_id === 'string') {
+      const pdbId = raw.rcsb_id.toUpperCase();
+      if (!primaryPdb) primaryPdb = pdbId;
+      const direct = `https://cdn.rcsb.org/images/structures/${pdbId.toLowerCase()}_assembly-1.jpeg`;
+      pushVisual({
+        id: `pdb-3d:${pdbId}`,
+        kind: 'structure_3d',
+        title: `PDB ${pdbId} · 生物组装体 3D 渲染`,
+        subtitle: hit.subtitle || hit.title,
+        sourceName: 'RCSB PDB',
+        imageUrl: buildBioImageProxyUrl(direct),
+        directImageUrl: direct,
+        interactiveUrl: `https://www.rcsb.org/3d-view/${encodeURIComponent(pdbId)}`,
+        interactiveLabel: '打开 Mol* 3D 视窗',
+        tags: ['PDB', pdbId],
+      });
+    }
+
+    if (hit.sourceId === 'alphafold' && raw) {
+      const acc = String(raw.uniprotAccession || '');
+      if (!primaryUniprot && acc) primaryUniprot = acc;
+      const paeDirect = typeof raw.paeImageUrl === 'string' && raw.paeImageUrl.startsWith('https://')
+        ? raw.paeImageUrl
+        : acc
+          ? `https://alphafold.ebi.ac.uk/files/AF-${encodeURIComponent(acc)}-F1-predicted_aligned_error_v4.png`
+          : '';
+      if (paeDirect) {
+        pushVisual({
+          id: `af-pae:${acc || hit.id}`,
+          kind: 'alphafold_pae',
+          title: `${String(raw.gene || acc)} · AlphaFold PAE 置信矩阵`,
+          subtitle: `${String(raw.entryId || acc)} · 预测比对误差热图`,
+          sourceName: 'AlphaFold DB',
+          imageUrl: buildBioImageProxyUrl(paeDirect),
+          directImageUrl: paeDirect,
+          interactiveUrl: `https://alphafold.ebi.ac.uk/entry/${encodeURIComponent(acc)}`,
+          interactiveLabel: '打开 AlphaFold 3D 视窗',
+          tags: ['AlphaFold', 'PAE', acc].filter(Boolean),
+        });
+      }
+    }
+
+    if (hit.sourceId === 'kegg' && raw && typeof raw.pathwayImageUrl === 'string') {
+      const cleanId = String(raw.entry || '');
+      if (!primaryPathwayId && cleanId) primaryPathwayId = cleanId;
+      pushVisual({
+        id: `kegg-map:${cleanId}`,
+        kind: 'pathway_map',
+        title: `${cleanId} · KEGG 通路图谱`,
+        subtitle: String(raw.description || hit.description),
+        sourceName: 'KEGG',
+        imageUrl: buildBioImageProxyUrl(raw.pathwayImageUrl),
+        directImageUrl: raw.pathwayImageUrl,
+        interactiveUrl: `https://www.kegg.jp/pathway/${encodeURIComponent(cleanId)}`,
+        interactiveLabel: '打开 KEGG 交互通路图',
+        tags: ['KEGG', cleanId],
+      });
+    }
+
+    if ((hit.sourceId === 'reactome' || hit.sourceId === 'plantreactome') && raw && typeof raw.stId === 'string') {
+      const stId = raw.stId;
+      if (/^R-[A-Z]{3}-\d+$/i.test(stId)) {
+        if (!primaryReactomeId) primaryReactomeId = stId;
+        const baseHost = hit.sourceId === 'plantreactome' ? 'https://plantreactome.gramene.org' : 'https://reactome.org';
+        const direct = `${baseHost}/ContentService/exporter/diagram/${encodeURIComponent(stId)}.png?quality=6`;
+        pushVisual({
+          id: `reactome-diag:${stId}`,
+          kind: 'pathway_map',
+          title: `${hit.title} · 通路流程图`,
+          subtitle: `${stId}${hit.species ? ` · ${hit.species}` : ''}`,
+          sourceName: hit.sourceName,
+          imageUrl: buildBioImageProxyUrl(direct),
+          directImageUrl: direct,
+          interactiveUrl: `${baseHost}/PathwayBrowser/#/${encodeURIComponent(stId)}`,
+          interactiveLabel: '打开 Reactome 通路浏览器',
+          tags: [hit.sourceName, stId],
+        });
+      }
+    }
+
+    if (hit.sourceId === 'pubchem' && raw && raw.CID) {
+      const cid = String(raw.CID);
+      if (!primaryCid && /^\d+$/.test(cid)) primaryCid = cid;
+      if (/^\d+$/.test(cid)) {
+        const direct = `https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/cid/${encodeURIComponent(cid)}/PNG?image_size=large`;
+        pushVisual({
+          id: `pubchem-2d:${cid}`,
+          kind: 'compound_2d',
+          title: `${hit.title} · 2D 化学结构`,
+          subtitle: `PubChem CID ${cid}${raw.MolecularFormula ? ` · ${String(raw.MolecularFormula)}` : ''}`,
+          sourceName: 'PubChem',
+          imageUrl: buildBioImageProxyUrl(direct),
+          directImageUrl: direct,
+          interactiveUrl: `https://pubchem.ncbi.nlm.nih.gov/compound/${encodeURIComponent(cid)}#section=3D-Conformer`,
+          interactiveLabel: '打开 PubChem 3D 构象',
+          tags: [`CID:${cid}`, String(raw.MolecularFormula || '')].filter(Boolean),
+        });
+      }
+    }
+
+    if (hit.sourceId === 'chembl' && raw && typeof raw.molecule_chembl_id === 'string') {
+      const id = raw.molecule_chembl_id;
+      if (/^CHEMBL\d+$/i.test(id)) {
+        const direct = `https://www.ebi.ac.uk/chembl/api/data/image/${encodeURIComponent(id)}.svg`;
+        pushVisual({
+          id: `chembl-2d:${id}`,
+          kind: 'compound_2d',
+          title: `${hit.title} · 分子结构 (SVG)`,
+          subtitle: `${id}${raw.formula ? ` · ${String(raw.formula)}` : ''}`,
+          sourceName: 'ChEMBL',
+          imageUrl: buildBioImageProxyUrl(direct),
+          directImageUrl: direct,
+          interactiveUrl: `https://www.ebi.ac.uk/chembl/compound_report_card/${encodeURIComponent(id)}/`,
+          interactiveLabel: '打开 ChEMBL 药化卡片',
+          tags: [id, String(raw.formula || '')].filter(Boolean),
+        });
+      }
+    }
+
+    if (hit.sourceId === 'geneontology' && raw && typeof raw.id === 'string' && /^GO:\d+$/.test(raw.id)) {
+      const goId = raw.id;
+      const direct = `https://www.ebi.ac.uk/QuickGO/services/ontology/go/terms/${encodeURIComponent(goId)}/chart`;
+      pushVisual({
+        id: `quickgo:${goId}`,
+        kind: 'go_dag',
+        title: `${goId} · GO 本体层级 DAG 图`,
+        subtitle: String(raw.label || goId),
+        sourceName: 'EBI QuickGO',
+        imageUrl: buildBioImageProxyUrl(direct),
+        directImageUrl: direct,
+        interactiveUrl: `https://www.ebi.ac.uk/QuickGO/term/${encodeURIComponent(goId)}`,
+        interactiveLabel: '打开 QuickGO 交互图谱',
+        tags: ['GO DAG', goId],
+      });
+    }
+  }
+
+  // 2. 自动为基因/蛋白检索合成 STRING-db 高清蛋白互作网络图（真实外部 API 实时生成 PNG）
+  const ppiCandidate = primaryGeneSymbol
+    || ((tool === 'all' || tool === 'gene' || tool === 'protein' || tool === 'pathway') && /^[A-Za-z][A-Za-z0-9_-]{1,18}$/.test(query) && !PDB_ID_RE.test(query) ? query : '');
+  if (ppiCandidate && (tool === 'all' || tool === 'gene' || tool === 'protein' || tool === 'pathway')) {
+    const stringDirect = `https://string-db.org/api/highres_image/network?identifiers=${encodeURIComponent(ppiCandidate)}&species=${primaryTaxonId}&network_flavor=confidence&add_white_nodes=8`;
+    pushVisual({
+      id: `string-ppi:${ppiCandidate}:${primaryTaxonId}`,
+      kind: 'ppi_network',
+      title: `${ppiCandidate} · STRING 蛋白互作网络 (PPI)`,
+      subtitle: `NCBI TaxID ${primaryTaxonId} · 置信度互作边（前 8 个高置信互作伙伴）`,
+      sourceName: 'STRING-db',
+      imageUrl: buildBioImageProxyUrl(stringDirect),
+      directImageUrl: stringDirect,
+      interactiveUrl: `https://string-db.org/cgi/network?identifiers=${encodeURIComponent(ppiCandidate)}&species=${primaryTaxonId}`,
+      interactiveLabel: '打开 STRING 交互网络',
+      tags: ['PPI Network', ppiCandidate],
+    });
+  }
+
+  // 3. 若命中 UniProt 但尚未生成 AlphaFold PAE，补充 AlphaFold PAE 误差矩阵图
+  if (primaryUniprot && !gallery.some(v => v.kind === 'alphafold_pae')) {
+    const paeDirect = `https://alphafold.ebi.ac.uk/files/AF-${encodeURIComponent(primaryUniprot)}-F1-predicted_aligned_error_v4.png`;
+    pushVisual({
+      id: `af-pae-auto:${primaryUniprot}`,
+      kind: 'alphafold_pae',
+      title: `${primaryGeneSymbol || primaryUniprot} · AlphaFold PAE 置信矩阵`,
+      subtitle: `AF-${primaryUniprot}-F1 · 结构域相对位置置信度热图`,
+      sourceName: 'AlphaFold DB',
+      imageUrl: buildBioImageProxyUrl(paeDirect),
+      directImageUrl: paeDirect,
+      interactiveUrl: `https://alphafold.ebi.ac.uk/entry/${encodeURIComponent(primaryUniprot)}`,
+      interactiveLabel: '打开 AlphaFold 3D 视窗',
+      tags: ['AlphaFold', primaryUniprot],
+    });
+  }
+
+  // 4. 构建上下文交互式门户视窗列表（一键在侧边栏 WebPanel 打开权威交互界面）
+  if (primaryPdb) {
+    pushPortal({
+      id: `portal-rcsb-${primaryPdb}`,
+      label: `RCSB Mol* 3D (${primaryPdb})`,
+      category: '3D 结构',
+      description: '交互式旋转/测量蛋白三维晶体结构与配体口袋',
+      url: `https://www.rcsb.org/3d-view/${encodeURIComponent(primaryPdb)}`,
+    });
+  }
+  if (primaryUniprot) {
+    pushPortal({
+      id: `portal-af-${primaryUniprot}`,
+      label: `AlphaFold 3D (${primaryUniprot})`,
+      category: '3D 预测',
+      description: '交互式 pLDDT 置信度着色 3D 模型与 PAE 矩阵',
+      url: `https://alphafold.ebi.ac.uk/entry/${encodeURIComponent(primaryUniprot)}`,
+    });
+  }
+  if (ppiCandidate) {
+    pushPortal({
+      id: `portal-string-${ppiCandidate}`,
+      label: `STRING 互作网 (${ppiCandidate})`,
+      category: '蛋白互作',
+      description: '交互式蛋白互作网络、功能富集与共表达视图',
+      url: `https://string-db.org/cgi/network?identifiers=${encodeURIComponent(ppiCandidate)}&species=${primaryTaxonId}`,
+    });
+  }
+  if (primaryEntrez) {
+    pushPortal({
+      id: `portal-gdv-${primaryEntrez}`,
+      label: `NCBI 基因组浏览器`,
+      category: '基因组',
+      description: '查看外显子/内含子轨道、变异与转录本剪接结构',
+      url: `https://www.ncbi.nlm.nih.gov/gdv/browser/gene/?id=${encodeURIComponent(primaryEntrez)}`,
+    });
+  }
+  if (primaryGeneSymbol && primaryTaxonId === 9606) {
+    pushPortal({
+      id: `portal-hpa-${primaryGeneSymbol}`,
+      label: `Human Protein Atlas (${primaryGeneSymbol})`,
+      category: '组织表达',
+      description: '查看人体各组织 RNA/蛋白表达图谱与免疫组化显微图像',
+      url: `https://www.proteinatlas.org/search/${encodeURIComponent(primaryGeneSymbol)}`,
+    });
+  }
+  if (primaryPathwayId) {
+    pushPortal({
+      id: `portal-kegg-${primaryPathwayId}`,
+      label: `KEGG 交互通路 (${primaryPathwayId})`,
+      category: '代谢/信号通路',
+      description: '交互式点击通路节点查看基因、酶和化合物注释',
+      url: `https://www.kegg.jp/pathway/${encodeURIComponent(primaryPathwayId)}`,
+    });
+  }
+  if (primaryReactomeId) {
+    pushPortal({
+      id: `portal-reactome-${primaryReactomeId}`,
+      label: `Reactome 通路浏览器`,
+      category: '信号通路',
+      description: '缩放浏览细胞亚区室反应级联与分子复合物',
+      url: `https://reactome.org/PathwayBrowser/#/${encodeURIComponent(primaryReactomeId)}`,
+    });
+  }
+  if (primaryCid) {
+    pushPortal({
+      id: `portal-pubchem-${primaryCid}`,
+      label: `PubChem 3D 构象 (CID ${primaryCid})`,
+      category: '化合物 3D',
+      description: '查看 3D 分子构象、GHS 安全性与生物活性测定数据',
+      url: `https://pubchem.ncbi.nlm.nih.gov/compound/${encodeURIComponent(primaryCid)}#section=3D-Conformer`,
+    });
+  }
+
+  return { visualGallery: gallery, portalLinks: portals };
+}
+
+function buildAnalytics(hits: FederatedHit[]): FederatedAnalytics {
+  const yearMap = new Map<string, { count: number; citations: number }>();
+  const papers: FederatedAnalytics['topCitedPapers'] = [];
+  const compounds: FederatedAnalytics['compoundProperties'] = [];
+  const proteins: FederatedAnalytics['proteinLengths'] = [];
+  const seenCompounds = new Set<string>();
+  const seenProteins = new Set<string>();
+
+  for (const hit of hits) {
+    const raw = asObj(hit.raw);
+    if (hit.dataType === '文献') {
+      const yearMatch = String(raw?.pubYear || raw?.publication_year || hit.tags.find(t => /^(?:19|20)\d{2}$/.test(t)) || '').match(/(?:19|20)\d{2}/);
+      const year = yearMatch ? yearMatch[0] : '';
+      const cites = typeof hit.score === 'number' && Number.isFinite(hit.score) ? hit.score : 0;
+      if (year) {
+        const cur = yearMap.get(year) || { count: 0, citations: 0 };
+        cur.count += 1;
+        cur.citations += cites;
+        yearMap.set(year, cur);
+      }
+      papers.push({
+        title: hit.title,
+        year: year || '—',
+        citations: cites,
+        source: hit.sourceName,
+        url: hit.url,
+      });
+    } else if (hit.dataType === '化合物' && raw) {
+      const id = String(raw.molecule_chembl_id || raw.chembl_id || (raw.CID ? `CID:${raw.CID}` : hit.id));
+      if (!seenCompounds.has(id)) {
+        seenCompounds.add(id);
+        const mwNum = Number(raw.molecular_weight ?? raw.MolecularWeight);
+        const logPNum = Number(raw.alogp ?? raw.XLogP);
+        const phaseNum = Number(raw.max_phase);
+        compounds.push({
+          id,
+          name: hit.title,
+          mw: Number.isFinite(mwNum) && mwNum > 0 ? Math.round(mwNum * 10) / 10 : undefined,
+          logP: Number.isFinite(logPNum) ? Math.round(logPNum * 100) / 100 : undefined,
+          maxPhase: Number.isFinite(phaseNum) ? phaseNum : undefined,
+          formula: String(raw.formula || raw.MolecularFormula || '') || undefined,
+          imageUrl: hit.thumbnailUrl,
+          url: hit.url,
+        });
+      }
+    } else if (hit.sourceId === 'uniprot' && raw) {
+      const acc = String(raw.primaryAccession || raw.accession || hit.id);
+      const length = Number(raw.length);
+      if (!seenProteins.has(acc) && Number.isFinite(length) && length > 0) {
+        seenProteins.add(acc);
+        const pdbCount = Array.isArray(raw.pdbIds) ? raw.pdbIds.length : 0;
+        proteins.push({
+          accession: acc,
+          name: hit.title,
+          length,
+          reviewed: String(raw.entryType || '').toLowerCase().includes('swiss-prot'),
+          pdbCount,
+          url: hit.url,
+        });
+      }
+    }
+  }
+
+  const publicationTimeline = [...yearMap.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .slice(-12)
+    .map(([year, stats]) => ({ year, count: stats.count, citations: stats.citations }));
+
+  const topCitedPapers = papers
+    .sort((a, b) => b.citations - a.citations)
+    .slice(0, 8);
+
+  return {
+    publicationTimeline,
+    topCitedPapers,
+    compoundProperties: compounds.slice(0, 10),
+    proteinLengths: proteins.sort((a, b) => b.length - a.length).slice(0, 8),
+  };
+}
+
 function buildFacets(hits: FederatedHit[]): FederatedSearchResponse['facets'] {
   const tally = (extractor: (h: FederatedHit) => string | undefined): FederatedFacetBucket[] => {
     const map = new Map<string, number>();
@@ -812,7 +1344,7 @@ export async function runFederatedBioSearch(
     },
   };
 
-  const UNIPROT_COMPACT_FIELDS = 'accession,id,protein_name,gene_names,organism_name,length,reviewed';
+  const UNIPROT_COMPACT_FIELDS = 'accession,id,protein_name,gene_names,organism_name,length,reviewed,xref_pdb,ft_domain';
 
   const keggSmartTask: SourceTask = {
     sourceId: 'kegg',
@@ -923,6 +1455,9 @@ export async function runFederatedBioSearch(
     allHits.push(...res.hits);
   }
 
+  const { visualGallery, portalLinks } = buildVisualGalleryAndPortals(query, tool, allHits);
+  const analytics = buildAnalytics(allHits);
+
   return {
     query,
     tool,
@@ -931,5 +1466,8 @@ export async function runFederatedBioSearch(
     sources,
     facets: buildFacets(allHits),
     hits: allHits,
+    visualGallery,
+    portalLinks,
+    analytics,
   };
 }

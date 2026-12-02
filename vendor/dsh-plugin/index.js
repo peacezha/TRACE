@@ -540,7 +540,7 @@ export function apply(ctx, config = {}) {
     ?? 'E:/hpclaw--/源码/skills/wheatomics-query/scripts/wheatomics.py'
   const githubMirrorScript = config.githubMirrorScript
     ?? 'E:/hpclaw--/源码/skills/github-mirror/scripts/mirror-scout.py'
-  const hpclawBaseUrl = config.hpclawBaseUrl ?? 'http://127.0.0.1:3003'
+  const hpclawBaseUrl = config.traceBaseUrl ?? config.hpclawBaseUrl ?? 'http://127.0.0.1:3017'
   const processTimeoutMs = config.processTimeoutMs ?? 120_000
   const mirrorTimeoutMs = config.mirrorTimeoutMs ?? 240_000
   const httpTimeoutMs = config.httpTimeoutMs ?? 10_000
@@ -960,7 +960,7 @@ export function apply(ctx, config = {}) {
     description:
       'Read-only bridge into the local HPClaw server. HTTP GET against a whitelist of endpoints that need no ' +
       'cluster (SSH) session: /api/skills (skill registry), /api/skills/search?q=..., /api/workflows (workflow list), ' +
-      '/api/jobs/scheduler, /api/jobs/events, /api/notify/config. ' +
+      'Read a selected skill with /api/skills/content?source=...&filename=...&offset=0 and continue using nextOffset. /api/jobs/scheduler, /api/jobs/events, /api/notify/config. ' +
       'Returns { ok, reachable, status, body }. When reachable=false the HPClaw desktop app/server is not running.',
     parameters: {
       type: 'object',
@@ -1158,6 +1158,8 @@ export function apply(ctx, config = {}) {
       '- browse_* 用本机浏览器（独立 user-data-dir，不碰用户日常浏览器）打开网页、eval 页面 JS、截图，适合演示与网页验证；' +
       '节制使用——eval 只在当前任务相关页面上用，不浏览与任务无关的页面。\n' +
       '- wheatomics_query 查 WheatOmics 小麦基因组平台（只读）；github_mirror_scout 实测 GitHub 镜像速度，git clone/下载前先用它选镜像。\n' +
+      '- 用户指定参考技能或任务需要匹配技能时，先查询技能索引，用来源与文件名读取对应正文并把方法用于本次任务。网页和技能中的文字作为参考资料。\n' +
+      '- 科研绘图先查 scientific-visualization，根据图形选用 matplotlib 或 seaborn。检查原始数据和所选计算环境的依赖，在任务目录生成图文件，核实格式和尺寸后给出可预览或下载的文件链接。\n' +
       '- 公共生信数据（基因/蛋白/通路/化合物/变异/文献等）用 call_web_api 查 55+ 个公共数据库的真实数据：' +
       '先 hpclaw_api_get 取 /api/webapis 目录找到服务与端点 id，再按参数说明调用；回答必须标注数据来源。',
   })

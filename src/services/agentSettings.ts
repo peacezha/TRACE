@@ -80,5 +80,8 @@ export function saveAgentSettings(value: unknown): AgentSettings {
   const valueToSave = JSON.stringify({ version: STORAGE_VERSION, ...normalized });
   if (isPublicWeb()) savePublicPreference(STORAGE_KEY, valueToSave);
   else localStorage.setItem(STORAGE_KEY, valueToSave);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('trace_lab-agent-settings-change', { detail: normalized }));
+  }
   return normalized;
 }

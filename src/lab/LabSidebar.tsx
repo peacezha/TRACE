@@ -19,6 +19,7 @@ import {
   LayoutPanelLeft,
   List,
   LoaderCircle,
+  LogOut,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
@@ -46,6 +47,7 @@ type Props = React.ComponentProps<typeof WorkbenchSidebar> & {
   clusterJobsBySession?: Record<string, AllClusterJobsEntry>;
   onOpenClusterJobs?: (sessionId: string) => void;
   onReconnectCluster?: (sessionId: string) => void;
+  onDisconnectCluster?: (sessionId: string) => void;
 };
 
 const statusLabels = { ready: '待开始', running: '进行中', waiting: '等待输入', done: '已完成' };
@@ -67,6 +69,7 @@ export default function LabSidebar(props: Props) {
   const [filesExpanded, setFilesExpanded] = useState(true);
   const [projectDialog, setProjectDialog] = useState<false | 'new' | 'rename' | 'delete'>(false);
   const [confirmDeleteTaskId, setConfirmDeleteTaskId] = useState<string | null>(null);
+  const [confirmDisconnectClusterId, setConfirmDisconnectClusterId] = useState<string | null>(null);
   const [overview, setOverview] = useState(false);
   const [overviewQuery, setOverviewQuery] = useState('');
   const [overviewStatus, setOverviewStatus] = useState<keyof typeof statusLabels | 'all'>('all');
@@ -555,44 +558,87 @@ export default function LabSidebar(props: Props) {
                   const jobEntry = target.kind === 'cluster' ? props.clusterJobsBySession?.[target.id] : undefined;
                   const connState = target.kind === 'cluster' ? (target.connectionState ?? 'connected') : 'connected';
                   const isDisconnected = target.kind === 'cluster' && connState !== 'connected';
+                  const confirmingExit = confirmDisconnectClusterId === target.id;
                   return (
                     <div key={target.id} className="lab-target-item">
-                      <button
-                        type="button"
-                        aria-pressed={target.id === props.activeComputeTargetId}
-                        onClick={() => props.onSelectComputeTarget(target.id)}
-                      >
-                        <Cpu size={16} />
-                        <span>
-                          <b className="flex items-center gap-1.5">
-                            {target.kind === 'cluster' && (
-                              <span
-                                className={`lab-status-dot${
-                                  connState === 'connected'
-                                    ? ' is-online'
-                                    : connState === 'reconnecting'
-                                      ? ' is-reconnecting'
-                                      : ' is-offline'
-                                }`}
-                              />
+                      <div className="lab-target-row">
+                        <button
+                          type="button"
+                          className="lab-target-main"
+                          aria-pressed={target.id === props.activeComputeTargetId}
+                          onClick={() => props.onSelectComputeTarget(target.id)}
+                        >
+                          <Cpu size={16} />
+                          <span>
+                            <b className="flex items-center gap-1.5">
+                              {target.kind === 'cluster' && (
+                                <span
+                                  className={`lab-status-dot${
+                                    connState === 'connected'
+                                      ? ' is-online'
+                                      : connState === 'reconnecting'
+                                        ? ' is-reconnecting'
+                                        : ' is-offline'
+                                  }`}
+                                />
+                              )}
+                              <span className="truncate">{target.kind === 'local' ? '本地计算' : target.label}</span>
+                            </b>
+                            <small>{target.kind === 'local' ? '在本机工作区运行任务' : target.detail}</small>
+                            {isDisconnected && target.disconnectError && (
+                              <small className="lab-target-error" title={target.disconnectError}>
+                                {target.disconnectError}
+                              </small>
                             )}
-                            <span className="truncate">{target.kind === 'local' ? '本地计算' : target.label}</span>
-                          </b>
-                          <small>{target.kind === 'local' ? '在本机工作区运行任务' : target.detail}</small>
-                          {isDisconnected && target.disconnectError && (
-                            <small className="lab-target-error" title={target.disconnectError}>
-                              {target.disconnectError}
-                            </small>
-                          )}
-                          {jobEntry && !jobEntry.error && connState === 'connected' && (
-                            <span className="lab-target-jobs-row">
-                              <em className="is-run">运行 {jobEntry.running}</em>
-                              <em className="is-pend">排队 {jobEntry.pending}</em>
-                            </span>
-                          )}
-                        </span>
-                        {target.id === props.activeComputeTargetId && <Check size={15} />}
-                      </button>
+                            {jobEntry && !jobEntry.error && connState === 'connected' && (
+                              <span className="lab-target-jobs-row">
+                                <em className="is-run">运行 {jobEntry.running}</em>
+                                <em className="is-pend">排队 {jobEntry.pending}</em>
+                              </span>
+                            )}
+                          </span>
+                          {target.id === props.activeComputeTargetId && <Check size={15} />}
+                        </button>
+                        {target.kind === 'cluster' && props.onDisconnectCluster && (
+                          confirmingExit ? (
+                            <div className="lab-target-exit-confirm">
+                              <button
+                                type="button"
+                                className="lab-task-confirm-yes"
+                                aria-label={`确认退出集群 ${target.label}`}
+                                onClick={() => {
+                                  setConfirmDisconnectClusterId(null);
+                                  props.onDisconnectCluster?.(target.id);
+                                }}
+                              >
+                                退出
+                              </button>
+                              <button
+                                type="button"
+                                className="lab-task-confirm-no"
+                                aria-label="取消退出集群"
+                                onClick={() => setConfirmDisconnectClusterId(null)}
+                              >
+                                <X size={12} />
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              className="lab-target-exit-btn"
+                              title={`退出并移除集群 ${target.label}`}
+                              aria-label={`退出集群 ${target.label}`}
+                              data-testid={`sidebar-disconnect-cluster-${target.id}`}
+                              onClick={event => {
+                                event.stopPropagation();
+                                setConfirmDisconnectClusterId(target.id);
+                              }}
+                            >
+                              <LogOut size={13} />
+                            </button>
+                          )
+                        )}
+                      </div>
                       {isDisconnected && props.onReconnectCluster && (
                         <button
                           type="button"

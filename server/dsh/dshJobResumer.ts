@@ -187,9 +187,9 @@ export async function maybeResumeAgent(evt: ResumeJobEvent, deps: ResumeAgentDep
 }
 
 async function runResume(evt: ResumeJobEvent, binding: JobAgentBinding, deps: ResumeAgentDeps): Promise<void> {
-  const jobId = /^[\d._]+$/.test(evt.jobId) ? evt.jobId : '';
+  const jobId = /^[A-Za-z0-9._-]+$/.test(evt.jobId) ? evt.jobId : '';
   // 输出摘要：失败不阻塞（空串）。
-  const tail = jobId
+  const tail = jobId && /^\d+(?:[._]\d+)?$/.test(jobId)
     ? await deps.exec(evt.sessionId, `bpeek ${jobId} | tail -60`, 20_000).catch(() => '')
     : '';
 
@@ -247,9 +247,19 @@ async function runResume(evt: ResumeJobEvent, binding: JobAgentBinding, deps: Re
   bindDshSession({
     dshSessionId: sessionId,
     sshSessionId: evt.sessionId,
+    connectionKey: binding.connectionKey,
     workspaceRoot: binding.workspace || deps.dataRoot,
     conversationKey: binding.conversationKey,
     confirmationPolicy: binding.confirmationPolicy || 'dangerous',
+    resume: {
+      conversationId: binding.conversationId,
+      locale: binding.locale || 'zh-CN',
+      profile: {
+        provider: binding.profile?.provider || 'deepseek',
+        model: binding.profile?.model || 'deepseek-v4-pro',
+        baseUrl: binding.profile?.baseUrl,
+      },
+    },
   });
 
   const wakeText = buildWakeText(binding, evt.jobId, evt.status, tail);

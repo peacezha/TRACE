@@ -46,4 +46,4 @@ export const NCPGR_RULES_EN = `NCPGR rules:
 - Queues: normal(6-10G), smp(12-20G), high(11-15G), q2680v2, gpu, interactive(48h).
 - module av <soft> then module load <module/version>. Never assume PATH.
 - >2min operations must use bsub.
-- After bsub: report job ID, ask if monitor needed.`;
+- After bsub: report job ID; background monitoring auto-tracks completion and resumes the task (never ask if monitoring is needed).`;

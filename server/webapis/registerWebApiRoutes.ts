@@ -7,6 +7,7 @@ import { getWebApiService, WEB_API_CATEGORY_LABELS, WEB_API_SERVICES, type WebAp
 import { invokeWebApi, summarizeWebApiService } from './invoke';
 import { getCachedProbeAll, probeAllWebApis, probeWebApi, type WebApiProbeResult } from './health';
 import { FEDERATED_BIO_TOOLS, runFederatedBioSearch, type FederatedBioToolId } from './federatedSearch';
+import { fetchProxiedBioImage } from './imageProxy';
 
 function isLoopbackRequest(req: Request): boolean {
   const address = req.socket.remoteAddress || '';
@@ -65,9 +66,28 @@ export function registerWebApiRoutes(app: Express): void {
     });
   });
 
-  // 联邦生信可视化检索：仿照 askWheat，单次检索并发聚合多库并返回分面与结构化记录。
+  // 联邦生信可视化检索：单次检索并发聚合多库并返回分面、结构化记录与科学图像画廊。
   app.get('/api/webapis/tools', loopbackOnly, (_req, res) => {
     res.json({ tools: FEDERATED_BIO_TOOLS });
+  });
+
+  // 受白名单保护的外部科学图像代理（RCSB PDB / AlphaFold / STRING / KEGG / Reactome / PubChem / ChEMBL / QuickGO 等）
+  app.get('/api/webapis/image-proxy', loopbackOnly, async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    if (!rawUrl) {
+      res.status(400).json({ ok: false, error: 'missing url parameter' });
+      return;
+    }
+    const result = await fetchProxiedBioImage(rawUrl);
+    if (result.ok === false) {
+      res.status(result.status).json({ ok: false, error: result.message });
+      return;
+    }
+    res.setHeader('Content-Type', result.contentType);
+    res.setHeader('Content-Length', String(result.buffer.length));
+    res.setHeader('Cache-Control', 'public, max-age=900');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.end(result.buffer);
   });
 
   app.post('/api/webapis/federated', loopbackOnly, async (req, res) => {

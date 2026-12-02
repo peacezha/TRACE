@@ -17,6 +17,8 @@ export type LocalWorkspaceFailure =
   | 'binary'     // 二进制文件不支持文本读取
   | 'notdir'     // 列举目标不是目录
   | 'notfile'    // 读取目标不是文件
+  | 'ambiguous'  // 精确编辑匹配多处
+  | 'toolarge'   // 文件过大
   | 'blocked';   // 命中危险命令黑名单
 
 /** 带失败类别的本地工作区错误：工具层据此把原因回传给模型 */
@@ -276,6 +278,153 @@ export function writeLocalWorkspaceFile(
   return { path: relPath, bytes: Buffer.byteLength(content, 'utf8') };
 }
 
+export interface LocalWorkspaceEditResult {
+  path: string;
+  replacements: number;
+  bytes: number;
+}
+
+/**
+ * 精确文本替换编辑工作区内已有文件：默认要求 oldText 唯一命中，避免误替换。
+ */
+export function editLocalWorkspaceFile(
+  root: string,
+  relPath: string,
+  oldText: string,
+  newText: string,
+  options: { replaceAll?: boolean } = {},
+): LocalWorkspaceEditResult {
+  if (!oldText) {
+    throw new LocalWorkspaceError('required', 'oldText 不能为空');
+  }
+  const target = resolveWorkspaceEntry(root, relPath);
+  if (!fs.existsSync(target)) {
+    throw new LocalWorkspaceError('notfound', `文件不存在：${relPath}`);
+  }
+  const stat = fs.statSync(target);
+  if (stat.isDirectory()) {
+    throw new LocalWorkspaceError('notfile', `目标是目录，不能作为文件编辑：${relPath}`);
+  }
+  if (stat.size > 4 * 1024 * 1024) {
+    throw new LocalWorkspaceError('toolarge', `文件超过 4MB，不适合直接文本替换：${relPath}`);
+  }
+  const original = fs.readFileSync(target, 'utf8');
+  const parts = original.split(oldText);
+  const occurrences = parts.length - 1;
+  if (occurrences === 0) {
+    throw new LocalWorkspaceError('notfound', `未在 ${relPath} 中找到完全匹配的 oldText，请先 read_local_file 核对精确文本。`);
+  }
+  if (occurrences > 1 && !options.replaceAll) {
+    throw new LocalWorkspaceError('ambiguous', `在 ${relPath} 中找到 ${occurrences} 处匹配的 oldText；请提供更多上下文行使其唯一，或传 replaceAll=true。`);
+  }
+  const updated = options.replaceAll
+    ? parts.join(newText)
+    : `${parts[0]}${newText}${parts.slice(1).join(oldText)}`;
+  fs.writeFileSync(target, updated, 'utf8');
+  return {
+    path: relPath,
+    replacements: options.replaceAll ? occurrences : 1,
+    bytes: Buffer.byteLength(updated, 'utf8'),
+  };
+}
+
+export interface LocalWorkspaceSearchHit {
+  path: string;
+  line?: number;
+  snippet?: string;
+}
+
+const SEARCH_IGNORE_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.venv', '__pycache__', '.next']);
+
+function globMatch(filePath: string, pattern: string): boolean {
+  const norm = filePath.replace(/\\/g, '/').toLowerCase();
+  const pat = pattern.trim().replace(/\\/g, '/').toLowerCase();
+  if (!pat) return true;
+  if (!/[*?]/.test(pat)) return norm.includes(pat);
+  const escaped = pat
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*\*/g, '::DOUBLE_STAR::')
+    .replace(/\*/g, '[^/]*')
+    .replace(/::DOUBLE_STAR::/g, '.*')
+    .replace(/\?/g, '.');
+  try {
+    return new RegExp(`(?:^|/)${escaped}$`, 'i').test(norm);
+  } catch {
+    return norm.includes(pat);
+  }
+}
+
+/**
+ * 在工作区内按文件名通配符（pattern）或文本内容（text）递归检索文件。
+ */
+export function searchLocalWorkspaceFiles(
+  root: string,
+  options: { subPath?: string; pattern?: string; text?: string; maxResults?: number } = {},
+): { hits: LocalWorkspaceSearchHit[]; truncated: boolean; scannedFiles: number } {
+  const startDir = options.subPath ? resolveWorkspaceEntry(root, options.subPath) : resolveWorkspaceRoot(root);
+  if (!fs.existsSync(startDir) || !fs.statSync(startDir).isDirectory()) {
+    throw new LocalWorkspaceError('notdir', `目录不存在：${options.subPath || '.'}`);
+  }
+  const maxResults = Math.max(1, Math.min(200, Math.floor(options.maxResults ?? 60)));
+  const hits: LocalWorkspaceSearchHit[] = [];
+  let truncated = false;
+  let scannedFiles = 0;
+  const maxScanFiles = 4000;
+  const searchNeedle = options.text?.trim() || '';
+  const searchLower = searchNeedle.toLowerCase();
+  const rootReal = fs.realpathSync(root);
+
+  const walk = (dir: string, depth: number) => {
+    if (depth > 10 || truncated || scannedFiles >= maxScanFiles) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (truncated || scannedFiles >= maxScanFiles) return;
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        if (SEARCH_IGNORE_DIRS.has(entry.name)) continue;
+        walk(path.join(dir, entry.name), depth + 1);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      scannedFiles += 1;
+      const fullPath = path.join(dir, entry.name);
+      const relPath = path.relative(rootReal, fullPath).replace(/\\/g, '/');
+      if (options.pattern && !globMatch(relPath, options.pattern)) continue;
+
+      if (!searchNeedle) {
+        hits.push({ path: relPath });
+        if (hits.length >= maxResults) truncated = true;
+        continue;
+      }
+
+      try {
+        const st = fs.statSync(fullPath);
+        if (st.size > 512 * 1024) continue;
+        const buf = fs.readFileSync(fullPath);
+        if (buf.includes(0)) continue; // skip binary files
+        const lines = buf.toString('utf8').split(/\r?\n/);
+        for (let i = 0; i < lines.length; i += 1) {
+          if (lines[i].toLowerCase().includes(searchLower)) {
+            hits.push({ path: relPath, line: i + 1, snippet: lines[i].trim().slice(0, 220) });
+            if (hits.length >= maxResults) {
+              truncated = true;
+              break;
+            }
+          }
+        }
+      } catch { /* skip unreadable file */ }
+    }
+  };
+
+  walk(startDir, 0);
+  return { hits, truncated, scannedFiles };
+}
+
 export interface LocalWorkspaceCommandResult {
   ok: boolean;
   exitCode: number | null;
@@ -297,7 +446,7 @@ function truncateOutput(value: string): string {
 export function runLocalWorkspaceCommand(
   root: string,
   command: string,
-  options: { allowDestructive?: boolean } = {},
+  options: { allowDestructive?: boolean; shell?: 'auto' | 'powershell' | 'cmd' } = {},
 ): Promise<LocalWorkspaceCommandResult> {
   const input = typeof command === 'string' ? command.trim() : '';
   if (!input || input.includes('\0')) {
@@ -306,10 +455,16 @@ export function runLocalWorkspaceCommand(
   if (!options.allowDestructive && LOCAL_COMMAND_BLACKLIST.test(input)) {
     throw new LocalWorkspaceError('blocked', `命令命中本地安全黑名单，已拒绝执行：${input.slice(0, 200)}`);
   }
+  const winUsePowerShell = process.platform === 'win32'
+    && (options.shell === 'powershell'
+      || (options.shell !== 'cmd' && /\b(?:Get-|Set-|Select-|Where-|ForEach-|Measure-|Test-Path|ls\b|cat\b|pwd\b|\$[A-Za-z_])/i.test(input)));
+  const shellPath = process.platform === 'win32'
+    ? (winUsePowerShell ? 'powershell.exe' : (process.env.ComSpec || 'cmd.exe'))
+    : '/bin/sh';
   return new Promise((resolve) => {
     exec(input, {
       cwd: root,
-      shell: process.platform === 'win32' ? (process.env.ComSpec || 'cmd.exe') : '/bin/sh',
+      shell: shellPath,
       env: process.env,
       timeout: LOCAL_COMMAND_TIMEOUT_MS,
       maxBuffer: 4 * 1024 * 1024,

@@ -367,8 +367,8 @@ function modePersona(mode: ContextBuildOptions['mode']): string {
       return `${base}\nMode: terminal output analysis. Explain errors, causes, and concrete next steps for an HPC user.`;
     case 'agent':
       return `${base}
-Mode: stateful agent with planning, workflow and tool access (set_plan, update_plan_step, run_command, ask_user, search_skills, get_workflow, get_workflow_step, get_workflow_run, update_workflow_run, save_skill).
-Use the provided tools for all actions. Never output XML tags.`;
+Mode: autonomous research & HPC agent with structured tools (run_command, cluster_fs, list/read/write/edit/search_local_files, run_local_command, set_plan, update_plan_step, ask_user, search_skills, read_skill, get_workflow, search_web_apis, call_web_api, search_mcp_tools, call_mcp_tool, search_web, read_web_page, save_skill).
+Use the provided tools for all actions and verify outputs directly. Never output XML tool tags.`;
     default:
       return `${base}\nMode: TRACE AI workspace. Ground answers in current terminal, conversation, observations, and installed skills.`;
   }

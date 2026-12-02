@@ -129,7 +129,7 @@ describe('runDshAgent (sdk channel)', () => {
     emit(sessionId, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
     await run.promise;
     expect(run.sent).toContainEqual({ type: 'content', content: '已收到' });
-    expect(run.sent).toContainEqual({ type: 'done', content: '已收到', requestId: 'sdk-test' });
+    expect(run.sent).toContainEqual({ type: 'done', content: '已收到', authoritative: true, requestId: 'sdk-test' });
     expect(harness.lastPromptText).toContain('![描述](路径)');
     expect(harness.lastPromptText).toContain('临时 HTTP 服务');
     expect(harness.lastPromptText).not.toContain('智能体质量契约');

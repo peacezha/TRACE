@@ -527,6 +527,36 @@ export class ClusterSession extends EventEmitter {
   }
 
   exec(command: string, timeoutMs = 30_000): Promise<string> {
+    return this.execDetailed(command, timeoutMs).then(({ stdout, stderr, exitCode }) => {
+      if (exitCode === 0) return stdout;
+      const errorText = stderr.trim();
+      const outSnippet = stdout.trim();
+      if (errorText) {
+        throw new Error(errorText);
+      }
+      if (outSnippet) {
+        throw new Error(
+          typeof exitCode === 'number'
+            ? `Remote command exited with code ${exitCode}: ${outSnippet.slice(-1200)}`
+            : outSnippet.slice(-1200),
+        );
+      }
+      throw new Error(
+        typeof exitCode === 'number'
+          ? `Remote command exited with code ${exitCode}`
+          : 'Remote command exited without a status code',
+      );
+    });
+  }
+
+  /**
+   * 执行远端命令并完整保留 stdout、stderr 与 exitCode（exit 0 时也不丢弃 stderr，
+   * 非 0 退出也不丢弃 stdout，供 AI Agent 准确读取 module av / bwa / samtools / fastp 等输出）。
+   */
+  execDetailed(
+    command: string,
+    timeoutMs = 30_000,
+  ): Promise<{ stdout: string; stderr: string; exitCode: number | null }> {
     const client = this.client;
     if (this.state !== 'connected' || !client) {
       return Promise.reject(new Error('SSH is not connected'));
@@ -550,17 +580,12 @@ export class ClusterSession extends EventEmitter {
         finish({ error: streamError });
       };
       const onCommandClose = (code?: number | null): void => {
-        if (code === 0) {
-          finish({ output: Buffer.concat(stdout).toString('utf8') });
-          return;
-        }
-        const errorText = Buffer.concat(stderr).toString('utf8').trim();
         finish({
-          error: new Error(errorText || (
-            typeof code === 'number'
-              ? `Remote command exited with code ${code}`
-              : 'Remote command exited without a status code'
-          )),
+          result: {
+            stdout: Buffer.concat(stdout).toString('utf8'),
+            stderr: Buffer.concat(stderr).toString('utf8'),
+            exitCode: typeof code === 'number' ? code : null,
+          },
         });
       };
       const cleanup = (): void => {
@@ -571,12 +596,16 @@ export class ClusterSession extends EventEmitter {
         stream?.off('close', onCommandClose);
         this.activeExecutionAborts.delete(abort);
       };
-      const finish = (result: { output: string } | { error: Error }): void => {
+      const finish = (
+        outcome:
+          | { result: { stdout: string; stderr: string; exitCode: number | null } }
+          | { error: Error },
+      ): void => {
         if (settled) return;
         settled = true;
         cleanup();
-        if ('error' in result) reject(result.error);
-        else resolve(result.output);
+        if ('error' in outcome) reject(outcome.error);
+        else resolve(outcome.result);
       };
 
       abort = (reason: Error): void => {

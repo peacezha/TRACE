@@ -6,7 +6,7 @@
 import { ChatOpenAI } from '@langchain/openai';
 import { createReactAgent } from '@langchain/langgraph/prebuilt';
 import { tool as lcTool } from '@langchain/core/tools';
-import { HumanMessage, AIMessage as LcAiMessage, SystemMessage } from '@langchain/core/messages';
+import { HumanMessage, AIMessage as LcAiMessage } from '@langchain/core/messages';
 import { z } from 'zod';
 import path from 'node:path';
 import { appPath, dataPath } from '../paths';
@@ -14,8 +14,15 @@ import type { AgentCB, AgentCtx } from './agentRunner';
 import type { AIMessage } from './types';
 import { SCIENTIFIC_PLOTTING_GUIDANCE, buildModel, normalizeAgentRuntimeConfig, planNeedsReview, polishFinalAnswer, requiresConfirmation } from './agentRunner';
 import { AgentPlanState } from './agentPlanState';
-import { classifyCommandRisk, isCatastrophicCommand } from './commandSafety';
+import { classifyCommandRisk, isCatastrophicCommand, isJobTerminationCommand } from './commandSafety';
 import { findSchedulerSubmissions } from './submissionCommand';
+import {
+  isDefiniteSubmissionRejection,
+  preflightJobSubmission,
+  SUBMISSION_UNKNOWN_GUIDANCE,
+  type JobSubmissionClaim,
+} from './jobSubmissionGuard';
+import { buildSchedulerPromptSection } from '../cluster/schedulerProfile';
 import { loadOrRefreshSkillIndex, readSkillPage, searchSkillIndex } from './skillIndex';
 import { createWebReader, searchWeb } from './webAccess';
 import { searchPublicResource } from './publicResourceSearch';
@@ -24,16 +31,16 @@ import { invokeMcpTool, searchEnabledMcpTools } from '../mcp/mcpRegistry';
 import { loadWorkflows } from '../workflows/workflowStore';
 import { matchWorkflows } from '../workflows/workflowMatch';
 import { getCachedClusterSkills } from './clusterSkills';
-import { extractSubmittedJobIds } from '../dsh/jobAgentBindings';
+import { extractSubmittedJobIds, isSubmissionCommand } from '../dsh/jobAgentBindings';
 import { PROVIDER_BASE_URLS } from '../../shared/aiProviderConfig';
 
-const MAX_SAME_COMMAND_REPEATS = 2;
-const MAX_CONSECUTIVE_FAILURES = 3;
+const MAX_SAME_COMMAND_REPEATS = 4;
+const MAX_CONSECUTIVE_FAILURES = 5;
 
 function modelFor(profile: AgentCtx['profile']): ChatOpenAI {
   const baseURL = profile.baseUrl || PROVIDER_BASE_URLS[profile.provider];
   if (!baseURL) throw new Error('请在 AI 设置中填写兼容接口的 API 地址');
-  const omitTemp = /reasoner|v4-pro|^o[134](?:-|$)|^gpt-5/i.test(profile.model || '');
+  const omitTemp = /reasoner|v4-pro|r1|qwq|^o[134](?:-|$)|^gpt-5/i.test(profile.model || '');
   return new ChatOpenAI({
     model: profile.model,
     apiKey: profile.apiKey,
@@ -42,16 +49,27 @@ function modelFor(profile: AgentCtx['profile']): ChatOpenAI {
   });
 }
 
-function toLcMessages(messages: AIMessage[]): Array<HumanMessage | LcAiMessage | SystemMessage> {
-  const out: Array<HumanMessage | LcAiMessage | SystemMessage> = [];
+function splitLcMessages(messages: AIMessage[]): {
+  extraSystem: string;
+  chatMessages: Array<HumanMessage | LcAiMessage>;
+} {
+  const systemParts: string[] = [];
+  const chatMessages: Array<HumanMessage | LcAiMessage> = [];
   for (const m of messages) {
     const content = typeof m.content === 'string' ? m.content : String(m.content ?? '');
     if (!content.trim()) continue;
-    if (m.role === 'system') out.push(new SystemMessage(content));
-    else if (m.role === 'assistant') out.push(new LcAiMessage(content));
-    else out.push(new HumanMessage(content));
+    if (m.role === 'system') systemParts.push(content);
+    else if (m.role === 'assistant') chatMessages.push(new LcAiMessage(content));
+    else chatMessages.push(new HumanMessage(content));
   }
-  return out;
+  return { extraSystem: systemParts.join('\n\n'), chatMessages };
+}
+
+function clipHeadTail(text: string, maxChars = 12_000): string {
+  if (text.length <= maxChars) return text;
+  const head = Math.floor(maxChars * 0.45);
+  const tail = maxChars - head - 48;
+  return `${text.slice(0, head)}\n...[truncated ${text.length - head - tail} chars]...\n${text.slice(-tail)}`;
 }
 
 function buildSystemPrompt(locale: 'zh-CN' | 'en-US'): string {
@@ -81,6 +99,9 @@ export async function runLangGraphAgent(
   const config = normalizeAgentRuntimeConfig(ctx.runtimeConfig);
   const locale = ctx.locale === 'en-US' ? 'en-US' : 'zh-CN';
   const planState = new AgentPlanState();
+  if (ctx.resumePlan) {
+    planState.restore(ctx.resumePlan);
+  }
   const skillsDir = ctx.skillsDir || appPath('skills');
   const lsfSkillDir = ctx.lsfSkillDir || appPath('lsf_skills');
   const donauSkillDir = ctx.donauSkillDir || appPath('donau_skills');
@@ -103,11 +124,6 @@ export async function runLangGraphAgent(
       cb.onToolResult('run_command', msg);
       return msg;
     }
-    if (/\brm\b/.test(command) && !/\bmv\b.*\/tmp/.test(command)) {
-      const msg = 'Command rejected: rm is forbidden. Use mv to /tmp instead.';
-      cb.onToolResult('run_command', msg);
-      return msg;
-    }
     const normalized = command.trim().replace(/\s+/g, ' ');
     if (normalized === lastCommand) sameCommandCount += 1;
     else { lastCommand = normalized; sameCommandCount = 1; }
@@ -121,14 +137,14 @@ export async function runLangGraphAgent(
       cb.onToolResult('run_command', msg);
       return msg;
     }
-    const mustPlan = config.planningPolicy === 'always' || risk !== 'read';
+    const mustPlan = config.planningPolicy === 'always' || isSubmissionCommand(command);
     if (mustPlan && !planState.hasPlan()) {
       const msg = 'Command blocked: call set_plan first with verification for each step.';
       cb.onToolResult('run_command', msg);
       return msg;
     }
-    // 确认策略与原生引擎一致：never 不弹、dangerous 只高危、state_changes 写入/提交、every_command 全弹。
-    if (requiresConfirmation(risk, config.confirmationPolicy)) {
+    // 确认策略与原生引擎一致：终止作业始终确认，其余按策略控制。
+    if (isJobTerminationCommand(command) || requiresConfirmation(risk, config.confirmationPolicy)) {
       const decision = ctx.confirmCommand
         ? await ctx.confirmCommand(command, { risk, title: 'Agent 请求执行命令' })
         : false;
@@ -138,25 +154,82 @@ export async function runLangGraphAgent(
         return msg;
       }
     }
+    // 作业提交前检与去重守卫（与原生引擎对齐）
+    let submissionClaim: JobSubmissionClaim | undefined;
+    const isSubmit = isSubmissionCommand(command);
+    if (isSubmit && ctx.jobSubmissionGuard) {
+      const preflight = await preflightJobSubmission(
+        command,
+        { conversationKey: ctx.conversationKey, workflowRunDir: ctx.workflowRun?.runDir },
+        (probe, timeout) => ctx.run(ctx.sid, probe, timeout),
+      );
+      if (!preflight.ok) {
+        const msg = `[提交前检查未通过，尚未提交作业]\n${preflight.output}`;
+        cb.onToolResult('run_command', msg);
+        return msg;
+      }
+      const decision = await ctx.jobSubmissionGuard.prepare({
+        sessionId: ctx.sid,
+        conversationKey: ctx.conversationKey,
+        workflowRunDir: ctx.workflowRun?.runDir,
+        command,
+        scheduler: ctx.scheduler,
+        exec: (probe, timeout) => ctx.run(ctx.sid, probe, timeout),
+      });
+      if (decision.kind === 'reuse') {
+        const existingIds = decision.record.jobIds;
+        if (existingIds.length > 0) {
+          submittedJobIds.push(...existingIds);
+          ctx.onJobsSubmitted?.(existingIds);
+        }
+        const msg = `[IDEMPOTENT_REUSE] 相同提交已存在：${existingIds.join(', ')}。`;
+        cb.onToolResult('run_command', msg);
+        return msg;
+      }
+      if (decision.kind === 'busy') {
+        const msg = '相同作业提交正在执行中，已跳过重复提交。';
+        cb.onToolResult('run_command', msg);
+        return msg;
+      }
+      if (decision.kind === 'unknown') {
+        const msg = `[SUBMISSION_UNKNOWN] ${SUBMISSION_UNKNOWN_GUIDANCE}`;
+        cb.onToolResult('run_command', msg);
+        return msg;
+      }
+      submissionClaim = decision.claim;
+    }
     // 预算在执行前预留：失败同样消耗额度，避免"换着失败命令"绕过上限。
     commandCount += 1;
     try {
-      const output = await ctx.run(ctx.sid, command, command.includes('bsub') ? 60_000 : 30_000);
+      const timeout = /\b(?:bsub|sbatch|qsub|dsub)\b/.test(command) ? 60_000 : 30_000;
+      const output = await ctx.run(ctx.sid, command, timeout);
       consecutiveFailures = 0;
-      const text = String(output ?? '').slice(0, 12_000);
+      const text = clipHeadTail(String(output ?? ''), 12_000);
       cb.onToolResult('run_command', text || '(no output)');
       // 作业提交交接（与原生引擎一致）：仅真正提交命令才登记后台监控、计划置 waiting、停止本轮图。
       const ids = findSchedulerSubmissions(command).length > 0 ? extractSubmittedJobIds(String(output ?? '')) : [];
       if (ids.length > 0) {
+        if (submissionClaim) {
+          try { ctx.jobSubmissionGuard?.complete(submissionClaim, ids); } catch { /* ignore */ }
+        }
         submittedJobIds.push(...ids);
         ctx.onJobsSubmitted?.(ids);
         const active = planState.activeStep();
         if (active) {
           try { cb.onPlanUpdate?.(planState.update(active.id, 'waiting', { summary: `作业 ${ids.join(', ')} 已提交，等待终态` }), active.id); } catch { /* 保留原状态 */ }
         }
+      } else if (submissionClaim) {
+        try { ctx.jobSubmissionGuard?.markUnknown(submissionClaim); } catch { /* ignore */ }
       }
       return text || '(no output)';
     } catch (err: any) {
+      if (submissionClaim) {
+        const rejected = isDefiniteSubmissionRejection(err);
+        try {
+          if (rejected) ctx.jobSubmissionGuard?.fail(submissionClaim);
+          else ctx.jobSubmissionGuard?.markUnknown(submissionClaim);
+        } catch { /* ignore */ }
+      }
       consecutiveFailures += 1;
       const msg = `Command failed: ${err?.message || String(err)}`;
       cb.onToolResult('run_command', msg);
@@ -362,6 +435,16 @@ export async function runLangGraphAgent(
   });
 
   const llm = modelFor(ctx.profile);
+  const { extraSystem, chatMessages } = splitLcMessages(messages);
+  const schedulerSection = buildSchedulerPromptSection(ctx.scheduler);
+  const combinedSystemPrompt = [
+    buildSystemPrompt(locale),
+    schedulerSection,
+    'Route first (TRACE Master Router): check matched saved workflows (get_workflow) FIRST before inventing pipeline steps, then call read_skill for matching installed skills, use search_mcp_tools/call_mcp_tool (e.g. askwheat) for wheat/crop genomics, and search_web_apis/call_web_api for bio databases. Cite returned URLs, open analysis/workflow/DB answers with a 1-line `> [!NOTE]` listing only the workflows/skills/databases truly consulted, and format answers cleanly with headings, bold metrics, tables, and callouts.',
+    SCIENTIFIC_PLOTTING_GUIDANCE,
+    extraSystem,
+  ].filter(Boolean).join('\n\n');
+
   const agent = createReactAgent({
     llm,
     tools: [
@@ -369,27 +452,30 @@ export async function runLangGraphAgent(
       webSearch, webRead, literatureSearch,
       searchWebApiTool, callWebApiTool, searchMcpTool, callMcpTool,
     ],
-    messageModifier: buildSystemPrompt(locale) + '\nRoute first (TRACE Master Router): check matched saved workflows (get_workflow) FIRST before inventing pipeline steps, then call read_skill for matching installed skills, use search_mcp_tools/call_mcp_tool (e.g. askwheat) for wheat/crop genomics, and search_web_apis/call_web_api for bio databases. Cite returned URLs, open analysis/workflow/DB answers with a 1-line `> [!NOTE]` listing only the workflows/skills/databases truly consulted, and format answers cleanly with headings, bold metrics, tables, and callouts.\n' + SCIENTIFIC_PLOTTING_GUIDANCE,
+    messageModifier: combinedSystemPrompt,
   });
 
   cb.onStep(1);
   try {
     const stream = await agent.stream(
-      { messages: toLcMessages(messages) },
+      { messages: chatMessages },
       {
         streamMode: 'updates',
         // 用户的 maxSteps 映射为图的递归上限（LangGraph 硬限制，不依赖模型自觉）。
-        recursionLimit: Math.max(4, config.maxSteps),
+        recursionLimit: Math.max(6, config.maxSteps),
         // 用户点停止/看门狗超时：取消图执行，不再启动后续步骤。
         ...(externalSignal ? { signal: externalSignal } : {}),
       },
     );
+    let stepIndex = 1;
     for await (const update of stream) {
       // 作业已提交或计划已取消：立刻结束本轮图（不轮询、不空转）。
       if (submittedJobIds.length > 0 || planCancelled) break;
       if (externalSignal?.aborted) break;
       for (const [node, state] of Object.entries(update as unknown as Record<string, { messages?: Array<{ content?: unknown }> }>)) {
         if (node !== 'agent') continue;
+        stepIndex += 1;
+        cb.onStep(stepIndex);
         const msgs = state?.messages ?? [];
         for (const msg of msgs) {
           const text = typeof msg.content === 'string' ? msg.content : '';
@@ -400,14 +486,35 @@ export async function runLangGraphAgent(
         }
       }
     }
-    const finalText = planCancelled && !fullText.trim()
-      ? (locale === 'en-US' ? 'The plan was cancelled or unapproved; nothing was executed.' : '计划未获批准或已取消，本轮已停止，未执行任何操作。')
-      : fullText;
+    if (externalSignal?.aborted) {
+      cb.onDone('__CANCELLED__');
+      return;
+    }
+    if (planCancelled) {
+      cb.onDone(locale === 'en-US'
+        ? 'The plan was cancelled or unapproved; nothing was executed.'
+        : '计划未获批准或已取消，本轮已停止，未执行任何操作。');
+      return;
+    }
+    if (submittedJobIds.length > 0) {
+      const uniqueIds = [...new Set(submittedJobIds)];
+      const handoff = locale === 'en-US'
+        ? `Submitted cluster job(s) **${uniqueIds.join(', ')}** and handed them off to background monitoring. Once finished, TRACE Lab will automatically verify the outputs and continue the next steps.`
+        : `已提交集群作业 **${uniqueIds.join(', ')}** 并交由后台监控系统跟踪。作业结束后将自动验收日志与产物并继续后续步骤。`;
+      const combined = fullText.trim() ? `${fullText.trim()}\n\n${handoff}` : handoff;
+      cb.onDone(combined);
+      return;
+    }
+    const finalText = fullText;
     const polished = config.answerPolish === 'off'
       ? finalText
       : await polishFinalAnswer(buildModel(ctx.profile), finalText, locale);
     cb.onDone(polished);
   } catch (err: any) {
+    if (externalSignal?.aborted || err?.name === 'AbortError' || /aborted/i.test(String(err?.message || ''))) {
+      cb.onDone('__CANCELLED__');
+      return;
+    }
     cb.onErr(err?.message || String(err));
   }
 }

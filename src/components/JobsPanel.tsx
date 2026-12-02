@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   RefreshCw, Loader2, X, CheckCircle2, XCircle,
-  ChevronDown, ChevronRight, Send, Settings,
+  ChevronDown, ChevronRight, Send, Settings, Radar, Play,
 } from 'lucide-react';
 import { getStoredLocale } from '../i18n';
 
@@ -104,12 +104,25 @@ function notifyChannelReady(config: NotifyConfig): boolean {
   }
 }
 
+interface MonitoredBinding {
+  jobId: string;
+  sessionId: string;
+  conversationId?: string;
+  engine: 'legacy' | 'dsh' | 'workflow';
+  submittedAt: number;
+  resumeCount: number;
+  state: 'watching' | 'resuming' | 'resumed' | 'error';
+  detail?: string;
+}
+
 export default function JobsPanel({ isOpen, onClose, sessionId, embedded = false }: JobsPanelProps) {
   const [jobs, setJobs] = useState<JobEntry[]>([]);
+  const [bindings, setBindings] = useState<MonitoredBinding[]>([]);
   const [processes, setProcesses] = useState<ProcessEntry[]>([]);
   const [scheduler, setScheduler] = useState<SchedulerType>('lsf');
   const [events, setEvents] = useState<JobEvent[]>([]);
   const [loading, setLoading] = useState(false);
+  const [checkingNow, setCheckingNow] = useState(false);
   const [error, setError] = useState('');
   const [config, setConfig] = useState<NotifyConfig | null>(null);
   const [view, setView] = useState<'jobs' | 'processes' | 'events' | 'settings'>('jobs');
@@ -129,13 +142,17 @@ export default function JobsPanel({ isOpen, onClose, sessionId, embedded = false
     setLoading(true);
     setError('');
     try {
-      const [jobsRes, eventsRes, configRes, schedulerRes] = await Promise.all([
+      const [jobsRes, eventsRes, configRes, schedulerRes, bindingsRes] = await Promise.all([
         api('/api/jobs', {}, sessionId),
         api('/api/jobs/events', {}, sessionId),
         api('/api/notify/config', {}, sessionId),
         api('/api/jobs/scheduler', {}, sessionId),
+        api('/api/jobs/bindings', {}, sessionId).catch(() => ({ ok: false, status: 500, data: {} })),
       ]);
       if (currentRequest !== requestId.current) return;
+      if (bindingsRes.ok && Array.isArray(bindingsRes.data?.bindings)) {
+        setBindings(bindingsRes.data.bindings);
+      }
       if (jobsRes.ok) {
         setJobs(jobsRes.data.jobs || []);
         setProcesses(jobsRes.data.processes || []);
@@ -323,14 +340,90 @@ export default function JobsPanel({ isOpen, onClose, sessionId, embedded = false
         )}
 
         {view === 'jobs' && (
-          visibleJobs.length ? <table className="jobs-table">
-            <thead><tr><th>作业</th><th>状态</th><th>队列</th></tr></thead>
-            <tbody>{visibleJobs.map(job => <tr key={job.jobId}>
-              <td><strong>{job.name || job.jobId}</strong><small>{job.jobId}</small></td>
-              <td><span className="job-state" data-status={job.status}>{job.status === 'RUN' ? '运行中' : '排队中'}</span></td>
-              <td>{job.queue || '—'}</td>
-            </tr>)}</tbody>
-          </table> : <p className="jobs-empty">{loading ? '正在读取作业…' : error ? '作业数据暂不可用' : term ? '没有匹配的作业' : '没有在跑或排队的作业'}</p>
+          <div>
+            {bindings.filter(b => b.state !== 'resumed').length > 0 && (
+              <div className="mx-3 mt-2 mb-2 rounded-lg border border-accent/30 bg-accent/10 p-2.5 text-xs">
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-accent">
+                    <Radar size={14} /> 自动续跑监控中（{bindings.filter(b => b.state !== 'resumed').length}）
+                  </span>
+                  <button
+                    type="button"
+                    disabled={checkingNow}
+                    onClick={async () => {
+                      setCheckingNow(true);
+                      try {
+                        await api('/api/jobs/check-now', { method: 'POST' }, sessionId);
+                        await refresh();
+                      } finally {
+                        setCheckingNow(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded border border-accent/35 px-2 py-0.5 text-[11px] text-accent hover:bg-accent/15 disabled:opacity-50"
+                  >
+                    {checkingNow ? <Loader2 size={11} className="animate-spin" /> : <Radar size={11} />}
+                    立即检测完成
+                  </button>
+                </div>
+                <div className="space-y-1">
+                  {bindings.filter(b => b.state !== 'resumed').map(b => (
+                    <div key={`${b.sessionId}:${b.jobId}`} className="flex flex-wrap items-center justify-between gap-2 rounded bg-scholar-950/60 px-2 py-1 text-[11px]">
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono font-semibold text-scholar-100">#{b.jobId}</span>
+                        <span className="text-scholar-400">
+                          {b.state === 'resuming'
+                            ? '正在自动验收并续跑…'
+                            : b.state === 'error'
+                              ? `续跑异常：${b.detail || ''}`
+                              : '完成后自动续跑原对话'}
+                        </span>
+                      </div>
+                      {b.engine !== 'workflow' && b.state !== 'resuming' && (
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await api(`/api/jobs/bindings/${encodeURIComponent(b.jobId)}/resume`, { method: 'POST' }, sessionId);
+                              await refresh();
+                            }}
+                            className="inline-flex items-center gap-0.5 text-accent hover:underline"
+                          >
+                            <Play size={11} /> 立即续跑
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await api(`/api/jobs/bindings/${encodeURIComponent(b.jobId)}`, { method: 'DELETE' }, sessionId);
+                              setBindings(prev => prev.filter(item => item.jobId !== b.jobId));
+                            }}
+                            className="text-scholar-400 hover:text-[var(--color-danger)]"
+                          >
+                            取消监控
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+            {visibleJobs.length ? <table className="jobs-table">
+              <thead><tr><th>作业</th><th>状态</th><th>队列</th></tr></thead>
+              <tbody>{visibleJobs.map(job => {
+                const bound = bindings.find(b => b.jobId === job.jobId && b.state !== 'resumed');
+                return (
+                  <tr key={job.jobId}>
+                    <td>
+                      <strong>{job.name || job.jobId}</strong>
+                      <small>{job.jobId}{bound ? ' · 自动续跑监控中' : ''}</small>
+                    </td>
+                    <td><span className="job-state" data-status={job.status}>{job.status === 'RUN' ? '运行中' : '排队中'}</span></td>
+                    <td>{job.queue || '—'}</td>
+                  </tr>
+                );
+              })}</tbody>
+            </table> : <p className="jobs-empty">{loading ? '正在读取作业…' : error ? '作业数据暂不可用' : term ? '没有匹配的作业' : '没有在跑或排队的作业'}</p>}
+          </div>
         )}
         {view === 'processes' && (
           visibleProcesses.length ? <table className="jobs-table">

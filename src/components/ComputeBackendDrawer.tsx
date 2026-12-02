@@ -188,11 +188,13 @@ export default function ComputeBackendDrawer({
                       <button
                         type="button"
                         onClick={() => onDisconnect(target.id)}
-                        className="btn-icon opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
-                        title="断开计算资源"
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[rgb(var(--danger-rgb)/0.35)] bg-[rgb(var(--danger-rgb)/0.08)] px-2 py-1 text-[11px] font-medium text-[var(--color-danger)] transition-colors hover:bg-[rgb(var(--danger-rgb)/0.16)]"
+                        title="退出并移除该计算资源连接"
                         aria-label={`断开 ${target.label}`}
+                        data-testid={`drawer-disconnect-${target.id}`}
                       >
-                        <LogOut className="h-3.5 w-3.5" />
+                        <LogOut className="h-3 w-3" />
+                        <span>退出</span>
                       </button>
                     )}
                   </div>

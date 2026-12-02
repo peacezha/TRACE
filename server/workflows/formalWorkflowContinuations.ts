@@ -98,7 +98,7 @@ export function addFormalWorkflowContinuations(
   const now = Date.now();
   const added: FormalWorkflowContinuation[] = [];
   for (const jobId of jobIds) {
-    if (!/^[\d._]+$/.test(jobId)) continue;
+    if (!/^[A-Za-z0-9._-]+$/.test(jobId)) continue;
     const id = recordId(connectionKey, jobId, context.runDir);
     let record = records.find(item => item.id === id);
     if (!record) {

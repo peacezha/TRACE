@@ -135,7 +135,7 @@ import {
 import { stopSidecar } from './server/dsh/dshSidecar';
 import { normalizeWorkspace } from './server/dsh/workspace';
 import { maybeResumeAgent } from './server/dsh/dshJobResumer';
-import { addBindings, getBinding, initJobAgentBindings, markResumed, rebindClusterJobs } from './server/dsh/jobAgentBindings';
+import { addBindings, getBinding, initJobAgentBindings, listBindings, markResumed, rebindClusterJobs, removeBinding } from './server/dsh/jobAgentBindings';
 import { maybeResumeLegacyAgent } from './server/ai/legacyJobResumer';
 import { registerLegacyJobBindings } from './server/ai/legacyJobBindings';
 import { createJobEventHandler } from './server/notifications/jobEventHandler';
@@ -306,9 +306,14 @@ async function resumeFinishedFormalWorkflowRun(sessionId: string, run: any, jobI
     await runAgent({
       sid: sessionId,
       run: (_sid, command, timeout) => s.cluster.exec(command, timeout),
+      runDetailed: (_sid, command, timeout) => s.cluster.execDetailed(command, timeout),
+      getSftp: () => s.cluster.getSftp(),
       confirmCommand: async () => false,
       profile,
       home: s.home,
+      scheduler: s.cluster.scheduler,
+      moduleAvailable: s.cluster.moduleAvailable,
+      installers: s.cluster.installers,
       skillsDir: APP_SKILLS_DIR,
       lsfSkillDir: LSF_SKILLS_DIR,
       donauSkillDir: DONAU_SKILLS_DIR,
@@ -371,7 +376,7 @@ async function resumeFinishedFormalWorkflowRun(sessionId: string, run: any, jobI
         { role: 'system', content: `后台作业 ${jobId} 结束，已触发同一 RUN 的输出核验与续跑；实际状态见下方。` },
         { role: 'assistant', content: answer },
       ], sessionId);
-      io.to(workflowRunRoom(sessionId)).emit('ai:resumed', { conversationId: continuation.conversationId, jobId, preview: answer.slice(0, 200) });
+      emitClusterEvent(sessionId, 'ai:resumed', { conversationId: continuation.conversationId, jobId, preview: answer.slice(0, 200) });
     }
     return true;
   } finally {
@@ -518,9 +523,97 @@ const appendJobResumeConversation = async (
 async function readJobResumeConversation(conversationId: string, sessionId: string): Promise<{ messages: AIMessage[]; summary?: string } | null> {
   const s = getSession(sessionId);
   if (!s) return null;
-  const store = new ClusterConversationStore(new SftpFileService(s.cluster.getSftp(), s.home, s.cluster.exec.bind(s.cluster)), s.home);
-  const record = await store.get(conversationId);
-  return record ? { messages: record.messages as AIMessage[], summary: record.summary } : null;
+  try {
+    const store = new ClusterConversationStore(new SftpFileService(s.cluster.getSftp(), s.home, s.cluster.exec.bind(s.cluster)), s.home);
+    const record = await store.get(conversationId);
+    return record ? { messages: record.messages as AIMessage[], summary: record.summary } : null;
+  } catch (err) {
+    console.warn('[job-resume] 读取对话存档失败（将无历史上下文继续）: %s', err instanceof Error ? err.message : String(err));
+    return null;
+  }
+}
+
+/** 实时作业续跑运行态（内存态，供监控条与作业面板展示"正在自动续跑 / 已完成 / 失败"） */
+const liveJobResumeStates = new Map<string, { state: 'resuming' | 'resumed' | 'error'; detail?: string; updatedAt: number }>();
+
+function listMonitoredJobs(filterSessionId?: string) {
+  initJobAgentBindings(DATA_ROOT);
+  initFormalWorkflowContinuations(DATA_ROOT);
+  const out: Array<{
+    jobId: string;
+    sessionId: string;
+    host?: string;
+    username?: string;
+    conversationId?: string;
+    conversationKey?: string;
+    engine: 'legacy' | 'dsh' | 'workflow';
+    submittedAt: number;
+    resumeCount: number;
+    workflowId?: string;
+    runId?: string;
+    runDir?: string;
+    state: 'watching' | 'resuming' | 'resumed' | 'error';
+    detail?: string;
+  }> = [];
+  const seen = new Set<string>();
+
+  for (const b of listBindings()) {
+    if (filterSessionId && b.sshSessionId !== filterSessionId) continue;
+    const sess = getKnownSession(b.sshSessionId);
+    if (!sess) continue;
+    const key = `${b.sshSessionId}:${b.jobId}`;
+    const live = liveJobResumeStates.get(key);
+    // 已完成续跑且超过 15 分钟的历史绑定不再占位监控列表
+    if (b.resumeCount > 0 && (!live || (live.state === 'resumed' && Date.now() - live.updatedAt > 15 * 60_000))) {
+      continue;
+    }
+    seen.add(key);
+    out.push({
+      jobId: b.jobId,
+      sessionId: b.sshSessionId,
+      host: sess.info.host,
+      username: sess.info.username,
+      conversationId: b.conversationId,
+      conversationKey: b.conversationKey,
+      engine: b.engine === 'dsh' ? 'dsh' : 'legacy',
+      submittedAt: b.submittedAt,
+      resumeCount: b.resumeCount,
+      state: live?.state || (b.resumeCount > 0 ? 'resumed' : 'watching'),
+      detail: live?.detail,
+    });
+  }
+
+  for (const sess of sessions.values()) {
+    if (filterSessionId && sess.id !== filterSessionId) continue;
+    for (const wf of listPendingFormalWorkflowContinuations(sess.info)) {
+      const key = `${sess.id}:${wf.jobId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        jobId: wf.jobId,
+        sessionId: sess.id,
+        host: sess.info.host,
+        username: sess.info.username,
+        conversationId: wf.conversationId,
+        engine: 'workflow',
+        submittedAt: wf.submittedAt,
+        resumeCount: wf.resumeCount,
+        workflowId: wf.workflowId,
+        runId: wf.runId,
+        runDir: wf.runDir,
+        state: wf.state === 'resuming' ? 'resuming' : 'watching',
+      });
+    }
+  }
+
+  return out.sort((a, b) => b.submittedAt - a.submittedAt);
+}
+
+function emitJobBindingsUpdated(sessionId: string): void {
+  emitClusterEvent(sessionId, 'job:bindings-updated', {
+    bindings: listMonitoredJobs(sessionId),
+    allBindings: listMonitoredJobs(),
+  });
 }
 
 /** dsh/legacy 唤醒共用的外部通知（notify-config/飞书逻辑保持不变）。 */
@@ -533,80 +626,107 @@ const notifyJobResume = async (title: string, content: string): Promise<void> =>
   }
 };
 
+const runLegacyJobResume = (evt: { sessionId: string; jobId: string; status: string; excerpt?: string }) =>
+  maybeResumeLegacyAgent(evt, {
+    getBinding,
+    markResumed,
+    getSession: sid => {
+      const s = getSession(sid);
+      return s ? {
+        home: s.home,
+        exec: s.cluster.exec.bind(s.cluster),
+        execDetailed: s.cluster.execDetailed.bind(s.cluster),
+        getSftp: () => s.cluster.getSftp(),
+        scheduler: s.cluster.scheduler,
+        moduleAvailable: s.cluster.moduleAvailable,
+        installers: s.cluster.installers,
+      } : undefined;
+    },
+    loadProfile: loadServerAiProfile,
+    skillsDir: APP_SKILLS_DIR,
+    lsfSkillDir: LSF_SKILLS_DIR,
+    donauSkillDir: DONAU_SKILLS_DIR,
+    userSkillsDir: USER_SKILLS_DIR,
+    appendConversation: appendJobResumeConversation,
+    loadConversation: readJobResumeConversation,
+    onResumeStateChange: ({ sessionId: sid, jobId, state, detail }) => {
+      liveJobResumeStates.set(`${sid}:${jobId}`, { state, detail, updatedAt: Date.now() });
+      emitJobBindingsUpdated(sid);
+    },
+    emitToUi: (sid, payload) => {
+      emitClusterEvent(sid, 'ai:resumed', (payload && typeof payload === 'object' ? payload : { payload }) as Record<string, unknown>);
+    },
+    notify: notifyJobResume,
+    onJobsSubmitted: (binding, jobIds) => {
+      // 唤醒轮里新提交的作业：继续跟踪并续登到原对话，保持监控闭环。
+      jobWatcher.trackJobs(binding.sshSessionId, jobIds);
+      try {
+        const sess = getKnownSession(binding.sshSessionId);
+        const connKey = binding.connectionKey || (sess ? `${sess.info.username}@${sess.info.host}:${sess.info.port}` : undefined);
+        registerLegacyJobBindings(binding.sshSessionId, jobIds, {
+          connectionKey: connKey,
+          conversationKey: binding.conversationKey,
+          conversationId: binding.conversationId,
+          workspace: binding.workspace,
+          confirmationPolicy: binding.confirmationPolicy,
+          profile: binding.profile,
+          locale: binding.locale,
+        });
+        emitJobBindingsUpdated(binding.sshSessionId);
+      } catch (err) {
+        console.warn('[job-bind] legacy 续跑作业绑定登记失败: %s', err instanceof Error ? err.message : String(err));
+      }
+    },
+    jobSubmissionGuard,
+  });
+
+const runDshJobResume = (evt: { sessionId: string; jobId: string; status: string }) =>
+  maybeResumeAgent(
+    evt,
+    {
+      dataRoot: DATA_ROOT,
+      pluginSourceDir: appPath('vendor', 'dsh-plugin'),
+      skillDirs: [APP_SKILLS_DIR, USER_SKILLS_DIR, LSF_SKILLS_DIR, DONAU_SKILLS_DIR, path.join(APP_SKILLS_DIR, 'bio'), path.join(APP_SKILLS_DIR, 'hpc'), path.join(APP_SKILLS_DIR, 'scientific-agent-skills')],
+      getBinding,
+      markResumed,
+      exec: (sid, cmd, timeout) => {
+        const s = getSession(sid);
+        if (!s) return Promise.reject(new Error('no cluster session'));
+        return s.cluster.exec(cmd, timeout);
+      },
+      appendConversation: appendJobResumeConversation,
+      emitToUi: (sid, payload) => {
+        liveJobResumeStates.set(`${sid}:${evt.jobId}`, { state: 'resumed', updatedAt: Date.now() });
+        emitClusterEvent(sid, 'ai:resumed', (payload && typeof payload === 'object' ? payload : { payload }) as Record<string, unknown>);
+        emitJobBindingsUpdated(sid);
+      },
+      notify: notifyJobResume,
+      onJobsSubmitted: (binding, jobIds) => {
+        addBindings(jobIds, binding);
+        jobWatcher.trackJobs(binding.sshSessionId, jobIds);
+        emitJobBindingsUpdated(binding.sshSessionId);
+      },
+    },
+  );
+
 jobWatcher.configure({
   emitEvent: createJobEventHandler({
     reconcileWorkflow: (sessionId, jobId, status) => {
       void reconcileFinishedWorkflowJob(sessionId, jobId, status);
     },
-    // job:finished / ai:resumed 都进 workflow-runs 房间；无房间的会话由 socket.io 静默忽略。
+    // 同步推送到终端房间 + 全局应用事件房间，无需用户打开隐藏终端也能实时收到！
     emitToRoom: (sessionId, eventName, payload) => {
-      io.to(workflowRunRoom(sessionId)).emit(eventName, payload);
+      emitClusterEvent(sessionId, eventName, (payload && typeof payload === 'object' ? payload : { payload }) as Record<string, unknown>);
     },
     // Agent 外圈闭合：若该作业登记过 dsh 绑定，向同一 dsh 会话注入续跑消息。
     resumeDshAgent: evt => {
-      void maybeResumeAgent(
-        evt,
-        {
-          dataRoot: DATA_ROOT,
-          pluginSourceDir: appPath('vendor', 'dsh-plugin'),
-          skillDirs: [APP_SKILLS_DIR, USER_SKILLS_DIR, LSF_SKILLS_DIR, DONAU_SKILLS_DIR, path.join(APP_SKILLS_DIR, 'bio'), path.join(APP_SKILLS_DIR, 'hpc'), path.join(APP_SKILLS_DIR, 'scientific-agent-skills')],
-          getBinding,
-          markResumed,
-          exec: (sid, cmd, timeout) => {
-            const s = getSession(sid);
-            if (!s) return Promise.reject(new Error('no cluster session'));
-            return s.cluster.exec(cmd, timeout);
-          },
-          appendConversation: appendJobResumeConversation,
-          emitToUi: (sid, payload) => {
-            io.to(workflowRunRoom(sid)).emit('ai:resumed', payload);
-          },
-          notify: notifyJobResume,
-          onJobsSubmitted: (binding, jobIds) => {
-            addBindings(jobIds, binding);
-            jobWatcher.trackJobs(binding.sshSessionId, jobIds);
-          },
-        },
-      );
+      liveJobResumeStates.set(`${evt.sessionId}:${evt.jobId}`, { state: 'resuming', updatedAt: Date.now() });
+      emitJobBindingsUpdated(evt.sessionId);
+      void runDshJobResume(evt);
     },
     // legacy(内置)引擎绑定：不走 dsh，直接向内置 runAgent 投唤醒 prompt 续跑原对话。
     resumeLegacyAgent: evt => {
-      void maybeResumeLegacyAgent(evt, {
-        getBinding,
-        markResumed,
-        getSession: sid => {
-          const s = getSession(sid);
-          return s ? { home: s.home, exec: s.cluster.exec.bind(s.cluster) } : undefined;
-        },
-        loadProfile: loadServerAiProfile,
-        skillsDir: APP_SKILLS_DIR,
-        lsfSkillDir: LSF_SKILLS_DIR,
-      donauSkillDir: DONAU_SKILLS_DIR,
-        userSkillsDir: USER_SKILLS_DIR,
-        appendConversation: appendJobResumeConversation,
-        loadConversation: readJobResumeConversation,
-        emitToUi: (sid, payload) => {
-          io.to(workflowRunRoom(sid)).emit('ai:resumed', payload);
-        },
-        notify: notifyJobResume,
-        onJobsSubmitted: (binding, jobIds) => {
-          // 唤醒轮里新提交的作业：继续跟踪并续登到原对话，保持监控闭环。
-          jobWatcher.trackJobs(binding.sshSessionId, jobIds);
-          try {
-            registerLegacyJobBindings(binding.sshSessionId, jobIds, {
-              conversationKey: binding.conversationKey,
-              conversationId: binding.conversationId,
-              workspace: binding.workspace,
-              confirmationPolicy: binding.confirmationPolicy,
-              profile: binding.profile,
-              locale: binding.locale,
-            });
-          } catch (err) {
-            console.warn('[job-bind] legacy 续跑作业绑定登记失败: %s', err instanceof Error ? err.message : String(err));
-          }
-        },
-        jobSubmissionGuard,
-      });
+      void runLegacyJobResume(evt);
     },
   }),
   // 首轮基线例外：挂着未唤醒绑定的作业（重启恢复期间结束的）首轮即终态也要发事件。
@@ -753,8 +873,19 @@ const io = new SocketIOServer(httpServer, {
 });
 
 const WORKFLOW_RUN_UPDATED_EVENT = 'workflow:run-updated';
+const APP_EVENTS_ROOM = 'app-events';
 const workflowRunRoom = (sessionId: string) => `workflow-runs:${sessionId}`;
 const workflowRunSnapshotCache = new Map<string, { expiresAt: number; runs: unknown[] }>();
+
+/**
+ * 统一事件广播：同时推送给该会话的终端房间（若已打开）与应用级常驻事件通道（APP_EVENTS_ROOM），
+ * 确保用户在 TRACE Lab 聊天/作业界面（从未点开隐藏终端）也能实时收到作业完成、自动续跑与流程更新。
+ */
+function emitClusterEvent(sessionId: string, eventName: string, payload: Record<string, unknown>): void {
+  const enriched = { ...payload, sessionId };
+  io.to(workflowRunRoom(sessionId)).emit(eventName, enriched);
+  io.to(APP_EVENTS_ROOM).emit(eventName, enriched);
+}
 
 function buildClusterStatusPayload(sessionId: string, active?: ActiveSession): ClusterStatusEvent | null {
   const session = active ?? getKnownSession(sessionId);
@@ -821,7 +952,7 @@ const autoReconnector = new ClusterAutoReconnector({
 /** 单个运行记录的增量事件；客户端无需为一个步骤变化重新扫描整个集群。 */
 function emitWorkflowRunChanged(sessionId: string, run: unknown): void {
   workflowRunSnapshotCache.delete(sessionId);
-  io.to(workflowRunRoom(sessionId)).emit(WORKFLOW_RUN_UPDATED_EVENT, { run });
+  emitClusterEvent(sessionId, WORKFLOW_RUN_UPDATED_EVENT, { run });
 }
 
 const sessionMiddleware = session({
@@ -924,18 +1055,21 @@ async function handleLogin(
   // 此前这里从未接线，导致"测试通知能收到、真实作业完成不通知"。
   const s = getSession(result.sessionId);
   if (s) {
+    const connKey = `${credentials.username}@${credentials.host}:${credentials.port}`;
     if (publicState) {
       try {
         await publicState.attach(new SftpFileService(s.cluster.getSftp(), s.home, s.cluster.exec.bind(s.cluster)), s.home, s.cluster.exec.bind(s.cluster));
-        initJobAgentBindings(DATA_ROOT);
-        initFormalWorkflowContinuations(DATA_ROOT);
-        rebindClusterJobs(result.sessionId, `${credentials.username}@${credentials.host}:${credentials.port}`);
       } catch {
         s.cluster.close(); sessions.delete(result.sessionId);
         res.status(503).json({ success: false, error: '集群用户目录无法读取或持久保存网页数据；请检查权限，未建立网页会话' });
         return;
       }
     }
+    // 桌面端与本地网页端同样在每次登录/重连时按账号@主机重绑历史未完成的作业，
+    // 避免重启应用或重新连接集群后，先前提交的作业绑定永久失联！
+    initJobAgentBindings(DATA_ROOT);
+    initFormalWorkflowContinuations(DATA_ROOT);
+    rebindClusterJobs(result.sessionId, connKey);
     // 登录后探测一次该账号所在集群的调度器并打标签（后续不再重复查询）；
     // 探测失败按 none 处理，不阻塞登录。
     try {
@@ -954,6 +1088,7 @@ async function handleLogin(
       username: credentials.username,
       scheduler: s.cluster.scheduler,
     });
+    emitJobBindingsUpdated(result.sessionId);
     refreshClusterSkillsInBackground(s.cluster.exec.bind(s.cluster), result.sessionId);
   }
   res.json({
@@ -1244,7 +1379,30 @@ registerNotificationRoutes(app, (sessionId) => {
   username: s.info.username,
   state: s.cluster.state,
   cluster: { exec: s.cluster.exec.bind(s.cluster), scheduler: s.cluster.scheduler },
-})), (sessionId, scheduler) => jobWatcher.setScheduler(sessionId, scheduler));
+})), (sessionId, scheduler) => jobWatcher.setScheduler(sessionId, scheduler), {
+  listMonitoredJobs,
+  cancelBinding: (sessionId, jobId) => {
+    const removed = removeBinding(jobId, sessionId);
+    liveJobResumeStates.delete(`${sessionId}:${jobId}`);
+    if (removed) emitJobBindingsUpdated(sessionId);
+    return removed;
+  },
+  checkNow: (sessionId) => jobWatcher.pollNow(sessionId),
+  resumeNow: async (sessionId, jobId) => {
+    const binding = getBinding(jobId, sessionId);
+    if (!binding) {
+      return { ok: false, message: `未找到作业 ${jobId} 的自动续跑绑定` };
+    }
+    if (binding.engine === 'dsh') {
+      liveJobResumeStates.set(`${sessionId}:${jobId}`, { state: 'resuming', updatedAt: Date.now() });
+      emitJobBindingsUpdated(sessionId);
+      void runDshJobResume({ sessionId, jobId, status: 'DONE' });
+    } else {
+      void runLegacyJobResume({ sessionId, jobId, status: 'DONE' });
+    }
+    return { ok: true, message: `已触发作业 ${jobId} 的立即续跑` };
+  },
+});
 {
   enableRequestedCatalogueCleanup();
   registerWorkflowRoutes(app);
@@ -1290,11 +1448,17 @@ if (!IS_COMPETITION_EDITION) {
     onJobsSubmitted: (binding, jobIds) => {
       // Register continuation BEFORE watching: fast jobs can finish on the first poll.
       try {
+        const sess = getKnownSession(binding.sshSessionId);
+        const connKey = binding.connectionKey || (sess ? `${sess.info.username}@${sess.info.host}:${sess.info.port}` : undefined);
         if (binding.resume) addBindings(jobIds, { sshSessionId: binding.sshSessionId,
+          connectionKey: connKey,
           dshSessionId: binding.dshSessionId, conversationKey: binding.conversationKey, engine: 'dsh',
           workspace: binding.workspaceRoot, confirmationPolicy: binding.confirmationPolicy,
           ...binding.resume });
-      } finally { jobWatcher.trackJobs(binding.sshSessionId, jobIds); }
+      } finally {
+        jobWatcher.trackJobs(binding.sshSessionId, jobIds);
+        emitJobBindingsUpdated(binding.sshSessionId);
+      }
     },
   });
 }
@@ -1777,7 +1941,7 @@ app.get('/api/public/profile', (_req, res) => {
 app.put('/api/public/preferences', (req, res) => {
   if (!PUBLIC_WORKER) { res.sendStatus(404); return; }
   const { key, value } = req.body || {};
-  if (typeof key !== 'string' || !/^(?:trace_agent_settings|trace-confirm-mode|trace_cmd_history|trace_workflow_(?:run_config|habits)_v1:[\w.-]{1,180})$/.test(key)
+  if (typeof key !== 'string' || !/^(?:trace(?:_lab)?_agent_settings|trace(?:_lab)?-confirm-mode|trace(?:_lab)?_cmd_history|trace(?:_lab)?_workflow_(?:run_config|habits)_v1:[\w.-]{1,180})$/.test(key)
     || typeof value !== 'string' || Buffer.byteLength(value) > 256 * 1024) {
     res.status(400).json({ error: '无效的网页偏好设置' }); return;
   }
@@ -1928,6 +2092,15 @@ app.post('/api/ai/stream', async (req, res) => {
     if (PUBLIC_WORKER && event?.type === 'done') { deferredPublicDone = event; return; }
     deliver(event);
   };
+  // 桌面/本地模式下同步当前有效 AI 配置到服务端加密存储，保证后台作业完成后自动续跑总有可用 API Key
+  if (!PUBLIC_WORKER && profile.apiKey) {
+    try {
+      const existing = loadServerAiProfile();
+      if (!existing?.apiKey || existing.provider !== profile.provider || existing.model !== profile.model || existing.apiKey !== profile.apiKey) {
+        saveServerAiProfile(profile);
+      }
+    } catch { /* ignore */ }
+  }
   console.log(
     '[AI:%s] request start mode=%s provider=%s model=%s session=%s',
     aiRequestId,
@@ -2088,6 +2261,9 @@ app.post('/api/ai/stream', async (req, res) => {
     const previousAssistant = rawMessages.slice(0, -1).filter(m => m.role === 'assistant').at(-1);
     const answeringQuestion = /^(?:【需要你确认】|\[Decision needed\])/.test(previousAssistant?.content.trim() || '');
     const largeTask = requestsLargeTask(query) || (answeringQuestion && requestsLargeTask(rawMessages.filter(m => m.role === 'user').at(-2)?.content || ''));
+    const requestedEngine = IS_COMPETITION_EDITION || PUBLIC_WORKER
+      ? 'native'
+      : String(req.body?.agentConfig?.engine || 'auto');
     const dshDecision = selectDshEngine({
       needsStructuredPlan: largeTask || Boolean(req.body?.resumePlan?.brief && req.body.resumePlan.status !== 'cancelled'
         && Array.isArray(req.body.resumePlan.steps) && req.body.resumePlan.steps.some((step: any) => !['done', 'skipped'].includes(step?.status))),
@@ -2095,17 +2271,54 @@ app.post('/api/ai/stream', async (req, res) => {
       mode,
       hasWorkflowRunContext: Boolean(workflowRunContext),
       provider: profile.provider,
-      requestedEngine: PUBLIC_WORKER ? 'native' : req.body?.agentConfig?.engine,
+      requestedEngine,
     });
-    if (dshDecision.engine === 'legacy') {
+    const willRunDsh = dshDecision.engine === 'dsh' && Boolean(s);
+    const willRunLangGraph = !willRunDsh
+      && Boolean(s)
+      && requestedEngine === 'langgraph'
+      && !IS_COMPETITION_EDITION
+      && !PUBLIC_WORKER
+      && !workflowRunContext
+      && profile.provider !== 'kimi-oauth'
+      && profile.provider !== 'gemini';
+    if (!willRunDsh && !willRunLangGraph) {
+      let statusMsg = workflowRunContext
+        ? (requestLocale === 'en-US' ? 'Using TRACE Native Agent for formal workflow…' : '结构化流程使用 TRACE 原生智能体…')
+        : (requestLocale === 'en-US' ? 'Connecting to TRACE Native Agent…' : '正在接入 TRACE 原生智能体…');
+      if (requestedEngine === 'dsh') {
+        if (!s) {
+          statusMsg = requestLocale === 'en-US'
+            ? 'DSH requires an active SSH cluster session; switched to TRACE Native Agent for local mode.'
+            : 'DSH 引擎仅支持已连接集群模式，当前本地工作区自动使用 TRACE 原生智能体…';
+        } else if (profile.provider !== 'deepseek') {
+          statusMsg = requestLocale === 'en-US'
+            ? `DSH only supports DeepSeek (current: ${profile.provider}); switched to TRACE Native Agent.`
+            : `DSH 引擎仅支持 DeepSeek 服务商（当前为 ${profile.provider}），已切换至 TRACE 原生智能体…`;
+        } else if (dshDecision.reason === 'structured plan review') {
+          statusMsg = requestLocale === 'en-US'
+            ? 'Complex multi-stage plan routed to TRACE Native Agent.'
+            : '复杂多阶段规划任务已路由至 TRACE 原生智能体…';
+        }
+      } else if (requestedEngine === 'langgraph') {
+        if (!s) {
+          statusMsg = requestLocale === 'en-US'
+            ? 'LangGraph requires an active cluster session; using TRACE Native Agent in local mode.'
+            : 'LangGraph 引擎仅用于集群模式，当前本地模式使用 TRACE 原生智能体…';
+        } else if (profile.provider === 'kimi-oauth' || profile.provider === 'gemini') {
+          statusMsg = requestLocale === 'en-US'
+            ? `LangGraph does not support ${profile.provider}; using TRACE Native Agent.`
+            : `当前 AI 服务商（${profile.provider}）暂不支持 LangGraph，已使用 TRACE 原生智能体…`;
+        }
+      }
       send({
         type: 'status',
         phase: 'preparing',
-        message: workflowRunContext ? '结构化流程使用 TRACE 原生智能体…' : '正在接入 TRACE 原生智能体…',
+        message: statusMsg,
         requestId: aiRequestId,
       });
     }
-    if (dshDecision.engine === 'dsh') {
+    if (willRunDsh && s) {
       activeRun.engine = 'dsh';
       console.log('[AI:%s] engine=dsh reason=%s', aiRequestId, dshDecision.reason);
       send({ type: 'status', phase: 'preparing', message: requestLocale === 'en-US' ? 'Connecting to the DSH engine…' : '正在接入 dsh 引擎…', requestId: aiRequestId });
@@ -2160,6 +2373,8 @@ app.post('/api/ai/stream', async (req, res) => {
           recentMessages: rawMessages.slice(-12),
           locale: requestLocale,
           sshSessionId: sessionId ?? undefined,
+          connectionKey: `${s.info.username}@${s.info.host}:${s.info.port}`,
+          traceBaseUrl: `http://127.0.0.1:${PORT}`,
           workspace,
           conversationId: typeof req.body?.conversationId === 'string' ? req.body.conversationId : undefined,
           // dsh persists its own history. Scope that mapping to one TRACE
@@ -2176,7 +2391,10 @@ app.post('/api/ai/stream', async (req, res) => {
           pluginSourceDir: appPath('vendor', 'dsh-plugin'),
           skillDirs: [APP_SKILLS_DIR, USER_SKILLS_DIR, LSF_SKILLS_DIR, DONAU_SKILLS_DIR, path.join(APP_SKILLS_DIR, 'bio'), path.join(APP_SKILLS_DIR, 'hpc'), path.join(APP_SKILLS_DIR, 'scientific-agent-skills')],
           onJobsSubmitted: jobIds => {
-            if (sessionId) jobWatcher.trackJobs(sessionId, jobIds);
+            if (sessionId) {
+              jobWatcher.trackJobs(sessionId, jobIds);
+              emitJobBindingsUpdated(sessionId);
+            }
           },
           onConfirm: ({ command, risk }) => {
             const id = `confirm-${createSessionId()}`;
@@ -2208,6 +2426,7 @@ app.post('/api/ai/stream', async (req, res) => {
         });
         handledByDsh = outcome === 'completed';
         if (!handledByDsh) {
+          activeRun.engine = 'native';
           console.warn('[AI:%s] dsh engine unavailable, falling back to legacy', aiRequestId);
           send({ type: 'status', phase: 'preparing', message: requestLocale === 'en-US' ? 'DSH is unavailable; switching to the built-in engine…' : 'dsh 引擎不可用，已回退内置引擎…', requestId: aiRequestId });
         }
@@ -2343,6 +2562,17 @@ app.post('/api/ai/stream', async (req, res) => {
           }
           return output;
         },
+        runDetailed: async (_sid, cmd, timeout) => {
+          if (showInTerminal && s.socket) {
+            s.socket.emit('data', `\r\n\x1b[36m[AI] $ ${cmd}\x1b[0m\r\n`);
+          }
+          const detailed = await s.cluster.execDetailed(cmd, timeout || 30_000);
+          const combined = [detailed.stdout, detailed.stderr].filter(Boolean).join('\n');
+          if (showInTerminal && s.socket && combined) {
+            s.socket.emit('data', combined.replace(/\n/g, '\r\n') + '\r\n');
+          }
+          return detailed;
+        },
         getSftp: () => s.cluster.getSftp(),
         confirmCommand: async (command, details) => {
           const id = `confirm-${createSessionId()}`;
@@ -2407,10 +2637,12 @@ app.post('/api/ai/stream', async (req, res) => {
               connectionKey: `${s.info.username}@${s.info.host}:${s.info.port}`,
               conversationKey: agentConversationKey,
               conversationId: agentConversationId,
+              workspace: agentWorkspaces[0],
               confirmationPolicy: agentConfirmationPolicy,
               profile: { provider: profile.provider, model: profile.model, baseUrl: profile.baseUrl },
               locale: requestLocale,
             });
+            emitJobBindingsUpdated(sessionId);
           } catch (err) {
             console.warn('[job-bind] legacy 作业绑定登记失败: %s', err instanceof Error ? err.message : String(err));
           }
@@ -2420,14 +2652,8 @@ app.post('/api/ai/stream', async (req, res) => {
 
       try {
         let providerResponded = false;
-        // LangGraph.js 引擎：仅普通对话的集群路径启用（正式流程/本地模式仍走原生引擎）。
-        const useLangGraph = req.body?.agentConfig?.engine === 'langgraph' && !workflowRunContext
-          && profile.provider !== 'kimi-oauth' && profile.provider !== 'gemini';
-        if (!useLangGraph && !workflowRunContext && req.body?.agentConfig?.engine === 'langgraph') {
-          send({ type: 'status', phase: 'preparing', message: requestLocale === 'en-US'
-            ? 'Using the built-in agent with the selected AI provider.'
-            : '当前 AI 服务商使用 TRACE 原生智能体。', requestId: aiRequestId });
-        }
+        // LangGraph.js 引擎：仅非公网/非竞赛版普通对话的集群路径启用（正式流程/本地模式仍走原生引擎）。
+        const useLangGraph = willRunLangGraph;
         if (useLangGraph) {
           console.log('[AI:%s] engine=langgraph', aiRequestId);
           send({ type: 'status', phase: 'preparing', message: requestLocale === 'en-US' ? 'Connecting to the LangGraph engine…' : '正在接入 LangGraph 引擎…', requestId: aiRequestId });
@@ -2484,6 +2710,7 @@ app.post('/api/ai/stream', async (req, res) => {
         }
       }
     } else {
+      activeRun.engine = 'native';
       // 未连接集群（无 SSH 会话）：本地模式。Agent 走本地工作区工具组
       // （list_local_files / read_local_file / write_local_file / run_local_command），
       // 读写由服务端强制限制在用户指定的本地工作区内；不注入集群快照。
@@ -3090,9 +3317,12 @@ io.on('connection', (socket) => {
   // 应用级全局事件通道：不绑定任何 PTY，专门用于实时推送文件传输进度与集群连接状态
   // （避免用户从未打开过隐藏的终端标签页时，FileTransferWorkspace 收不到任何 WebSocket 事件）。
   if ((socket.handshake.auth as any)?.mode === 'events') {
+    socket.join(APP_EVENTS_ROOM);
     socket.emit('cluster:status-snapshot', { sessions: listAllClusterStatuses() });
+    socket.emit('job:bindings-updated', { allBindings: listMonitoredJobs() });
     socket.on('cluster:status-request', () => {
       socket.emit('cluster:status-snapshot', { sessions: listAllClusterStatuses() });
+      socket.emit('job:bindings-updated', { allBindings: listMonitoredJobs() });
     });
     return;
   }

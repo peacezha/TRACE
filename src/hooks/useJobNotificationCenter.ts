@@ -20,13 +20,15 @@ import {
 export interface UseJobNotificationCenterOptions {
   /** App 的 sockets state：按 sessionId 的活跃计算资源 socket 字典 */
   sockets: Record<string, Socket>;
+  /** 应用级常驻事件 socket（无需打开隐藏终端即可实时收到 job:finished 与 ai:resumed） */
+  eventSocket?: Socket | null;
   workbenchSidebarTab: WorkbenchSidebarTab;
   /** 当前对话 id（本地工作台标签）；ai:resumed 指向它时交给 AIChat 自己刷新 */
   activeConversationId: string | null;
   /** 跳到计算资源视图并展开作业面板 */
   onOpenJobsView: () => void;
   /** 打开指定对话（经 App 的 handleLoadConversation） */
-  onOpenConversation: (conversationId: string) => void;
+  onOpenConversation: (conversationId: string, sessionId?: string) => void;
   t: (value: string) => string;
 }
 
@@ -43,6 +45,7 @@ export interface JobNotificationCenter {
 
 export function useJobNotificationCenter({
   sockets,
+  eventSocket,
   workbenchSidebarTab,
   activeConversationId,
   onOpenJobsView,
@@ -112,10 +115,11 @@ export function useJobNotificationCenter({
     ));
   }, [activeConversationId]);
 
-  // 对每个活跃计算资源 socket 挂 job:finished / ai:resumed 监听（注意解绑）
+  // 对每个活跃计算资源 socket + 常驻应用 eventSocket 挂 job:finished / ai:resumed 监听（自动去重）
   useEffect(() => {
     const dedup = notifyDeduperRef.current!;
-    const cleanups = Object.values(sockets).map(socket => {
+    const allSockets = [...new Set([...Object.values(sockets), ...(eventSocket ? [eventSocket] : [])])];
+    const cleanups = allSockets.map(socket => {
       const onJobFinished = (payload: JobFinishedPayload) => {
         if (!payload || typeof payload.jobId !== 'string' || !payload.name) return;
         if (dedup(`job:${payload.jobId}:${payload.status}`)) return;
@@ -126,14 +130,14 @@ export function useJobNotificationCenter({
         pushToast({ kind: 'job', title, body, status: payload.status, time: payload.finishedAt ?? Date.now() });
         showDesktopNotification(title, body, onOpenJobsView);
       };
-      const onAiResumed = (payload: AiResumedPayload) => {
+      const onAiResumed = (payload: AiResumedPayload & { sessionId?: string }) => {
         const conversationId = payload?.conversationId;
         if (!conversationId || conversationId === activeConversationIdRef.current) return;
         if (dedup(`ai:${payload.jobId || ''}:${conversationId}`)) return;
         setPendingAiConversations(prev => (prev.includes(conversationId) ? prev : [...prev, conversationId]));
         const title = `${t('AI 已继续处理作业')}${payload.jobId ? ` #${payload.jobId}` : ''}`;
         pushToast({ kind: 'ai', title, body: payload.preview, time: Date.now(), conversationId });
-        showDesktopNotification(title, payload.preview || '', () => onOpenConversation(conversationId));
+        showDesktopNotification(title, payload.preview || '', () => onOpenConversation(conversationId, payload.sessionId));
       };
       socket.on('job:finished', onJobFinished);
       socket.on('ai:resumed', onAiResumed);
@@ -143,7 +147,7 @@ export function useJobNotificationCenter({
       };
     });
     return () => { for (const cleanup of cleanups) cleanup(); };
-  }, [sockets, t, pushToast, onOpenJobsView, onOpenConversation]);
+  }, [sockets, eventSocket, t, pushToast, onOpenJobsView, onOpenConversation]);
 
   const activateToast = useCallback((toast: JobToastItem) => {
     dismissToast(toast.id);

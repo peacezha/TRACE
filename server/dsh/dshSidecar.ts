@@ -468,9 +468,11 @@ async function provision(opts: EnsureSidecarOptions): Promise<{ ok: true; reason
   // b. cordis.patch.yml 合并 insert/override 条目
   const materializedSkillDirs = opts.skillDirs.map(dir =>
     materializeAsset(dir, dataPath('dsh-assets', 'skills', path.basename(dir))));
+  const resolvedBaseUrl = opts.traceBaseUrl || `http://127.0.0.1:${Number(process.env.PORT || 3017)}`;
   const pluginConfig: Record<string, unknown> = {
     pythonBin: 'python',
-    traceBaseUrl: opts.traceBaseUrl || `http://127.0.0.1:${Number(process.env.PORT || 3003)}`,
+    traceBaseUrl: resolvedBaseUrl,
+    hpclawBaseUrl: resolvedBaseUrl,
     bridgeStateFile: dataPath('dsh-bridge.json'),
     commandPolicy: 'deny',
     guardedTools: ['bash', 'pwsh'],
@@ -608,7 +610,9 @@ function mergeCordisPatch(patchFile: string, ops: PatchOps): void {
     const entries = item.insert as PatchInsertEntry[];
     for (let index = entries.length - 1; index >= 0; index--) {
       const entry = entries[index];
-      if (entry?.id === 'hpclaw-tools' && entry.name === 'hpclaw-dsh-plugin') {
+      const isLegacyPlugin = (entry?.id === 'hpclaw-tools' && entry.name === 'hpclaw-dsh-plugin')
+        || (entry?.id === 'trace-tools' && entry.name === 'trace-dsh-plugin');
+      if (isLegacyPlugin) {
         if (hasCurrentPlugin) entries.splice(index, 1);
         else { entry.id = 'trace_lab-tools'; entry.name = 'trace_lab-dsh-plugin'; }
       }

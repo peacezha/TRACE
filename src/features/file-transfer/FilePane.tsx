@@ -435,7 +435,18 @@ export default function FilePane({
 }: FilePaneProps) {
   const { path, entries, selected, loading, error } = paneState;
 
+  const fallbackDepthRef = useRef(0);
   const fallbackFromDeniedPath = useCallback((targetPath: string, cause: unknown): boolean => {
+    const msg = cause instanceof Error ? cause.message : String(cause ?? '');
+    const isNotDir = /not a directory|ENOTDIR/i.test(msg);
+    if (isNotDir && fallbackDepthRef.current < 2) {
+      const parent = getParentPath(targetPath);
+      if (parent && comparablePath(parent) !== comparablePath(targetPath)) {
+        fallbackDepthRef.current += 1;
+        onNavigate(parent, [], true, undefined);
+        return true;
+      }
+    }
     if (
       !fallbackPath ||
       comparablePath(targetPath) === comparablePath(fallbackPath) ||
@@ -621,6 +632,7 @@ export default function FilePane({
       .list(path, controller.signal)
       .then((fetchedEntries) => {
         if (!controller.signal.aborted) {
+          fallbackDepthRef.current = 0;
           onNavigate(path, fetchedEntries, false, undefined);
         }
       })

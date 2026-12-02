@@ -594,7 +594,7 @@ function AgentSettingsFields({
         <p className="mt-1 text-[10px] text-scholar-500">
           {isPublicWeb() ? '网页端只在当前用户连接的集群上执行命令，不提供部署服务器本地工具。' : IS_COMPETITION_EDITION
             ? '竞赛版仅移除 DSH，固定使用 TRACE 原生智能体；流程功能完整保留。'
-            : 'DSH 当前用于 DeepSeek 普通 Agent 任务；正式流程自动使用原生引擎，以保留断点、证据和作业监控。'}
+            : '智能选择默认使用 TRACE 原生智能体（全模型/本地+集群通用）；DSH 需 DeepSeek + 已连接集群；LangGraph 需已连接集群（支持 OpenAI 兼容模型）。正式流程自动使用原生引擎以保留断点与作业监控。'}
         </p>
       </div>
       <div>
@@ -762,7 +762,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
     }
   }, [beginKimiRequest]);
   const [agentEngine, setAgentEngine] = useState<AgentEnginePreference>(
-    IS_COMPETITION_EDITION ? 'native' : initialAgentSettings.engine,
+    IS_COMPETITION_EDITION || isPublicWeb() ? 'native' : initialAgentSettings.engine,
   );
   const [agentPlanningPolicy, setAgentPlanningPolicy] = useState<AgentPlanningPolicy>(initialAgentSettings.planningPolicy);
   const [agentConfirmationPolicy, setAgentConfirmationPolicy] = useState<AgentConfirmationPolicy>(initialAgentSettings.confirmationPolicy);
@@ -773,6 +773,61 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
   const [agentAnswerPolish, setAgentAnswerPolish] = useState<AgentAnswerPolish>(initialAgentSettings.answerPolish);
   const [isAiSetup, setIsAiSetup] = useState(!!initialProfile.apiKey);
   const [showSettings, setShowSettings] = useState(false);
+
+  const syncAgentSettingsFromStore = useCallback((settings = loadAgentSettings()) => {
+    setAgentEngine(IS_COMPETITION_EDITION || isPublicWeb() ? 'native' : settings.engine);
+    setAgentPlanningPolicy(settings.planningPolicy);
+    setAgentConfirmationPolicy(settings.confirmationPolicy);
+    setAgentPathPolicy(settings.pathPolicy);
+    setAgentMaxCommands(settings.maxCommands);
+    setAgentMaxSteps(settings.maxSteps);
+    setAgentPlanReview(settings.planReview);
+    setAgentAnswerPolish(settings.answerPolish);
+  }, []);
+
+  const handleQuickEngineChange = useCallback((nextEngine: AgentEnginePreference) => {
+    const safeEngine: AgentEnginePreference = IS_COMPETITION_EDITION || isPublicWeb() ? 'native' : nextEngine;
+    const savedSettings = saveAgentSettings({
+      ...loadAgentSettings(),
+      engine: safeEngine,
+    });
+    setAgentEngine(savedSettings.engine);
+  }, []);
+
+  const closeSettingsDrawer = useCallback(() => {
+    const persistedProfile = loadAIProfile(sessionId);
+    setAiProvider(persistedProfile.provider);
+    setAiModel(persistedProfile.model);
+    setAiApiKey(persistedProfile.apiKey);
+    setAiBaseUrl(persistedProfile.baseUrl || '');
+    syncAgentSettingsFromStore();
+    setAiSettingsError('');
+    setShowSettings(false);
+  }, [sessionId, syncAgentSettingsFromStore]);
+
+  useEffect(() => {
+    const onSettingsChange = (event: Event) => {
+      const detail = (event as CustomEvent<ReturnType<typeof loadAgentSettings>>).detail;
+      syncAgentSettingsFromStore(detail || loadAgentSettings());
+    };
+    const onProfileChange = () => {
+      const p = loadAIProfile(sessionId);
+      setSavedAiProfile(p);
+      setIsAiSetup(!!p.apiKey);
+      if (!showSettings) {
+        setAiProvider(p.provider);
+        setAiModel(p.model);
+        setAiApiKey(p.apiKey);
+        setAiBaseUrl(p.baseUrl || '');
+      }
+    };
+    window.addEventListener('trace_lab-agent-settings-change', onSettingsChange);
+    window.addEventListener('trace_lab-ai-profile-change', onProfileChange);
+    return () => {
+      window.removeEventListener('trace_lab-agent-settings-change', onSettingsChange);
+      window.removeEventListener('trace_lab-ai-profile-change', onProfileChange);
+    };
+  }, [sessionId, showSettings, syncAgentSettingsFromStore]);
 
   const [inputValue, setInputValue] = useState('');
 
@@ -939,6 +994,10 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
 
   const persistAiProfile = useCallback(async () => {
     setAiSettingsError('');
+    if (aiProvider === 'kimi-oauth' && kimiOAuth?.status !== 'authorized') {
+      setAiSettingsError('请先完成 Kimi 账号登录授权后再保存。');
+      return;
+    }
     if (aiProvider !== 'kimi-oauth' && !aiApiKey.trim()) {
       setAiSettingsError('请填写当前服务商的 API Key。');
       return;
@@ -979,7 +1038,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
     setAiBaseUrl(saved.baseUrl || '');
     setIsAiSetup(true);
     const agentSettings = saveAgentSettings({
-      engine: IS_COMPETITION_EDITION ? 'native' : agentEngine,
+      engine: IS_COMPETITION_EDITION || isPublicWeb() ? 'native' : agentEngine,
       planningPolicy: agentPlanningPolicy,
       confirmationPolicy: agentConfirmationPolicy,
       pathPolicy: agentPathPolicy,
@@ -988,16 +1047,9 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
       planReview: agentPlanReview,
       answerPolish: agentAnswerPolish,
     });
-    setAgentEngine(agentSettings.engine);
-    setAgentPlanningPolicy(agentSettings.planningPolicy);
-    setAgentConfirmationPolicy(agentSettings.confirmationPolicy);
-    setAgentPathPolicy(agentSettings.pathPolicy);
-    setAgentMaxCommands(agentSettings.maxCommands);
-    setAgentMaxSteps(agentSettings.maxSteps);
-    setAgentPlanReview(agentSettings.planReview);
-    setAgentAnswerPolish(agentSettings.answerPolish);
+    syncAgentSettingsFromStore(agentSettings);
     setShowSettings(false);
-  }, [aiProvider, aiModel, aiApiKey, aiBaseUrl, agentEngine, agentPlanningPolicy, agentConfirmationPolicy, agentPathPolicy, agentMaxCommands, agentMaxSteps, agentPlanReview, agentAnswerPolish, pushAiProfileToServer, sessionId]);
+  }, [aiProvider, aiModel, aiApiKey, aiBaseUrl, kimiOAuth?.status, agentEngine, agentPlanningPolicy, agentConfirmationPolicy, agentPathPolicy, agentMaxCommands, agentMaxSteps, agentPlanReview, agentAnswerPolish, pushAiProfileToServer, sessionId, syncAgentSettingsFromStore]);
 
   // 启动时同步一次已有配置，保证服务端（QQ 机器人）开箱即用
   useEffect(() => {
@@ -1274,6 +1326,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
       // 正式流程上下文单独传输，不依赖最近 18 条窗口；长流程仍可读取 RUN/run.json 续跑。
       // Compress only large multi-turn conversations; small JSON bodies are
       // safer uncompressed through Apache/Baota reverse proxies.
+      const persistedAgentSettings = loadAgentSettings();
       const reqPayload = {
         profile: loadAIProfile(sessionId),
         messages: prepareMessagesForAiTransport(requestMessages).map(m => ({ role: m.role, content: m.content })),
@@ -1281,14 +1334,14 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
         showInTerminal: !!aiClusterControl,
         summary: conversationSummary || undefined,
         agentConfig: {
-          engine: IS_COMPETITION_EDITION ? 'native' : agentEngine,
-          planningPolicy: agentPlanningPolicy,
-          confirmationPolicy: agentConfirmationPolicy,
-          pathPolicy: agentPathPolicy,
-          maxCommands: agentMaxCommands,
-          maxSteps: agentMaxSteps,
-          planReview: agentPlanReview,
-          answerPolish: agentAnswerPolish,
+          engine: IS_COMPETITION_EDITION || isPublicWeb() ? 'native' : persistedAgentSettings.engine,
+          planningPolicy: persistedAgentSettings.planningPolicy,
+          confirmationPolicy: persistedAgentSettings.confirmationPolicy,
+          pathPolicy: persistedAgentSettings.pathPolicy,
+          maxCommands: persistedAgentSettings.maxCommands,
+          maxSteps: persistedAgentSettings.maxSteps,
+          planReview: persistedAgentSettings.planReview,
+          answerPolish: persistedAgentSettings.answerPolish,
         },
         resumePlan: agentPlanRef.current || undefined,
         workflowRunContext: workflowRunContext || undefined,
@@ -2022,12 +2075,14 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
 
   /**
    * 中途插话：AI 运行中向 /api/ai/steer 投递，不打断当前 SSE。
-   * 服务端会把插话在下一个模型步注入；若该请求正挂着反问，插话直接作为回答送达。
-   * 返回 false 表示运行已结束/不可达，调用方回退为新一轮对话。
+   * 返回：
+   * - 'delivered'：已投递到当前运行
+   * - 'unsupported'：当前引擎（如 DSH/LangGraph）或审批挂起阶段暂不支持插话（绝不误中止当前运行！）
+   * - 'not_running'：运行已结束/不可达，调用方可作为新一轮发送
    */
-  const steerActiveRun = async (text: string): Promise<boolean> => {
+  const steerActiveRun = async (text: string): Promise<'delivered' | 'unsupported' | 'not_running'> => {
     const requestId = aiRequestIdRef.current;
-    if (!requestId) return false;
+    if (!requestId) return 'not_running';
     try {
       const response = await fetch('/api/ai/steer', {
         method: 'POST',
@@ -2036,14 +2091,23 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
         signal: AbortSignal.timeout(10_000),
       });
       const receipt = await response.json().catch(() => null);
-      if (!response.ok || !receipt?.success) return false;
+      if (response.status === 409) {
+        setSteerNotice(
+          receipt?.error
+            || (isEnglish
+              ? 'Current engine/phase does not support mid-run steering; wait for completion or click Stop.'
+              : '当前引擎/阶段暂不支持中途插话，请等待本步完成或先点击停止。'),
+        );
+        return 'unsupported';
+      }
+      if (!response.ok || !receipt?.success) return 'not_running';
       addMessage({ role: 'user', content: text });
       setSteerNotice(receipt.delivered === 'question'
         ? (isEnglish ? 'Your message was delivered as the answer to the pending question.' : '插话已作为当前问题的回答送达。')
         : (isEnglish ? 'Noted — the AI will respond after its current step.' : '已插话，AI 将在当前步骤后响应。'));
-      return true;
+      return 'delivered';
     } catch {
-      return false;
+      return 'not_running';
     }
   };
 
@@ -2073,8 +2137,15 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
     setInputValue('');
     if (attachments.length > 0) setAttachments([]);
     if (await answerLiveQuestion(userText)) return;
-    // AI 运行中：插话改向而不是中止当前任务；运行已结束时回退为新一轮对话。
-    if (aiRunningRef.current && aiRequestIdRef.current && await steerActiveRun(userText)) return;
+    // AI 运行中：插话改向而不是中止当前任务；若引擎暂不支持插话（409），恢复输入框内容且不破坏当前流。
+    if (aiRunningRef.current && aiRequestIdRef.current) {
+      const steerOutcome = await steerActiveRun(userText);
+      if (steerOutcome === 'delivered') return;
+      if (steerOutcome === 'unsupported') {
+        setInputValue(baseText);
+        return;
+      }
+    }
     await submitToAI(userText, { appendUserMessage: true });
   };
 
@@ -2363,6 +2434,9 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
 
       </>}
 
+      {/* TRACE Lab 工作台模式：同样在主对话顶部渲染集群作业与自动续跑监控条（此前被 {!workspaceLayout} 误隐藏） */}
+      {workspaceLayout && activeTab === 'chat' && clusterSessionId && jobStatusBar}
+
       {/* AI 设置作为全视口侧滑抽屉，避免局限于主区域而裁切居中欢迎文案。 */}
       <AnimatePresence>
         {showSettings && (
@@ -2371,7 +2445,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             className="fixed inset-0 z-[70] flex justify-end bg-[rgb(var(--scrim-rgb)/0.38)] backdrop-blur-[2px]"
-            onClick={() => setShowSettings(false)}
+            onClick={closeSettingsDrawer}
           >
             <motion.div
               initial={{ x: 28, opacity: 0 }}
@@ -2386,7 +2460,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
                   <p className="text-sm font-semibold text-scholar-50">AI 与执行设置</p>
                   <p className="mt-0.5 text-[10px] text-scholar-500">模型、规划和命令确认策略</p>
                 </div>
-                <button type="button" onClick={() => setShowSettings(false)} className="btn-icon" aria-label="关闭 AI 设置">
+                <button type="button" onClick={closeSettingsDrawer} className="btn-icon" aria-label="关闭 AI 设置">
                   <X className="h-4 w-4" />
                 </button>
               </div>
@@ -2848,6 +2922,41 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
                     <GitBranch className="w-3 h-3" /> {w.name}
                   </button>
                 ))}
+              </div>
+            )}
+            {/* 智能体引擎快捷切换栏：即时生效并持久化，无需进深层抽屉也不被 API Key 校验阻塞 */}
+            {(!workspaceLayout || isAiSetup) && !IS_COMPETITION_EDITION && !isPublicWeb() && (
+              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]" data-testid="quick-agent-engine-bar">
+                <div className="inline-flex items-center gap-1.5">
+                  <span className="text-scholar-400">智能体引擎</span>
+                  <select
+                    aria-label="快捷切换智能体引擎"
+                    data-testid="quick-agent-engine-select"
+                    value={agentEngine}
+                    disabled={isStreaming}
+                    onChange={e => handleQuickEngineChange(e.target.value as AgentEnginePreference)}
+                    className="rounded-md border border-scholar-700 bg-scholar-900/80 px-2 py-0.5 text-[11px] text-scholar-100 focus:border-accent focus:outline-none disabled:opacity-50"
+                  >
+                    <option value="auto">智能选择（原生推荐）</option>
+                    <option value="native">TRACE 原生智能体</option>
+                    <option value="dsh">DSH 智能体</option>
+                    <option value="langgraph">LangGraph 智能体</option>
+                  </select>
+                  {agentEngine === 'dsh' && (!clusterSessionId || savedAiProfile.provider !== 'deepseek') && (
+                    <span className="text-[10px] text-[var(--color-warn)]">
+                      {!clusterSessionId
+                        ? '本地模式自动回退原生引擎'
+                        : `需 DeepSeek 服务商（当前 ${savedAiProfile.provider} 将回退原生）`}
+                    </span>
+                  )}
+                  {agentEngine === 'langgraph' && (!clusterSessionId || savedAiProfile.provider === 'kimi-oauth' || savedAiProfile.provider === 'gemini') && (
+                    <span className="text-[10px] text-[var(--color-warn)]">
+                      {!clusterSessionId
+                        ? '本地模式自动回退原生引擎'
+                        : `当前 ${savedAiProfile.provider} 自动回退原生`}
+                    </span>
+                  )}
+                </div>
               </div>
             )}
             {/* Agent 本地工作区：仅本地模式显示，避免连接 HPC 集群时干扰 */}

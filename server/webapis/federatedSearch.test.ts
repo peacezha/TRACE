@@ -64,6 +64,14 @@ describe('runFederatedBioSearch (AskWheat-style federated Bio-API search)', () =
     // Partial failure of other APIs must not break the whole search
     expect(result.sources.some(s => !s.ok)).toBe(true);
     expect(result.sources.filter(s => s.ok).length).toBe(4);
+    // Visual gallery, interactive portal links, and analytics are automatically enriched
+    expect(result.visualGallery.some(v => v.kind === 'pathway_map' && v.sourceName === 'KEGG')).toBe(true);
+    expect(result.visualGallery.some(v => v.kind === 'ppi_network' && v.sourceName === 'STRING-db')).toBe(true);
+    expect(result.visualGallery.some(v => v.kind === 'alphafold_pae')).toBe(true);
+    expect(result.portalLinks.some(p => p.url.includes('alphafold.ebi.ac.uk/entry/P04637'))).toBe(true);
+    expect(result.portalLinks.some(p => p.url.includes('string-db.org'))).toBe(true);
+    expect(result.analytics.publicationTimeline).toEqual([{ year: '2024', count: 1, citations: 412 }]);
+    expect(result.analytics.proteinLengths[0]).toMatchObject({ accession: 'P04637', length: 393, reviewed: true });
   });
 
   it('auto-includes askWheat MCP when querying wheat genes', async () => {

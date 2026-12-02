@@ -87,23 +87,23 @@ function persist(): void {
 }
 
 // 与 server/ai/agentRunner.ts 共用：只接受调度器明确的提交回执。
-// PBS 通常只返回一行 "123.server"；Donau 只接受独立的 "jobId: 123" 行，
-// 不用裸数字或宽泛的 Job 文本猜测，避免把日志内容当成新作业。
+// PBS 通常只返回一行 "123.server"；Donau 只接受独立的 "jobId: 123" 行；
+// 无调度器后台启动支持显式 "NOHUP_PID:12345" 标记。
 const SUBMIT_PATTERNS = [
   /Job\s+<(\d+(?:[._]\d+)?)>\s+is\s+submitted\b/gi,
   /Submitted\s+batch\s+job\s+(\d+(?:[._]\d+)?)/gi,
   /^\s*(\d+\.[A-Za-z0-9][A-Za-z0-9._-]*)\s*$/gm,
   /^\s*jobId\s*[:=]\s*(\d+)\s*$/gim,
+  /\bNOHUP_PID\s*[:=]\s*(\d+)\b/g,
 ];
 
 /**
- * 只有命令本身是提交命令（bsub/sbatch/qsub/dsub -s）时，输出里的提交回执才可信。
- * v0.4.31 根因：AI 只是 cat 了历史 submit 日志，输出里的 "Job <id> is submitted"
- * 就被当成一次新提交——运行时宣布「交后台监控、本轮结束」，而那个作业早已被
- * bkill，流程随之假死。读日志/查状态（bjobs/bhist/cat）绝不产生新提交。
+ * 只有命令本身是提交命令（bsub/sbatch/qsub/dsub -s 或显式带 NOHUP_PID 的后台 nohup 启动）时，
+ * 输出里的提交回执才可信，避免把 cat 历史日志误当成新提交。
  */
 export function isSubmissionCommand(command: string): boolean {
-  return findSchedulerSubmissions(command).length > 0;
+  if (findSchedulerSubmissions(command).length > 0) return true;
+  return /\bnohup\b[\s\S]*&\s*(?:;|\n|$)|NOHUP_PID/i.test(command);
 }
 
 /** 从 bsub 输出提取作业号：按文本中首次出现位置排序、去重。"is not found" 等不会误报。 */
@@ -161,8 +161,16 @@ export function addBindings(jobIds: string[], ctx: JobBindingContext): number {
   return added;
 }
 
+function sameJobId(a: string, b: string): boolean {
+  if (a === b) return true;
+  // PBS qsub 回执常带主机后缀（如 12345.pbs-master），而 qstat 列表可能裁成 12345
+  const aBase = a.includes('.') && /^\d+\.[A-Za-z]/.test(a) ? a.split('.')[0] : a;
+  const bBase = b.includes('.') && /^\d+\.[A-Za-z]/.test(b) ? b.split('.')[0] : b;
+  return aBase === bBase && /^\d+$/.test(aBase);
+}
+
 export function getBinding(jobId: string, sshSessionId: string): JobAgentBinding | undefined {
-  return load().find(b => b.jobId === jobId && b.sshSessionId === sshSessionId);
+  return load().find(b => sameJobId(b.jobId, jobId) && b.sshSessionId === sshSessionId);
 }
 
 export function markResumed(jobId: string, sshSessionId: string): void {
@@ -174,7 +182,7 @@ export function markResumed(jobId: string, sshSessionId: string): void {
 
 export function removeBinding(jobId: string, sshSessionId: string): boolean {
   const list = load();
-  const index = list.findIndex(b => b.jobId === jobId && b.sshSessionId === sshSessionId);
+  const index = list.findIndex(b => sameJobId(b.jobId, jobId) && b.sshSessionId === sshSessionId);
   if (index < 0) return false;
   list.splice(index, 1);
   persist();

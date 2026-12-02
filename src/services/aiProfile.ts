@@ -132,6 +132,7 @@ export function saveAIProfile(profile: AIProfileInput, sessionId = getPublicClus
   const normalized = normalizeAIProfile(profile);
   if (isPublicWeb()) {
     if (sessionId) publicProfiles.set(sessionId, normalized);
+    window.dispatchEvent(new CustomEvent('trace_lab-ai-profile-change', { detail: normalized }));
     return normalized;
   }
   profileCache = normalized; // 本模块写入即同步缓存

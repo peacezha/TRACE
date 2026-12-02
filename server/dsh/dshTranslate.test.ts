@@ -150,7 +150,7 @@ describe('dshTranslate (sdk SessionEvent)', () => {
     translator.translateEvent(sdkEvent({ type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '中间分析' }] } } }), state);
     translator.translateEvent(sdkEvent({ type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '最终总结' }] } } }), state);
     translator.translateEvent(sdkEvent({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }), state);
-    expect(sent.at(-1)).toEqual({ type: 'done', content: '最终总结' });
+    expect(sent.at(-1)).toEqual({ type: 'done', content: '最终总结', authoritative: true });
     expect(sent.at(-1).content).not.toContain('中间分析');
   });
 

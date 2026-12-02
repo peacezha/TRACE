@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import ClusterJobStatusBar from './ClusterJobStatusBar';
 
 function response(body: unknown, ok = true): Response {
@@ -92,5 +92,73 @@ describe('ClusterJobStatusBar', () => {
 
     expect(await screen.findByText(/刷新失败：SSH 已断开/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '刷新集群任务' })).toBeInTheDocument();
+  });
+
+  it('展示自动续跑监控条，并支持立即检测、立即续跑与取消监控操作', async () => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === '/api/jobs/summary') {
+        return response({
+          scheduler: 'lsf',
+          jobs: [{ jobId: '424242', name: 'rnaseq_align', status: 'RUN', queue: 'normal' }],
+        });
+      }
+      if (url === '/api/jobs/bindings') {
+        return response({
+          bindings: [
+            {
+              jobId: '424242',
+              sessionId: 'ssh-1',
+              engine: 'legacy',
+              conversationId: 'conv-1',
+              resumeCount: 0,
+              submittedAt: Date.now(),
+              state: 'watching',
+            },
+          ],
+        });
+      }
+      if (url === '/api/jobs/check-now' && init?.method === 'POST') {
+        return response({ ok: true });
+      }
+      if (url === '/api/jobs/bindings/424242/resume' && init?.method === 'POST') {
+        return response({ ok: true });
+      }
+      if (url === '/api/jobs/bindings/424242' && init?.method === 'DELETE') {
+        return response({ ok: true });
+      }
+      return response({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <ClusterJobStatusBar
+        sessionId="ssh-1"
+        targetLabel="alice@cluster"
+        onOpenDetails={() => undefined}
+        pollIntervalMs={60_000}
+      />,
+    );
+
+    expect(await screen.findByText('自动续跑监控 1')).toBeInTheDocument();
+    const strip = screen.getByTestId('auto-continue-bindings-strip');
+    expect(within(strip).getByText('#424242')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /立即检测/ }));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith('/api/jobs/check-now', expect.objectContaining({ method: 'POST' }));
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /立即续跑/ }));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith('/api/jobs/bindings/424242/resume', expect.objectContaining({ method: 'POST' }));
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /取消监控/ })).not.toBeDisabled();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /取消监控/ }));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith('/api/jobs/bindings/424242', expect.objectContaining({ method: 'DELETE' }));
+    });
   });
 });

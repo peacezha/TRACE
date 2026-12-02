@@ -5,6 +5,7 @@ import type { QuestionField } from '../../shared/aiQuestions';
 // 收集最终回答回写对话并通知 UI。全流程不 throw——任何一步失败仅 log 并 return
 //（作业监控路径不能被打断）。
 
+import type { SFTPWrapper } from 'ssh2';
 import { runAgent as defaultRunAgent, type AgentCtx, type AgentCB } from './agentRunner';
 import type { AIMessage, AIProfile } from './types';
 import type { JobAgentBinding } from '../dsh/jobAgentBindings';
@@ -12,18 +13,28 @@ import type { JobSubmissionGuard } from './jobSubmissionGuard';
 import { JobWakeQueue } from './jobWakeQueue';
 import { AGENT_PLAN_CHECKPOINT, findLatestAgentPlanCheckpoint, serializeAgentPlanCheckpoint } from '../../shared/chatPlan';
 import { formatUserQuestionMessage } from '../../shared/userQuestionMessage';
+import { donauOutputTailCommand, lsfOutputTailCommand, slurmOutputTailCommand, type SchedulerType } from '../notifications/scheduler';
 
 export interface LegacyResumeJobEvent {
   sessionId: string;
   jobId: string;
   status: string;
+  excerpt?: string;
 }
 
 export interface LegacyResumeDeps {
   getBinding: (jobId: string, sshSessionId: string) => JobAgentBinding | undefined;
   markResumed: (jobId: string, sshSessionId: string) => void;
   /** 取集群执行通道与家目录；会话断开时返回 undefined，本轮唤醒跳过（不消耗 resumeCount）。 */
-  getSession: (sshSessionId: string) => { home: string; exec: (cmd: string, timeout?: number) => Promise<string> } | undefined;
+  getSession: (sshSessionId: string) => {
+    home: string;
+    exec: (cmd: string, timeout?: number) => Promise<string>;
+    execDetailed?: (cmd: string, timeout?: number) => Promise<{ stdout: string; stderr: string; exitCode: number | null }>;
+    getSftp?: () => SFTPWrapper;
+    scheduler?: SchedulerType;
+    moduleAvailable?: boolean;
+    installers?: string[];
+  } | undefined;
   /** 服务端共享 AI 配置（加密存储）；无 apiKey 时跳过唤醒。 */
   loadProfile: () => AIProfile | undefined;
   skillsDir?: string;
@@ -33,6 +44,8 @@ export interface LegacyResumeDeps {
   appendConversation?: (conversationId: string, messages: AIMessage[], sshSessionId?: string) => Promise<boolean>;
   loadConversation?: (conversationId: string, sshSessionId: string) => Promise<{ messages: AIMessage[]; summary?: string } | null>;
   emitToUi?: (sshSessionId: string, payload: unknown) => void;
+  /** 实时汇报自动续跑状态（resuming / resumed / error），供 UI 监控条展示。 */
+  onResumeStateChange?: (info: { sessionId: string; jobId: string; conversationId?: string; state: 'resuming' | 'resumed' | 'error'; detail?: string }) => void;
   notify?: (title: string, content: string) => Promise<void>;
   /** 唤醒轮里 Agent 新提交的作业：交给服务端 trackJobs + 续登绑定，保持监控闭环。 */
   onJobsSubmitted?: (binding: JobAgentBinding, jobIds: string[]) => void;
@@ -54,12 +67,12 @@ function buildWakeText(binding: JobAgentBinding, jobId: string, status: string, 
   if (binding.locale === 'en-US') {
     return `The background watcher confirmed that job ${jobId} has finished. Final status: ${status}.`
       + (excerpt ? `\n\nOutput excerpt:\n${excerpt}` : '')
-      + '\n\nPlease read the full output (e.g. bpeek or the output files), verify the results and continue the previous task; if the task is already complete, briefly summarize the results.'
+      + '\n\nPlease inspect the job logs and output files, verify the results and continue the next steps of the task; if all steps are complete, summarize the verified results with exact paths and metrics.'
       + '\n\nContinue the authorized task without routine requests to proceed. Pause for missing essential inputs, failed QC, required approval or an explicit user stop; never invent scientific parameters or bypass approval.';
   }
   return `后台监控确认作业 ${jobId} 已结束，终态：${status}。`
     + (excerpt ? `\n\n输出摘要：\n${excerpt}` : '')
-    + '\n\n请读取完整输出（如 bpeek 或输出文件），验证结果并继续之前的任务；如果任务已完成，请简要总结结果。'
+    + '\n\n请检查作业日志与输出文件，核验结果并继续执行后续步骤；如果全部步骤已完成，请汇报带真实路径与指标的最终结论。'
     + '\n\n请连续完成已授权的后续步骤，不要每步询问是否继续。仅在缺少关键输入、QC 不合格、需要审批或用户明确停止时暂停；不得擅自猜测科学参数或绕过审批。';
 }
 
@@ -95,14 +108,39 @@ async function runResume(evt: LegacyResumeJobEvent, binding: JobAgentBinding, de
   const profile = deps.loadProfile();
   if (!profile?.apiKey) {
     console.warn('[legacy-resume] 未找到可用 AI 配置，跳过作业 %s 唤醒', evt.jobId);
+    deps.onResumeStateChange?.({
+      sessionId: evt.sessionId,
+      jobId: evt.jobId,
+      conversationId: binding.conversationId,
+      state: 'error',
+      detail: '服务端未找到可用的 AI API Key，请先在 AI 设置中保存配置',
+    });
     return;
   }
 
-  const jobId = /^[\d._]+$/.test(evt.jobId) ? evt.jobId : '';
-  // 输出摘要：失败不阻塞（空串）。
-  const tail = jobId
-    ? await session.exec(`bpeek ${jobId} | tail -60`, 20_000).catch(() => '')
-    : '';
+  deps.onResumeStateChange?.({
+    sessionId: evt.sessionId,
+    jobId: evt.jobId,
+    conversationId: binding.conversationId,
+    state: 'resuming',
+  });
+
+  const jobId = /^[A-Za-z0-9._-]+$/.test(evt.jobId) ? evt.jobId : '';
+  // 按调度器类型抓取日志尾部摘要（优先复用 jobWatcher 已采集的 excerpt；LSF 保留 bpeek，Slurm/Donau 走对应命令）
+  let tail = evt.excerpt?.trim() || '';
+  if (!tail && jobId) {
+    const sched = session.scheduler || 'lsf';
+    const tailCmd = sched === 'slurm'
+      ? slurmOutputTailCommand(jobId)
+      : sched === 'donau'
+        ? donauOutputTailCommand(jobId)
+        : sched === 'lsf'
+          ? `bpeek ${jobId} | tail -60`
+          : '';
+    if (tailCmd) {
+      tail = await session.exec(tailCmd, 20_000).catch(() => '');
+    }
+  }
 
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), RESUME_TIMEOUT_MS);
@@ -118,23 +156,34 @@ async function runResume(evt: LegacyResumeJobEvent, binding: JobAgentBinding, de
     // 续跑轮新提交的作业 id,用于空文本时合成真实交代
     const submittedJobIds: string[] = [];
     const history = binding.conversationId && deps.loadConversation
-      ? await deps.loadConversation(binding.conversationId, evt.sessionId)
+      ? await deps.loadConversation(binding.conversationId, evt.sessionId).catch(() => null)
       : null;
     const run = deps.runAgent ?? defaultRunAgent;
+    // 沿用原对话的确认策略（默认 dangerous）：无人值守下高危命令一律拒绝，同时绝不静默降级用户显式选择的更严格策略
+    const effectiveResumeConfirmPolicy = binding.confirmationPolicy ?? 'dangerous';
     const ctx: AgentCtx = {
       sid: evt.sessionId,
       run: (_sid, command, timeout) => session.exec(command, timeout),
-      // 无人值守唤醒：需要用户确认的命令一律拒绝，保证后台收尾安全。
+      runDetailed: session.execDetailed
+        ? (_sid, command, timeout) => session.execDetailed!(command, timeout)
+        : undefined,
+      getSftp: session.getSftp,
+      // 无人值守唤醒：需要用户确认的高危命令一律拒绝，保证后台收尾安全。
       confirmCommand: async () => false,
       profile,
       home: session.home,
+      scheduler: session.scheduler,
+      moduleAvailable: session.moduleAvailable,
+      installers: session.installers,
+      workspace: binding.workspace,
+      workspaces: binding.workspace ? [binding.workspace] : undefined,
       skillsDir: deps.skillsDir,
       lsfSkillDir: deps.lsfSkillDir,
       donauSkillDir: deps.donauSkillDir,
       userSkillsDir: deps.userSkillsDir,
       runtimeConfig: {
         planningPolicy: 'auto',
-        confirmationPolicy: binding.confirmationPolicy || 'dangerous',
+        confirmationPolicy: effectiveResumeConfirmPolicy,
         maxCommands: 40,
         maxSteps: 200,
       },
@@ -236,6 +285,13 @@ async function runResume(evt: LegacyResumeJobEvent, binding: JobAgentBinding, de
       console.warn('[legacy-resume] 通知失败: %s', err instanceof Error ? err.message : String(err));
     }
     deps.markResumed(evt.jobId, evt.sessionId);
+    deps.onResumeStateChange?.({
+      sessionId: evt.sessionId,
+      jobId: evt.jobId,
+      conversationId: binding.conversationId,
+      state: runError ? 'error' : 'resumed',
+      detail: runError || preview,
+    });
   } finally {
     clearTimeout(timer);
   }
