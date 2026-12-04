@@ -33,6 +33,7 @@ import { matchWorkflows } from '../workflows/workflowMatch';
 import { getCachedClusterSkills } from './clusterSkills';
 import { extractSubmittedJobIds, isSubmissionCommand } from '../dsh/jobAgentBindings';
 import { PROVIDER_BASE_URLS } from '../../shared/aiProviderConfig';
+import { createReasoningAwareFetch, needsReasoningContentPassback } from './thinkingCompat';
 
 const MAX_SAME_COMMAND_REPEATS = 4;
 const MAX_CONSECUTIVE_FAILURES = 5;
@@ -40,11 +41,17 @@ const MAX_CONSECUTIVE_FAILURES = 5;
 function modelFor(profile: AgentCtx['profile']): ChatOpenAI {
   const baseURL = profile.baseUrl || PROVIDER_BASE_URLS[profile.provider];
   if (!baseURL) throw new Error('请在 AI 设置中填写兼容接口的 API 地址');
-  const omitTemp = /reasoner|v4-pro|r1|qwq|^o[134](?:-|$)|^gpt-5/i.test(profile.model || '');
+  const omitTemp = /reasoner|v4-pro|r1|qwq|qwen3|^o[134](?:-|$)|^gpt-5|kimi-k[23]/i.test(profile.model || '');
+  // @langchain/openai 的 completions 转换器不会将 additional_kwargs.reasoning_content 写回出站请求，
+  // 通过 reasoning-aware fetch 旁路捕获并原样回填真实 reasoning_content（以及缺失项兜底 ""）。
+  const reasoningFetch = createReasoningAwareFetch(globalThis.fetch, {
+    alwaysEnsureAssistants: needsReasoningContentPassback(profile),
+    trackStreamReasoning: true,
+  });
   return new ChatOpenAI({
     model: profile.model,
     apiKey: profile.apiKey,
-    configuration: { baseURL },
+    configuration: { baseURL, fetch: reasoningFetch },
     ...(omitTemp ? {} : { temperature: profile.temperature ?? 0.1 }),
   });
 }
@@ -472,12 +479,18 @@ export async function runLangGraphAgent(
       // 作业已提交或计划已取消：立刻结束本轮图（不轮询、不空转）。
       if (submittedJobIds.length > 0 || planCancelled) break;
       if (externalSignal?.aborted) break;
-      for (const [node, state] of Object.entries(update as unknown as Record<string, { messages?: Array<{ content?: unknown }> }>)) {
+      for (const [node, state] of Object.entries(update as unknown as Record<string, { messages?: Array<{ content?: unknown; additional_kwargs?: Record<string, unknown> }> }>)) {
         if (node !== 'agent') continue;
         stepIndex += 1;
         cb.onStep(stepIndex);
         const msgs = state?.messages ?? [];
         for (const msg of msgs) {
+          const reasoning = typeof msg.additional_kwargs?.reasoning_content === 'string'
+            ? msg.additional_kwargs.reasoning_content
+            : '';
+          if (reasoning.trim()) {
+            cb.onReason(reasoning);
+          }
           const text = typeof msg.content === 'string' ? msg.content : '';
           if (text.trim()) {
             fullText = text;

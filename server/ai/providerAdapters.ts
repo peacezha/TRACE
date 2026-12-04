@@ -2,6 +2,7 @@ import type { AIMessage, AIProfile, GatewayRequest, LegacyAIProvider, StreamEven
 
 import { normalizeProvider, normalizeProviderModel, normalizeBaseUrl, normalizeProviderKey, PROVIDER_MODELS, PROVIDER_BASE_URLS, KIMI_CODE_BASE_URL } from '../../shared/aiProviderConfig';
 import { requireKimiAccessToken } from './kimiOAuth';
+import { createReasoningAwareFetch, ensureReasoningContentInMessages, needsReasoningContentPassback } from './thinkingCompat';
 
 export function normalizeAIProfile(input: Omit<Partial<AIProfile>, 'provider'> & { provider?: LegacyAIProvider | string } = {}): AIProfile {
   const provider = normalizeProvider(input.provider);
@@ -58,9 +59,13 @@ function splitGeminiMessages(messages: AIMessage[]) {
 }
 
 function buildOpenAIBody(request: GatewayRequest, stream: boolean) {
+  const normalizedMsgs = normalizeOpenAIMessages(request.messages);
+  const messages = needsReasoningContentPassback(request.profile)
+    ? ensureReasoningContentInMessages(normalizedMsgs, { ensureAllAssistants: true }).messages
+    : normalizedMsgs;
   const body: any = {
     model: request.profile.model,
-    messages: normalizeOpenAIMessages(request.messages),
+    messages,
     temperature: request.profile.temperature ?? 0.1,
     stream,
   };
@@ -96,7 +101,11 @@ export async function completeAI(request: GatewayRequest): Promise<any> {
     return { choices: [{ message: { content: response.text || '' } }] };
   }
 
-  const response = await fetch(resolveOpenAIEndpoint(request.profile), {
+  const safeFetch = createReasoningAwareFetch(globalThis.fetch, {
+    alwaysEnsureAssistants: needsReasoningContentPassback(request.profile),
+    trackStreamReasoning: false,
+  });
+  const response = await safeFetch(resolveOpenAIEndpoint(request.profile), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -127,7 +136,11 @@ export async function streamAICompletion(
     return;
   }
 
-  const response = await fetch(resolveOpenAIEndpoint(request.profile), {
+  const safeFetch = createReasoningAwareFetch(globalThis.fetch, {
+    alwaysEnsureAssistants: needsReasoningContentPassback(request.profile),
+    trackStreamReasoning: false,
+  });
+  const response = await safeFetch(resolveOpenAIEndpoint(request.profile), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',

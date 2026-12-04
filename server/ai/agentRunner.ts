@@ -9,6 +9,7 @@ import type { AIMessage, AIProfile } from './types';
 import { loadOrRefreshSkillIndex, readSkillPage, searchSkillIndex } from './skillIndex';
 import { requireKimiAccessToken } from './kimiOAuth';
 import { normalizeAIProfile } from './providerAdapters';
+import { createReasoningAwareFetch, needsReasoningContentPassback } from './thinkingCompat';
 import { KIMI_CODE_BASE_URL, KIMI_OAUTH_MARKER, PROVIDER_BASE_URLS } from '../../shared/aiProviderConfig';
 import { getCachedClusterSkills } from './clusterSkills';
 import { NCPGR_RULES_EN } from '../../shared/ncpgrRules';
@@ -100,26 +101,30 @@ export function buildModel(profile: AIProfile) {
   const baseURL = profile.baseUrl || PROVIDER_BASE_URLS[profile.provider];
   if (!baseURL) throw new Error('请在 AI 设置中填写兼容接口的 API 地址');
 
-  if (profile.provider === "openai") {
+  const isCustomOpenAiProxy = Boolean(profile.baseUrl) && !/^https:\/\/api\.openai\.com(?:\/|$)/i.test(baseURL);
+  if (profile.provider === "openai" && !isCustomOpenAiProxy) {
     const providerKey = `openai::${baseURL}::${keyId}`;
     let openai = providerCache.get(providerKey);
     if (!openai) {
       openai = createOpenAI({ baseURL, apiKey: profile.apiKey });
       providerCache.set(providerKey, openai);
     }
-    // 自定义代理通常仅实现 /chat/completions 而非 OpenAI Responses API (/responses)
-    const isCustomOpenAiProxy = Boolean(profile.baseUrl) && !/^https:\/\/api\.openai\.com(?:\/|$)/i.test(baseURL);
-    const model = isCustomOpenAiProxy ? openai.chat(profile.model) : openai(profile.model);
+    const model = openai(profile.model);
     modelCache.set(cacheKey, model);
     return model;
   }
-  const providerKey = `compatible::${profile.provider}::${baseURL}::${keyId}`;
+  const alwaysEnsureAssistants = needsReasoningContentPassback(profile);
+  const providerKey = `compatible::${profile.provider}::${baseURL}::${keyId}::${alwaysEnsureAssistants ? 'think' : 'std'}`;
   let provider = providerCache.get(providerKey);
   if (!provider) {
     provider = createOpenAICompatible({
       name: profile.provider,
       baseURL,
       apiKey: profile.apiKey,
+      fetch: createReasoningAwareFetch(globalThis.fetch, {
+        alwaysEnsureAssistants,
+        trackStreamReasoning: true,
+      }),
     });
     providerCache.set(providerKey, provider);
   }
@@ -3293,12 +3298,21 @@ export async function runAgent(
           generalDiagnosticOnlyRounds,
           commandsThisRound,
         );
-        // 保留本轮真实响应轨迹（若存在），避免续跑时丢掉已读取的文件内容与报错细节
+        // 保留本轮真实响应轨迹（若存在），避免续跑时丢掉已读取的文件内容与报错细节；
+        // 切片起点绝不能落在 role='tool' 上，否则会发送孤立 tool 结果破坏 assistant->tool 配对。
         let preservedRoundMsgs: any[] = [];
         try {
           const resp = await Promise.resolve((result as any).response).catch(() => null);
           if (resp && Array.isArray(resp.messages) && resp.messages.length > 0) {
-            preservedRoundMsgs = pruneOldToolResults(resp.messages).slice(-14);
+            const pruned = pruneOldToolResults(resp.messages);
+            let startIdx = Math.max(0, pruned.length - 14);
+            while (startIdx > 0 && pruned[startIdx]?.role === 'tool') {
+              startIdx -= 1;
+            }
+            while (startIdx < pruned.length && pruned[startIdx]?.role === 'tool') {
+              startIdx += 1;
+            }
+            preservedRoundMsgs = pruned.slice(startIdx);
           }
         } catch { /* fallback to digest below */ }
         const digestText = preservedRoundMsgs.length === 0 && roundToolDigest.length > 0
