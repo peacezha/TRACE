@@ -6,6 +6,10 @@ on:
         description: Publish the release after uploading Windows assets
         type: boolean
         default: false
+      reuse_run_id:
+        description: Optional existing successful run ID whose windows-x64 artifact should be published without rebuilding
+        type: string
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -13,6 +17,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   windows:
+    if: ${{ inputs.reuse_run_id == '' }}
     runs-on: windows-2022
     timeout-minutes: 50
     steps:
@@ -57,10 +62,12 @@ jobs:
           compression-level: 0
   upload-release:
     needs: windows
+    if: ${{ always() && (needs.windows.result == 'success' || inputs.reuse_run_id != '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -71,12 +78,29 @@ jobs:
           node-version: 24.24.0
           cache: npm
       - run: npm ci --ignore-scripts
-      - uses: actions/download-artifact@v4
+      - name: Download windows-x64 artifact from current run
+        if: ${{ inputs.reuse_run_id == '' }}
+        uses: actions/download-artifact@v4
         with:
           name: windows-x64
           path: windows-artifacts
+      - name: Download windows-x64 artifact from specified verified run
+        if: ${{ inputs.reuse_run_id != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+          path: windows-artifacts
+          run-id: ${{ inputs.reuse_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Upload verified Windows assets and publish release if requested
-        run: node scripts/publish-github-release.mjs windows-artifacts
+        run: |
+          VER="$(node -p 'require("./package.json").version')"
+          DIR="windows-artifacts"
+          if [ -d "windows-artifacts/release-lab-$VER" ]; then
+            DIR="windows-artifacts/release-lab-$VER"
+          fi
+          ls -la "$DIR"
+          node scripts/publish-github-release.mjs "$DIR"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TRACE_TARGET_COMMITISH: ${{ github.sha }}
