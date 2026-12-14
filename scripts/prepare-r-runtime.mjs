@@ -7,10 +7,15 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUT_DIR = path.join(ROOT, 'vendor', 'r-runtime');
 
-const CRAN_MIRRORS = [
-  'https://mirrors.tuna.tsinghua.edu.cn/CRAN',
-  'https://cloud.r-project.org',
-];
+const CRAN_MIRRORS = process.env.GITHUB_ACTIONS === 'true'
+  ? [
+      'https://cloud.r-project.org',
+      'https://mirrors.tuna.tsinghua.edu.cn/CRAN',
+    ]
+  : [
+      'https://mirrors.tuna.tsinghua.edu.cn/CRAN',
+      'https://cloud.r-project.org',
+    ];
 
 const R_PACKAGES = [
   'ggplot2',

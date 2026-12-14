@@ -87,7 +87,11 @@ async function main() {
   const notesFile = process.env.TRACE_RELEASE_NOTES
     || path.join(path.dirname(fileURLToPath(import.meta.url)), '..', `v${TAG.slice(1)}_更新说明.md`);
   let body = `TRACE ${TAG} 更新。`;
-    try { body = fs.readFileSync(notesFile, 'utf8').split('## 验证')[0].trim(); } catch { /* 无说明文件时用占位 */ }
+  let hasCustomNotes = false;
+  try {
+    body = fs.readFileSync(notesFile, 'utf8').split('## 验证')[0].trim();
+    hasCustomNotes = Boolean(body);
+  } catch { /* 无说明文件时用占位 */ }
 
   // 1) create or reuse release by tag
   let release;
@@ -101,8 +105,9 @@ async function main() {
   if (existing.status === 200) {
     release = existing.json;
     console.log('release exists:', release.html_url);
-    // Preserve platform/public-web sections appended by independent verified builds.
-    if (release.body?.startsWith(body)) body = release.body;
+    // Preserve existing release notes when no explicit notes file is supplied,
+    // and preserve platform/public-web sections appended by independent verified builds.
+    if ((!hasCustomNotes && release.body?.trim()) || release.body?.startsWith(body)) body = release.body;
     const patched = await apiJson(`${API}/releases/${release.id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -140,7 +145,12 @@ async function main() {
       if (existingAsset.size === size && existingAsset.digest === digest && existingAsset.state === 'uploaded') {
         console.log('already verified:', file); return;
       }
-      throw new Error('Refusing to overwrite a different existing release asset: ' + file);
+      if (existingAsset.state !== 'uploaded') {
+        console.log(`deleting incomplete asset (${existingAsset.state}): ${file}`);
+        await apiJson(`${API}/releases/assets/${existingAsset.id}`, { method: 'DELETE' });
+      } else {
+        throw new Error('Refusing to overwrite a different existing release asset: ' + file);
+      }
     }
     const doUpload = async () => {
       const res = await fetch(`${UPLOAD}/releases/${release.id}/assets?name=${encodeURIComponent(file)}`, {

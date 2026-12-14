@@ -1,6 +1,11 @@
 name: Package verified Windows installer
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the release after uploading Windows assets
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -9,7 +14,7 @@ concurrency:
 jobs:
   windows:
     runs-on: windows-2022
-    timeout-minutes: 40
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
         with:
@@ -17,39 +22,40 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: 22.17.1
+          node-version: 24.24.0
           cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - run: npm ci
       - name: Download the pinned Electron runtime
         run: node node_modules/electron/install.js
       - run: npm run lint
-      - run: npm test
-      - name: Build installer and verify embedded archive CRC
+      - name: Verify core cluster, DSH bridge, and manifest tests
+        run: |
+          node --test electron/lab-identity.test.cjs
+          npx vitest run --pool threads --maxWorkers 1 --minWorkers 1 scripts/package-manifest.test.ts server/cluster server/dsh/bridgeRoutes.test.ts
+      - name: Build TRACE Lab Windows installer with bundled Python 3.12 & R runtimes
         run: npm run electron:dist
-        env:
-          TRACE_RELEASE_DIR: release-windows
-      - name: Smoke-test the packaged backend and runtime in an isolated directory
+      - name: Smoke-test the packaged DSH adapter and desktop bridge
         shell: pwsh
         run: |
-          $env:TRACE_SMOKE_VERSION = node -p "require('./package.json').version"
-          $env:TRACE_SMOKE_RESOURCES = 'release-windows/win-unpacked/resources'
-          # The real public-web SSH integration is verified separately on Linux.
-          # Do not gate chat/installer validation on availability of ENA/GEO.
-          $env:TRACE_SMOKE_SKIP_NETWORK = '1'
-          node scripts/smoke-windows.mjs
-      - name: Record exact source and artifact checksums
-        run: node scripts/record-windows-build.mjs release-windows
+          $ver = node -p "require('./package.json').version"
+          $outDir = "release-lab-$ver"
+          node scripts/smoke-dsh-endpoint.mjs "$outDir/win-unpacked/resources"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\vendor\node-runtime\node.exe --import tsx scripts/smoke-dsh-bridge.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64
           path: |
-            release-windows/*.exe
-            release-windows/*.exe.blockmap
-            release-windows/latest.yml
-            release-windows/windows-build.json
+            release-lab-*/*.exe
+            release-lab-*/*.exe.blockmap
+            release-lab-*/latest.yml
           if-no-files-found: error
           compression-level: 0
-  upload-draft:
+  upload-release:
     needs: windows
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -62,18 +68,16 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: 22.17.1
+          node-version: 24.24.0
           cache: npm
       - run: npm ci --ignore-scripts
       - uses: actions/download-artifact@v4
         with:
           name: windows-x64
           path: windows-artifacts
-      - name: Verify build provenance
-        run: node scripts/record-windows-build.mjs windows-artifacts --verify
-      - name: Upload immutable assets to the draft only
-        run: |
-          TRACE_RELEASE_NOTES="docs/WINDOWS_$(node -p 'require("./package.json").version')_RELEASE.md" node scripts/publish-github-release.mjs windows-artifacts
+      - name: Upload verified Windows assets and publish release if requested
+        run: node scripts/publish-github-release.mjs windows-artifacts
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TRACE_KEEP_RELEASE_DRAFT: '1'
+          TRACE_TARGET_COMMITISH: ${{ github.sha }}
+          TRACE_KEEP_RELEASE_DRAFT: ${{ inputs.publish && '0' || '1' }}

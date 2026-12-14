@@ -8,10 +8,16 @@ import AdmZip from 'adm-zip';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUT_DIR = path.join(ROOT, 'vendor', 'python-runtime');
 const PY_VER = '3.12.10';
-const EMBED_URLS = [
-  `https://registry.npmmirror.com/-/binary/python/${PY_VER}/python-${PY_VER}-embed-amd64.zip`,
-  `https://www.python.org/ftp/python/${PY_VER}/python-${PY_VER}-embed-amd64.zip`,
-];
+const IS_CI = process.env.GITHUB_ACTIONS === 'true';
+const EMBED_URLS = IS_CI
+  ? [
+      `https://www.python.org/ftp/python/${PY_VER}/python-${PY_VER}-embed-amd64.zip`,
+      `https://registry.npmmirror.com/-/binary/python/${PY_VER}/python-${PY_VER}-embed-amd64.zip`,
+    ]
+  : [
+      `https://registry.npmmirror.com/-/binary/python/${PY_VER}/python-${PY_VER}-embed-amd64.zip`,
+      `https://www.python.org/ftp/python/${PY_VER}/python-${PY_VER}-embed-amd64.zip`,
+    ];
 
 const PACKAGES = [
   'numpy',
@@ -26,10 +32,15 @@ const PACKAGES = [
   'reportlab',
 ];
 
-const PIP_INDEX_URLS = [
-  'https://pypi.tuna.tsinghua.edu.cn/simple',
-  'https://pypi.org/simple',
-];
+const PIP_INDEX_URLS = IS_CI
+  ? [
+      'https://pypi.org/simple',
+      'https://pypi.tuna.tsinghua.edu.cn/simple',
+    ]
+  : [
+      'https://pypi.tuna.tsinghua.edu.cn/simple',
+      'https://pypi.org/simple',
+    ];
 
 function findHostPipPython() {
   const candidates = [];
