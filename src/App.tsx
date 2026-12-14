@@ -201,6 +201,8 @@ export default function App() {
   // ─── Terminal（每标签一个，隐藏保活）─────────────────────────────
   const terminalRefs = useRef<Map<string, TerminalHandle>>(new Map());
   const [sockets, setSockets] = useState<Record<string, Socket>>({});
+  const socketsRef = useRef<Record<string, Socket>>(sockets);
+  socketsRef.current = sockets;
   // 应用级常驻事件通道：不依赖隐藏的终端标签页是否已打开，
   // 始终实时接收文件传输进度（transfer:updated/removed）与集群断线/自动重连状态（cluster:status）。
   const [eventSocket, setEventSocket] = useState<Socket | null>(null);
@@ -270,6 +272,12 @@ export default function App() {
           return tab;
         }
         changed = true;
+        if (nextState === 'connected' && tab.connectionState !== 'connected') {
+          const termSocket = socketsRef.current[tab.sessionId];
+          if (termSocket && !termSocket.connected) {
+            termSocket.connect();
+          }
+        }
         return {
           ...tab,
           home: nextHome,
@@ -356,11 +364,20 @@ export default function App() {
     };
   }, [publicWeb, hasClusterTabs, applyClusterStatuses, syncClusterStatusesFromServer]);
 
-  // 断网恢复 / 窗口切回前台：自动唤醒后端断线重连并同步各集群最新连接状态
+  // 断网恢复 / 窗口切回前台 / 休眠唤醒：自动唤醒后端断线重连并探活可能已半开的 SSH 连接
   useEffect(() => {
-    const onOnline = () => {
+    let lastWakeReconnectAt = 0;
+    let lastHiddenAt = 0;
+    const triggerReconnectAll = (probeConnected: boolean, force = false) => {
       if (!tabsRef.current.some(t => t.kind === 'cluster')) return;
-      void fetch('/api/cluster/reconnect-all', { method: 'POST' })
+      const now = Date.now();
+      if (!force && now - lastWakeReconnectAt < 10_000) return;
+      lastWakeReconnectAt = now;
+      void fetch('/api/cluster/reconnect-all', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ probeConnected }),
+      })
         .then(res => res.json().catch(() => null))
         .then(data => {
           if (data?.success && Array.isArray(data.sessions)) {
@@ -369,14 +386,39 @@ export default function App() {
         })
         .catch(() => {});
     };
-    const onFocus = () => {
+    const onOnline = () => {
+      triggerReconnectAll(true, true);
+    };
+    const handleReturnToForeground = () => {
       void syncClusterStatusesFromServer();
+      const hasDisconnectedAuto = tabsRef.current.some(
+        t => t.kind === 'cluster' && t.connectionState === 'disconnected' && !t.otpRequired,
+      );
+      const awayLongEnough = lastHiddenAt > 0 && (Date.now() - lastHiddenAt >= 20_000);
+      lastHiddenAt = 0;
+      if (hasDisconnectedAuto || awayLongEnough) {
+        triggerReconnectAll(awayLongEnough);
+      }
+    };
+    const onBlur = () => {
+      if (!lastHiddenAt) lastHiddenAt = Date.now();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        lastHiddenAt = Date.now();
+      } else if (document.visibilityState === 'visible') {
+        handleReturnToForeground();
+      }
     };
     window.addEventListener('online', onOnline);
-    window.addEventListener('focus', onFocus);
+    window.addEventListener('focus', handleReturnToForeground);
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       window.removeEventListener('online', onOnline);
-      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('focus', handleReturnToForeground);
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [applyClusterStatuses, syncClusterStatusesFromServer]);
 

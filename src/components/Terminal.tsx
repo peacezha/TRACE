@@ -426,6 +426,9 @@ const TerminalComponent = forwardRef<TerminalHandle, Props>(
           setShellRestarting(false);
           setShellDead(false);
           term.writeln('\x1b[32m[System]\x1b[0m SSH connection restored.');
+          if (xtermRef.current) {
+            socket.emit('resize', xtermRef.current.cols, xtermRef.current.rows);
+          }
         });
 
         // socket 断开（网络抖动/服务端重启）：socket.io 会自动重连；

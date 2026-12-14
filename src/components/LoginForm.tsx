@@ -335,20 +335,27 @@ export default function LoginForm({ onLogin, isLoggingIn, loginError, embedded =
  }
 
  const err = await onLogin({
-  host,
-  port,
-  username,
+  host: host.trim(),
+  port: String(port).trim() || '22',
+  username: username.trim(),
   password,
   verificationCode: codeToUse,
+  ...(!isPublicWeb() && secretRef.current ? { totpSecret: secretRef.current.trim() } : {}),
   ...(storageOnly ? {} : { jobConfig }),
  });
  // 登录成功：把凭据（密码+TOTP 种子）同步到服务端内存暂存，
- // 供集群直连互传时自动应答 Password:/Verification code:（不落盘，重启失效）
+ // 供集群直连互传与断线自动重连时自动应答 Password:/Verification code:（不落盘，重启失效）
  if (!err && !isPublicWeb()) {
  void fetch('/api/transfer-credentials', {
  method: 'POST',
  headers: { 'Content-Type': 'application/json' },
- body: JSON.stringify({ host, port, username, password, totpSecret: secretRef.current }),
+ body: JSON.stringify({
+  host: host.trim(),
+  port: String(port).trim() || '22',
+  username: username.trim(),
+  password,
+  totpSecret: secretRef.current.trim(),
+ }),
  }).catch(() => {});
  }
  if (!err && rememberMe) {

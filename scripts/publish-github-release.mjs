@@ -20,9 +20,13 @@ const versionStr = TAG.replace(/^v/i, '');
 const labInstaller = `TRACE-Lab-Setup-${versionStr}-x64.exe`;
 const legacyInstaller = `TRACE-Setup-${versionStr}-x64.exe`;
 const installerFile = fs.existsSync(path.join(releaseDir, labInstaller)) ? labInstaller : legacyInstaller;
+const sumsFile = installerFile.startsWith('TRACE-Lab-')
+  ? `TRACE-Lab-${versionStr}-win-SHA256SUMS.txt`
+  : `TRACE-${versionStr}-win-SHA256SUMS.txt`;
 const artifacts = [
   { file: installerFile, type: 'application/octet-stream' },
   { file: `${installerFile}.blockmap`, type: 'application/octet-stream' },
+  { file: sumsFile, type: 'text/plain; charset=utf-8' },
   // Publish update metadata last, after the installer and blockmap are present.
   { file: 'latest.yml', type: 'text/yaml' },
 ];
@@ -57,10 +61,17 @@ async function apiJson(url, options = {}) {
 }
 
 async function main() {
-  for (const { file } of artifacts) {
+  for (const file of [installerFile, `${installerFile}.blockmap`, 'latest.yml']) {
     const artifact = path.join(releaseDir, file);
     if (!fs.statSync(artifact).isFile() || fs.statSync(artifact).size === 0) throw new Error(`Missing release artifact: ${file}`);
   }
+  const shaLines = [];
+  for (const file of [installerFile, `${installerFile}.blockmap`, 'latest.yml']) {
+    const h = crypto.createHash('sha256');
+    for await (const chunk of fs.createReadStream(path.join(releaseDir, file))) h.update(chunk);
+    shaLines.push(`${h.digest('hex')}  ${file}`);
+  }
+  fs.writeFileSync(path.join(releaseDir, sumsFile), shaLines.join('\n') + '\n', 'utf8');
   const metadata = yaml.load(fs.readFileSync(path.join(releaseDir, 'latest.yml'), 'utf8'));
   const installerName = artifacts[0].file;
   const installerPath = path.join(releaseDir, installerName);
@@ -102,7 +113,14 @@ async function main() {
     const created = await apiJson(`${API}/releases`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ tag_name: TAG, target_commitish: 'main', name: NAME, body, draft: true, prerelease: false }),
+      body: JSON.stringify({
+        tag_name: TAG,
+        target_commitish: process.env.TRACE_TARGET_COMMITISH || 'main',
+        name: NAME,
+        body,
+        draft: true,
+        prerelease: false,
+      }),
     });
     if (created.status !== 201) throw new Error(`create release failed: ${created.status} ${created.text.slice(0, 400)}`);
     release = created.json;

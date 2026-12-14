@@ -1,4 +1,6 @@
-# TRACE Lab 2.4.1
+# TRACE Lab 2.4.2
+
+2.4.2 全面修复集群断线后无法自动重连与恢复的问题：取消 2.6 分钟后永久放弃重连的上限，快速退避后转入每 60 秒持续后台恢复心跳，睡眠/休眠/VPN 中断后也能自动恢复；修复重连阶段读取主目录短暂失败误触 `local-close` 导致自动重连器被永久取消的隐患；区分真实 2FA/OTP 集群与纯密码集群，避免瞬时 PAM 认证抖动被误判为需要手动验证码，并对已保存 TOTP 密钥的集群自动对齐 30 秒动态口令窗口防重放拒绝，同时登录时直接透传并规范化 `totpSecret`；新增 SSH `end` 监听、SFTP 子系统自动重建及 `probeAlive()` 半开僵尸连接探测；在 Electron 主进程接入 `powerMonitor` 系统唤醒/解锁探测与前端切回前台主动探测，并在终端、AI 对话、DSH 工具桥及会话保存链路接入按需透明重连（`ensureSessionConnected`）。
 
 2.4.1 将主科研绘图方案升级并切换为内置的 **`firefly-hefeng/scientific-figures`（V4 规范）**：离线打包完整技能文档、参考规范与脚本工具库（`palettes.py`、`studio.py`、`vectorart.py`、`compose.py`、`plate.py`、`render.py` 及 20+ 可复现示例），并在内置 Python 3.12 运行时预装 `pymupdf 1.28.2`、`lxml 6.2.1` 与 `reportlab 5.1.3`；绘图工坊默认启用 `SF · Estuary` 等 8 套精选科研配色方案与 V4 视觉规范，自动按完整 SVG `translate`/`scale` 变换精准拆解 `studio.assemble()` 多面板与 `vectorart` 图层（彻底修复多面板/重绘图像重复生成与叠压重叠问题，支持同轮重绘自动替换与派生预览图去重）；同时在原生智能体、主技能路由器与 DSH 0.3.0 中均将 `scientific-figures` 设为默认首选科研绘图方案。
 
@@ -30,7 +32,7 @@
 
 ## 使用
 
-运行 `release-lab-2.4.1/TRACE-Lab-Setup-2.4.1-x64.exe` 安装。也可运行 `release-lab-2.4.1/win-unpacked/TRACE Lab.exe`。
+运行 `release-lab-2.4.2/TRACE-Lab-Setup-2.4.2-x64.exe` 安装。也可运行 `release-lab-2.4.2/win-unpacked/TRACE Lab.exe`。
 TRACE Lab 同系列版本使用独立的 Lab 数据目录。从原 TRACE 首次进入 Lab 时需要单独配置 AI 服务和集群账号。
 
 ## 2.3.2 的工具桥

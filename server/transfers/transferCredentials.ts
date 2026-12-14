@@ -12,7 +12,8 @@ export interface TransferCredentials {
 const store = new Map<string, TransferCredentials>();
 
 function key(host: string, port: number | string, username: string): string {
-  return `${host}:${port}:${username}`;
+  const normalizedPort = Number(String(port ?? '').trim()) || 22;
+  return `${String(host ?? '').trim()}:${normalizedPort}:${String(username ?? '').trim()}`;
 }
 
 export function setTransferCredentials(
@@ -22,7 +23,15 @@ export function setTransferCredentials(
   password: string,
   totpSecret: string,
 ): void {
-  store.set(key(host, port, username), { password, totpSecret, updatedAt: Date.now() });
+  const k = key(host, port, username);
+  const existing = store.get(k);
+  const cleanSecret = String(totpSecret ?? '').trim();
+  const cleanPassword = String(password ?? '');
+  store.set(k, {
+    password: cleanPassword || existing?.password || '',
+    totpSecret: cleanSecret || existing?.totpSecret || '',
+    updatedAt: Date.now(),
+  });
 }
 
 export function getTransferCredentials(

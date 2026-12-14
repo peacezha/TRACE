@@ -30,6 +30,8 @@ export interface BridgeClusterSession {
     state: string;
     /** SFTP 未就绪时会 throw（见 ClusterSession.getSftp） */
     getSftp?: () => SFTPWrapper;
+    /** SFTP 单独断开但主 SSH 仍存活时重建 SFTP 通道 */
+    ensureSftp?: () => Promise<SFTPWrapper>;
     scheduler?: SchedulerKind;
   };
   home?: string;
@@ -46,6 +48,8 @@ export interface BridgeFsService {
 
 export interface BridgeRouteDeps {
   getSession: (id: string | undefined) => BridgeClusterSession | undefined;
+  /** 可选按需重连钩子：断线或自动重连中时等待恢复再响应，避免 DSH 瞬时撞 409 */
+  ensureSession?: (id: string | undefined) => Promise<BridgeClusterSession | undefined>;
   getDshSessionBinding: (dshSessionId: string | undefined) => DshBridgeBinding | undefined;
   getBridgeToken: () => string;
   /** 测试注入用；缺省 new SftpFileService(sftp, home, exec) */
@@ -209,13 +213,16 @@ export function registerBridgeRoutes(app: Express, deps: BridgeRouteDeps): void 
   // 测试可经 deps 注入替身。
   const lookupInteractionHandler = deps.getDshInteractionHandler ?? getDshInteractionHandler;
 
-  const requireCluster = (
+  const requireCluster = async (
     req: Request,
     res: Response,
-  ): { binding: DshBridgeBinding; session: BridgeClusterSession } | undefined => {
+  ): Promise<{ binding: DshBridgeBinding; session: BridgeClusterSession } | undefined> => {
     const binding = requireBinding(req, res);
     if (!binding) return undefined;
-    const session = deps.getSession(binding.sshSessionId);
+    let session = deps.getSession(binding.sshSessionId);
+    if ((!session || session.cluster.state !== 'connected') && deps.ensureSession) {
+      session = await deps.ensureSession(binding.sshSessionId);
+    }
     if (!session || session.cluster.state !== 'connected') {
       res.status(409).json({ error: 'no_cluster_session' });
       return undefined;
@@ -223,24 +230,35 @@ export function registerBridgeRoutes(app: Express, deps: BridgeRouteDeps): void 
     return { binding, session };
   };
 
-  /** fs 端点公共前置：会话连接判定 + getSftp（未就绪 409 sftp_not_ready）+ service 工厂。 */
-  const requireFs = (
+  /** fs 端点公共前置：会话连接判定 + getSftp（必要时自动重建 SFTP；未就绪 409 sftp_not_ready）+ service 工厂。 */
+  const requireFs = async (
     req: Request,
     res: Response,
-  ): { binding: DshBridgeBinding; sftp: SFTPWrapper; home: string; service: BridgeFsService } | undefined => {
-    const cluster = requireCluster(req, res);
+  ): Promise<{ binding: DshBridgeBinding; sftp: SFTPWrapper; home: string; service: BridgeFsService } | undefined> => {
+    const cluster = await requireCluster(req, res);
     if (!cluster) return undefined;
     const { binding, session } = cluster;
-    if (typeof session.cluster.getSftp !== 'function') {
+    if (typeof session.cluster.getSftp !== 'function' && typeof session.cluster.ensureSftp !== 'function') {
       res.status(409).json({ error: 'sftp_not_ready' });
       return undefined;
     }
     let sftp: SFTPWrapper;
     try {
-      sftp = session.cluster.getSftp();
+      sftp = typeof session.cluster.getSftp === 'function'
+        ? session.cluster.getSftp()
+        : await session.cluster.ensureSftp!();
     } catch (err) {
-      res.status(409).json({ error: 'sftp_not_ready', message: errText(err) });
-      return undefined;
+      if (typeof session.cluster.ensureSftp === 'function') {
+        try {
+          sftp = await session.cluster.ensureSftp();
+        } catch (rebuildErr) {
+          res.status(409).json({ error: 'sftp_not_ready', message: errText(rebuildErr) });
+          return undefined;
+        }
+      } else {
+        res.status(409).json({ error: 'sftp_not_ready', message: errText(err) });
+        return undefined;
+      }
     }
     const home = session.home || '/';
     const createService = deps.createSftpService || defaultCreateSftpService;
@@ -258,7 +276,7 @@ export function registerBridgeRoutes(app: Express, deps: BridgeRouteDeps): void 
       res.status(422).json({ error: 'catastrophic_command_blocked' });
       return;
     }
-    const cluster = requireCluster(req, res);
+    const cluster = await requireCluster(req, res);
     if (!cluster) return;
     const risk = classifyCommandRisk(command);
     if (cluster.binding.readOnly && risk !== 'read') {
@@ -422,7 +440,7 @@ export function registerBridgeRoutes(app: Express, deps: BridgeRouteDeps): void 
       res.status(400).json({ error: 'invalid_request' });
       return;
     }
-    const ctx = requireFs(req, res);
+    const ctx = await requireFs(req, res);
     if (!ctx) return;
     if (requiresConfirmation('read', ctx.binding.confirmationPolicy) && body.confirmed !== true) {
       res.status(428).json({ error: 'confirmation_required', risk: 'read', action: 'list' });
@@ -450,7 +468,7 @@ export function registerBridgeRoutes(app: Express, deps: BridgeRouteDeps): void 
       res.status(400).json({ error: 'invalid_request' });
       return;
     }
-    const ctx = requireFs(req, res);
+    const ctx = await requireFs(req, res);
     if (!ctx) return;
     if (requiresConfirmation('read', ctx.binding.confirmationPolicy) && body.confirmed !== true) {
       res.status(428).json({ error: 'confirmation_required', risk: 'read', action: 'read' });
@@ -493,7 +511,7 @@ export function registerBridgeRoutes(app: Express, deps: BridgeRouteDeps): void 
       res.status(413).json({ error: 'too_large' });
       return;
     }
-    const ctx = requireFs(req, res);
+    const ctx = await requireFs(req, res);
     if (!ctx) return;
     if (ctx.binding.readOnly) { res.status(409).json({ error: 'clarification_read_only' }); return; }
     if (requiresConfirmation('write', ctx.binding.confirmationPolicy) && body.confirmed !== true) {
@@ -517,7 +535,7 @@ export function registerBridgeRoutes(app: Express, deps: BridgeRouteDeps): void 
       res.status(400).json({ error: 'invalid_request' });
       return;
     }
-    const ctx = requireFs(req, res);
+    const ctx = await requireFs(req, res);
     if (!ctx) return;
     if (ctx.binding.readOnly) { res.status(409).json({ error: 'clarification_read_only' }); return; }
     if (requiresConfirmation('write', ctx.binding.confirmationPolicy) && body.confirmed !== true) {
@@ -556,7 +574,7 @@ export function registerBridgeRoutes(app: Express, deps: BridgeRouteDeps): void 
       res.status(400).json({ error: 'invalid_request' });
       return;
     }
-    const ctx = requireFs(req, res);
+    const ctx = await requireFs(req, res);
     if (!ctx) return;
     if (ctx.binding.readOnly) { res.status(409).json({ error: 'clarification_read_only' }); return; }
     if (requiresConfirmation('write', ctx.binding.confirmationPolicy) && body.confirmed !== true) {

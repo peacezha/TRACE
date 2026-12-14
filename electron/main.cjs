@@ -1,4 +1,4 @@
-const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, safeStorage, shell } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, powerMonitor, safeStorage, shell } = require('electron');
 const { spawn, spawnSync } = require('child_process');
 const fs = require('fs');
 const http = require('http');
@@ -924,6 +924,39 @@ async function boot() {
       confirmClose: () => promptBeforeClose(port, desktopToken),
       getWindow: () => mainWindow,
     }));
+    // 监听系统休眠唤醒与锁屏解锁：主动通知后端探活半开 SSH 并立刻唤醒全部断线集群重连
+    let resumeWakeTimer = null;
+    const triggerClusterResumeWake = (source) => {
+      if (appIsQuitting) return;
+      if (resumeWakeTimer) clearTimeout(resumeWakeTimer);
+      // 延迟 1.5s 等待网卡与 VPN 恢复，再触发探活与自动重连
+      resumeWakeTimer = setTimeout(() => {
+        resumeWakeTimer = null;
+        if (appIsQuitting) return;
+        const body = JSON.stringify({ probeConnected: true, source });
+        const req = http.request({
+          hostname: '127.0.0.1',
+          port,
+          path: '/api/cluster/reconnect-all',
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(body),
+            'X-TRACE-Desktop-Token': desktopToken,
+          },
+          timeout: 5000,
+        }, (res) => { res.resume(); });
+        req.on('error', () => {});
+        req.on('timeout', () => req.destroy());
+        req.write(body);
+        req.end();
+        if (currentLogFile) appendLog(currentLogFile, `[electron] powerMonitor ${source}: triggered cluster reconnect probe\n`);
+      }, 1500);
+      resumeWakeTimer.unref?.();
+    };
+    powerMonitor.on('resume', () => triggerClusterResumeWake('resume'));
+    powerMonitor.on('unlock-screen', () => triggerClusterResumeWake('unlock-screen'));
+
     // 启动安装版在线更新自动检查（启动后 15 秒静默检查，后续每 6 小时检查一次）
     updateManager.startAutoCheck();
   } catch (err) {

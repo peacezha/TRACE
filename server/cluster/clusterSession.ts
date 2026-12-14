@@ -61,13 +61,17 @@ function toError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
 
+function isOtpPromptText(promptText: string): boolean {
+  return /verification|otp|code|token|mfa|验证码|驗證碼|验证|驗證|动态|動態|校验|校驗|一次性|二次/.test(promptText.toLowerCase());
+}
+
 function answerPrompt(
   prompt: Prompt,
   credentials: ClusterCredentials,
 ): string {
   const text = prompt.prompt.toLowerCase();
   console.log('[SSH] answerPrompt: prompt=%s credentials.verificationCode=%s', text, credentials.verificationCode ? '***' : '(empty)');
-  if (/verification|otp|code|token|mfa|验证码|驗證碼|验证|驗證|动态|動態|校验|校驗|一次性|二次/.test(text)) {
+  if (isOtpPromptText(text)) {
     console.log('[SSH] answerPrompt: matched verification, returning verificationCode');
     return credentials.verificationCode;
   }
@@ -93,6 +97,10 @@ export class ClusterSession extends EventEmitter {
   jobConfig?: import('../../shared/clusterJobConfig').ClusterJobConfig;
   /** shell 通道死亡（bash 退出/通道断开）时触发 */
   onShellDead?: (reason?: string) => void;
+  /** 最近一次握手过程中服务端是否明确发出了 OTP / 动态验证码提示 */
+  lastAuthPromptedOtp = false;
+  /** 本会话生命周期内是否曾出现过 OTP / 动态验证码认证（用于区分纯密码集群与 2FA 集群） */
+  everPromptedOtp = false;
 
   private client?: Client;
   private closed = true;
@@ -102,6 +110,8 @@ export class ClusterSession extends EventEmitter {
   private readonly activeExecutionAborts = new Set<(reason: Error) => void>();
   private homeDirectory?: Promise<string>;
   private shellRespawn?: Promise<void>;
+  private sftpRespawn?: Promise<SFTPWrapper>;
+  private aliveProbe?: Promise<boolean>;
 
   constructor(private readonly createClient: () => Client = () => new Client()) {
     super();
@@ -120,6 +130,10 @@ export class ClusterSession extends EventEmitter {
     this.closed = false;
     this.disconnectedEmitted = false;
     this.homeDirectory = undefined;
+    this.lastAuthPromptedOtp = false;
+    if (credentials.verificationCode.trim().length > 0) {
+      this.everPromptedOtp = true;
+    }
     this.state = 'connecting';
 
     let fingerprintError: HostFingerprintRequiredError | HostFingerprintMismatchError | undefined;
@@ -136,6 +150,10 @@ export class ClusterSession extends EventEmitter {
       prompts: Prompt[],
       finish: KeyboardInteractiveCallback,
     ): void => {
+      if (prompts.some(p => isOtpPromptText(p.prompt))) {
+        this.lastAuthPromptedOtp = true;
+        this.everPromptedOtp = true;
+      }
       const answers = prompts.map(prompt => answerPrompt(prompt, credentials));
       console.log('[SSH] keyboard-interactive prompts:', JSON.stringify(prompts.map(p => p.prompt)));
       console.log('[SSH] keyboard-interactive name:', name, 'instructions:', instructions);
@@ -159,6 +177,7 @@ export class ClusterSession extends EventEmitter {
     const removeClientListeners = (): void => {
       removeAuthenticationListeners();
       client.off('error', onClientError);
+      client.off('end', onClientEnd);
       client.off('close', onClientClose);
       if (client.listenerCount('error') === 0) {
         client.on('error', absorbLateClientError);
@@ -185,6 +204,15 @@ export class ClusterSession extends EventEmitter {
       }
     };
 
+    const onClientEnd = (): void => {
+      if (!handshakeComplete) {
+        rejectHandshake?.(new Error('SSH connection ended before authentication completed'));
+      } else {
+        rejectInitialization?.(new Error('SSH connection ended during initialization'));
+      }
+      this.markDisconnected(client, removeClientListeners, 'remote-transport-end');
+    };
+
     const onClientClose = (): void => {
       if (!handshakeComplete) {
         rejectHandshake?.(new Error('SSH connection closed before authentication completed'));
@@ -207,6 +235,7 @@ export class ClusterSession extends EventEmitter {
     this.clientListenerCleanup = removeClientListeners;
     client.on('keyboard-interactive', onKeyboardInteractive);
     client.on('error', onClientError);
+    client.on('end', onClientEnd);
     client.on('close', onClientClose);
 
     try {
@@ -391,6 +420,7 @@ export class ClusterSession extends EventEmitter {
         this.shell = shell;
         this.watchShellClose(shell);
         this.sftp = sftp;
+        if (sftp) this.watchSftpClose(sftp);
         this.state = 'connected';
       } catch (error) {
         initializing = false;
@@ -486,6 +516,84 @@ export class ClusterSession extends EventEmitter {
       throw new Error('SSH shell is not ready');
     }
     this.shell.setWindow(rows, cols, 0, 0);
+  }
+
+  private watchSftpClose(sftp: SFTPWrapper): void {
+    const clearDead = () => {
+      if (this.sftp === sftp) {
+        console.warn('[SSH] SFTP channel closed; transport state=%s', this.state);
+        this.sftp = undefined;
+      }
+    };
+    sftp.once?.('close', clearDead);
+    sftp.once?.('end', clearDead);
+  }
+
+  /** SFTP 子系统单独断开时（主 SSH 仍存活）自动重建，避免文件列表与存档持续失败 */
+  async ensureSftp(): Promise<SFTPWrapper> {
+    if (this.state !== 'connected' || !this.client) {
+      throw new Error('SSH is not connected');
+    }
+    if (this.sftp) return this.sftp;
+    if (this.sftpRespawn) return this.sftpRespawn;
+
+    const client = this.client;
+    const pending = (async () => {
+      const setupTimeout = createChannelSetupTimeout('文件通道重建');
+      let sftp: SFTPWrapper;
+      try {
+        sftp = await Promise.race([
+          new Promise<SFTPWrapper>((resolve, reject) => {
+            client.sftp((error, wrapper) => {
+              if (error) reject(error);
+              else resolve(wrapper);
+            });
+          }),
+          setupTimeout.promise,
+        ]);
+      } finally {
+        setupTimeout.cancel();
+      }
+      if (this.client !== client || this.state !== 'connected' || this.closed) {
+        sftp.end();
+        throw new Error('SSH connection closed while rebuilding SFTP');
+      }
+      this.sftp = sftp;
+      this.watchSftpClose(sftp);
+      return sftp;
+    })();
+    this.sftpRespawn = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this.sftpRespawn === pending) this.sftpRespawn = undefined;
+    }
+  }
+
+  /** 主动探测疑似休眠/半开连接是否仍存活；失活时立即关闭并触发断连事件以启动自动重连。 */
+  async probeAlive(timeoutMs = 6_000): Promise<boolean> {
+    if (this.state !== 'connected' || !this.client) return false;
+    if (this.aliveProbe) return this.aliveProbe;
+
+    const client = this.client;
+    const probe = (async () => {
+      try {
+        await this.exec('true', timeoutMs);
+        return this.client === client && this.state === 'connected';
+      } catch (error) {
+        if (this.client === client && this.state === 'connected') {
+          const msg = error instanceof Error ? error.message : String(error);
+          this.close(`keepalive-probe-failed: ${msg}`);
+        }
+        return false;
+      }
+    })();
+    this.aliveProbe = probe;
+    try {
+      return await probe;
+    } finally {
+      if (this.aliveProbe === probe) this.aliveProbe = undefined;
+    }
   }
 
   getSftp(): SFTPWrapper {
@@ -664,6 +772,8 @@ export class ClusterSession extends EventEmitter {
     this.sftp = undefined;
     this.homeDirectory = undefined;
     this.shellRespawn = undefined;
+    this.sftpRespawn = undefined;
+    this.aliveProbe = undefined;
 
     for (const abort of [...this.activeExecutionAborts]) {
       abort(new Error('SSH session closed'));
@@ -697,6 +807,8 @@ export class ClusterSession extends EventEmitter {
     this.sftp = undefined;
     this.homeDirectory = undefined;
     this.shellRespawn = undefined;
+    this.sftpRespawn = undefined;
+    this.aliveProbe = undefined;
     cleanupListeners?.();
     for (const abort of [...this.activeExecutionAborts]) {
       abort(new Error('SSH connection closed'));

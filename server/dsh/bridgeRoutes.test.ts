@@ -209,6 +209,26 @@ describe('bridgeRoutes', () => {
     expect(res.body).toEqual({ error: 'no_cluster_session' });
   });
 
+  it('transparently recovers a disconnected cluster session via ensureSession before failing', async () => {
+    const exec = vi.fn(async () => 'recovered-ok\n');
+    let state = 'disconnected';
+    const liveSession = makeSession({ exec });
+    const ensureSession = vi.fn(async () => {
+      state = 'connected';
+      return liveSession;
+    });
+    const base = await startApp(makeDeps({
+      getSession: () => (state === 'connected' ? liveSession : makeSession({ state: 'disconnected' })),
+      ensureSession,
+    }));
+
+    const res = await post(base, '/api/bridge/exec', { command: 'pwd' }, TOKEN);
+    expect(ensureSession).toHaveBeenCalledTimes(1);
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.output).toContain('recovered-ok');
+  });
+
   it('executes the command on the SSH session bound to this dsh session and truncates long output', async () => {
     const exec = vi.fn(async () => 'line\n'.repeat(5000));
     const getSession = vi.fn(() => makeSession({ exec }));

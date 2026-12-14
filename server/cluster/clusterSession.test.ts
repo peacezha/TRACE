@@ -648,4 +648,30 @@ describe('ClusterSession', () => {
       vi.useRealTimers();
     }
   });
+
+  it('emits disconnected immediately when the remote SSH transport sends end', async () => {
+    const { client, session } = await connectTrusted();
+    const disconnected = vi.fn();
+    session.on('disconnected', disconnected);
+
+    client.emit('end');
+
+    expect(session.state).toBe('disconnected');
+    expect(disconnected).toHaveBeenCalledWith({ reason: 'remote-transport-end' });
+  });
+
+  it('probeAlive closes a silent half-open dead connection with non-local-close reason to trigger auto-reconnect', async () => {
+    const { session } = await connectTrusted();
+    const disconnected = vi.fn();
+    session.on('disconnected', disconnected);
+    vi.spyOn(session, 'exec').mockRejectedValueOnce(new Error('Command timed out after 500 ms'));
+
+    const alive = await session.probeAlive(500);
+
+    expect(alive).toBe(false);
+    expect(session.state).toBe('disconnected');
+    expect(disconnected).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: expect.stringContaining('keepalive-probe-failed') }),
+    );
+  });
 });

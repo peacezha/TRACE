@@ -219,6 +219,10 @@ interface ActiveSession {
   info: { host: string; port: number; username: string };
   /** 仅存于服务端内存，用于网络恢复后原 sessionId 重建 SSH。 */
   credentials: ClusterCredentials;
+  /** 仅存于服务端内存的 TOTP 秘钥（不落盘），用于断线自动重连时生成全新动态验证码。 */
+  totpSecret?: string;
+  /** 上次认证消耗的 30 秒 TOTP 计数器，用于自动对齐下一时间窗口避免 PAM 防重放拒绝。 */
+  lastUsedTotpCounter?: number;
   reconnectPromise?: Promise<void>;
   /** 终端 socket 连接，用于把 AI 执行的命令回显到用户终端 */
   socket?: Socket;
@@ -783,11 +787,18 @@ interface CreateSessionError {
 
 async function createSession(
   credentials: ClusterCredentials,
+  totpSecret?: string,
 ): Promise<CreateSessionSuccess | CreateSessionError> {
+  const normalizedCredentials: ClusterCredentials = {
+    ...credentials,
+    host: credentials.host.trim(),
+    username: credentials.username.trim(),
+    verificationCode: credentials.verificationCode.trim(),
+  };
   const cluster = new ClusterSession();
 
   try {
-    await cluster.connect(credentials, async (fingerprint) => {
+    await cluster.connect(normalizedCredentials, async (fingerprint) => {
       // Browser form path already provides expectedFingerprint; this callback
       // is only reached when expectedFingerprint is missing (first connect).
       // We reject here and let the caller surface the fingerprint requirement.
@@ -841,17 +852,30 @@ async function createSession(
     jobWatcher.stop(evictId);
   }
 
+  const cleanTotpSecret = typeof totpSecret === 'string' ? totpSecret.trim() : '';
+  if (cleanTotpSecret || normalizedCredentials.password) {
+    setTransferCredentials(
+      normalizedCredentials.host,
+      normalizedCredentials.port,
+      normalizedCredentials.username,
+      normalizedCredentials.password,
+      cleanTotpSecret,
+    );
+  }
+
   const sessionId = createSessionId();
   sessions.set(sessionId, {
     id: sessionId,
     cluster,
     home,
     info: {
-      host: credentials.host,
-      port: credentials.port,
-      username: credentials.username,
+      host: normalizedCredentials.host,
+      port: normalizedCredentials.port,
+      username: normalizedCredentials.username,
     },
-    credentials: { ...credentials },
+    credentials: { ...normalizedCredentials, verificationCode: '' },
+    ...(cleanTotpSecret ? { totpSecret: cleanTotpSecret } : {}),
+    ...(normalizedCredentials.verificationCode ? { lastUsedTotpCounter: Math.floor(Date.now() / 1000 / 30) } : {}),
   });
   cluster.on('disconnected', (details?: { reason?: string }) => {
     const current = sessions.get(sessionId);
@@ -860,8 +884,8 @@ async function createSession(
       console.error(
         '[SSH:%s] session disconnected host=%s user=%s reason=%s',
         sessionId,
-        credentials.host,
-        credentials.username,
+        normalizedCredentials.host,
+        normalizedCredentials.username,
         reason,
       );
       jobWatcher.stop(sessionId);
@@ -940,6 +964,12 @@ function listAllClusterStatuses(): ClusterStatusEvent[] {
   return result;
 }
 
+function resolveSessionTotpSecret(active: ActiveSession): string {
+  if (active.totpSecret?.trim()) return active.totpSecret.trim();
+  const inMemory = getTransferCredentials(active.info.host, active.info.port, active.info.username);
+  return inMemory?.totpSecret?.trim() || '';
+}
+
 const autoReconnector = new ClusterAutoReconnector({
   canReconnect: (sessionId) => {
     const active = getKnownSession(sessionId);
@@ -947,9 +977,21 @@ const autoReconnector = new ClusterAutoReconnector({
   },
   hasSavedTotp: (sessionId) => {
     const active = getKnownSession(sessionId);
-    if (!active) return false;
-    const inMemory = getTransferCredentials(active.info.host, active.info.port, active.info.username);
-    return Boolean(inMemory?.totpSecret);
+    return active ? Boolean(resolveSessionTotpSecret(active)) : false;
+  },
+  isLikelyOtpSession: (sessionId) => {
+    const active = getKnownSession(sessionId);
+    if (!active) return true;
+    return Boolean(active.cluster.lastAuthPromptedOtp || active.cluster.everPromptedOtp);
+  },
+  getTotpCooldownMs: (sessionId) => {
+    const active = getKnownSession(sessionId);
+    if (!active || active.lastUsedTotpCounter === undefined) return 0;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const currentCounter = Math.floor(nowSec / 30);
+    if (currentCounter !== active.lastUsedTotpCounter) return 0;
+    const remainSec = 30 - (nowSec % 30);
+    return remainSec * 1000 + 1_500;
   },
   reconnect: async (sessionId) => {
     const active = getKnownSession(sessionId);
@@ -973,6 +1015,8 @@ const autoReconnector = new ClusterAutoReconnector({
       io.to(workflowRunRoom(sessionId)).emit('ssh:reconnecting', payload);
     } else if (payload.state === 'connected') {
       io.to(workflowRunRoom(sessionId)).emit('ssh:reconnected', payload);
+    } else {
+      io.to(workflowRunRoom(sessionId)).emit('ssh:disconnected', payload);
     }
   },
 });
@@ -1069,8 +1113,9 @@ async function handleLogin(
   res: Response,
   credentials: ClusterCredentials,
   incomingJobConfig?: unknown,
+  totpSecret?: string,
 ): Promise<void> {
-  const result = await createSession(credentials);
+  const result = await createSession(credentials, totpSecret);
   if (result.success === false) {
     const status = result.code === 'HOST_FINGERPRINT_REQUIRED' ? 428
       : result.code === 'HOST_FINGERPRINT_MISMATCH' ? 409
@@ -1180,39 +1225,41 @@ async function handleLogin(
 }
 
 app.post('/api/login', async (req, res, next) => {
-  const { host, port, username, password, verificationCode, expectedFingerprint, jobConfig } = req.body || {};
+  const { host, port, username, password, verificationCode, expectedFingerprint, jobConfig, totpSecret } = req.body || {};
   if (!host || !port || !username || !password) {
     res.status(400).json({ success: false, error: '缺少登录信息' });
     return;
   }
-  if (PUBLIC_WORKER && (host !== process.env.TRACE_PUBLIC_SSH_HOST || sessions.size > 0)) {
+  const cleanHost = String(host).trim();
+  const cleanUser = String(username).trim();
+  if (PUBLIC_WORKER && (cleanHost !== process.env.TRACE_PUBLIC_SSH_HOST || sessions.size > 0)) {
     res.status(403).json({ success: false, error: '该隔离服务只能连接分配的集群；新连接请从网页登录入口建立' });
     return;
   }
   await handleLogin(req, res, {
-    host,
+    host: cleanHost,
     port: Number(port),
-    username,
-    password,
-    verificationCode: verificationCode || '',
+    username: cleanUser,
+    password: String(password),
+    verificationCode: String(verificationCode || '').trim(),
     expectedFingerprint,
-  }, jobConfig).catch(next);
+  }, jobConfig, typeof totpSecret === 'string' ? totpSecret : undefined).catch(next);
 });
 
 app.post('/api/desktop/connect', requireDesktopToken, async (req, res, next) => {
-  const { host, port, username, password, verificationCode, expectedFingerprint, jobConfig } = req.body || {};
+  const { host, port, username, password, verificationCode, expectedFingerprint, jobConfig, totpSecret } = req.body || {};
   if (!host || !port || !username || !password) {
     res.status(400).json({ success: false, error: '缺少连接信息' });
     return;
   }
   await handleLogin(req, res, {
-    host,
+    host: String(host).trim(),
     port: Number(port),
-    username,
-    password,
-    verificationCode: verificationCode || '',
+    username: String(username).trim(),
+    password: String(password),
+    verificationCode: String(verificationCode || '').trim(),
     expectedFingerprint,
-  }, jobConfig).catch(next);
+  }, jobConfig, typeof totpSecret === 'string' ? totpSecret : undefined).catch(next);
 });
 
 /** 手动重探调度器：集群后装了调度系统时用。清标签 → 重新探测 → 同步监控会话与集群画像。 */
@@ -1456,17 +1503,36 @@ async function reconnectKnownSession(
   if (!active.reconnectPromise) {
     const reconnecting = (async () => {
       const inMemory = getTransferCredentials(active.info.host, active.info.port, active.info.username);
-      const baseCredentials = buildReconnectCredentials(active.credentials, inMemory, totpNow);
+      const savedTotpSecret = resolveSessionTotpSecret(active);
+      const mergedSecrets = {
+        password: inMemory?.password || active.credentials.password,
+        totpSecret: savedTotpSecret || undefined,
+      };
+      const baseCredentials = buildReconnectCredentials(active.credentials, mergedSecrets, totpNow);
       const credentials = manualCode
         ? { ...baseCredentials, verificationCode: manualCode }
         : baseCredentials;
+      if (credentials.verificationCode) {
+        active.lastUsedTotpCounter = Math.floor(Date.now() / 1000 / 30);
+      }
       await active.cluster.connect(credentials, async () => false);
       active.credentials = { ...credentials, verificationCode: '' };
       try {
         active.home = await active.cluster.getHomeDirectory();
       } catch (error) {
-        active.cluster.close();
-        throw new Error('SSH 已重新认证，但无法读取集群主目录。' + (error instanceof Error ? error.message : ''));
+        // 若主 SSH 已重新认证且此前已有可信 home，不因登录节点瞬时卡顿把刚恢复的连接按 local-close 误杀
+        if (active.home && active.cluster.state === 'connected') {
+          console.warn(
+            '[SSH:%s] home lookup failed after reconnect, preserving cached home %s: %s',
+            sessionId,
+            active.home,
+            error instanceof Error ? error.message : String(error),
+          );
+        } else {
+          // 绝不能用默认 local-close，否则会触发 autoReconnector.cancel() 永久中止自动重连
+          active.cluster.close('reconnect-home-unavailable');
+          throw new Error('SSH 已重新认证，但无法读取集群主目录。' + (error instanceof Error ? error.message : ''));
+        }
       }
       // 调度器标签与集群任务配置随会话恢复：命中磁盘缓存即可，不再发起 SSH 探测
       const reconnectKey = schedulerTagKey({
@@ -1512,6 +1578,49 @@ async function reconnectKnownSession(
 }
 
 /**
+ * 按需无感重连：当已知集群会话处于断开或重连中（且并非等待手动 OTP）时，
+ * 复用/触发 reconnectKnownSession，并在超时上限内等待恢复，避免用户发对话/查文件/跑 DSH 时直接撞 401/409。
+ */
+async function ensureSessionConnected(
+  sessionId: string | undefined,
+  timeoutMs = 15_000,
+): Promise<ActiveSession | undefined> {
+  if (!sessionId) return undefined;
+  const active = getKnownSession(sessionId);
+  if (!active) return undefined;
+  if (active.cluster.state === 'connected') return active;
+  const meta = autoReconnector.getMeta(sessionId, false);
+  if (meta.otpRequired) return undefined;
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    autoReconnector.clearPendingTimer(sessionId);
+    await Promise.race([
+      reconnectKnownSession(sessionId, active),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('on-demand reconnect timed out')), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const current = getKnownSession(sessionId);
+    if (rawMsg !== 'on-demand reconnect timed out' && current && current.cluster.state !== 'connected') {
+      const hasTotp = Boolean(resolveSessionTotpSecret(current));
+      const likelyOtp = Boolean(current.cluster.lastAuthPromptedOtp || current.cluster.everPromptedOtp);
+      if (isOtpRequiredError(rawMsg) && !hasTotp && (likelyOtp || /verification|otp|totp|2fa|验证码/i.test(rawMsg))) {
+        autoReconnector.markFailed(sessionId, '该集群需要动态验证码（未保存 TOTP 秘钥），请输入最新验证码手动恢复连接', true);
+      } else {
+        autoReconnector.schedule(sessionId, 'on-demand-reconnect-failed', rawMsg);
+      }
+    }
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  return getSession(sessionId);
+}
+
+/**
  * 传输引擎的会话保活钩子：会话在且 connected → true；已知但断开 → 静默重连，
  * 成功 true 失败 false；完全未知的会话（已淘汰/从未存在）→ false。
  */
@@ -1533,16 +1642,21 @@ app.get('/api/cluster/status', (_req, res) => {
   res.json({ success: true, sessions: listAllClusterStatuses() });
 });
 
-/** 前端检测到系统网络恢复（online）时，立刻对所有断线中的集群发起一次重连（需手动 OTP 的除外）。 */
-app.post('/api/cluster/reconnect-all', (_req, res) => {
+/** 前端检测到系统网络恢复（online）/ 窗口回焦 / Electron 休眠唤醒时，立刻对断线集群发起重连，并可选探活半开连接。 */
+app.post('/api/cluster/reconnect-all', (req, res) => {
+  const probeConnected = Boolean(req.body?.probeConnected);
   const triggered: string[] = [];
+  const probed: string[] = [];
   for (const [id, active] of sessions) {
     if (active.cluster.state !== 'connected') {
       autoReconnector.triggerOnNetworkOnline(id);
       triggered.push(id);
+    } else if (probeConnected) {
+      probed.push(id);
+      void active.cluster.probeAlive(6_000).catch(() => {});
     }
   }
-  res.json({ success: true, triggered, sessions: listAllClusterStatuses() });
+  res.json({ success: true, triggered, probed, sessions: listAllClusterStatuses() });
 });
 
 /** 网络中断后保留原 sessionId，重建完整 SSH/SFTP/PTY，而不只是重建 Shell。 */
@@ -1568,8 +1682,9 @@ app.post('/api/reconnect', async (req, res) => {
     res.json({ success: true, sessionId, home: active.home, state: 'connected' });
   } catch (error) {
     const rawMsg = error instanceof Error ? error.message : String(error);
-    const inMemory = getTransferCredentials(active.info.host, active.info.port, active.info.username);
-    const otpRequired = isOtpRequiredError(rawMsg) && !inMemory?.totpSecret;
+    const hasTotp = Boolean(resolveSessionTotpSecret(active));
+    const likelyOtp = Boolean(active.cluster.lastAuthPromptedOtp || active.cluster.everPromptedOtp);
+    const otpRequired = isOtpRequiredError(rawMsg) && !hasTotp && (likelyOtp || /verification|otp|totp|2fa|验证码/i.test(rawMsg));
     const detail = formatLoginFailure({ output: rawMsg });
     const message = otpRequired
       ? `${detail}。该集群需要动态验证码，请输入最新验证码后重试`
@@ -1748,6 +1863,7 @@ registerFigureStudioRoutes(app, {
 if (bridgeCredentials) {
   registerBridgeRoutes(app, {
     getSession,
+    ensureSession: (sid) => ensureSessionConnected(sid, 15_000),
     getDshSessionBinding,
     getBridgeToken,
     jobSubmissionGuard,
@@ -2009,6 +2125,10 @@ async function importClusterConversations(req: Request): Promise<void> {
 }
 
 app.post('/api/conversations', async (req, res) => {
+  const reqScope = conversationScopeKey(req);
+  if (reqScope && reqScope !== 'local-workbench' && hasKnownSession(reqScope) && !hasSession(reqScope)) {
+    await ensureSessionConnected(reqScope, 12_000);
+  }
   const store = conversationStoreFor(req);
   if (!store) {
     res.status(409).json({ success: false, error: '目标集群当前未连接，对话无法写入；请重新连接后再试' });
@@ -2142,6 +2262,10 @@ app.delete('/api/conversations/:id', async (req, res) => {
 });
 
 app.put('/api/conversations/:id', async (req, res) => {
+  const reqScope = conversationScopeKey(req);
+  if (reqScope && reqScope !== 'local-workbench' && hasKnownSession(reqScope) && !hasSession(reqScope)) {
+    await ensureSessionConnected(reqScope, 12_000);
+  }
   const store = conversationStoreFor(req);
   if (!store) {
     res.status(409).json({ success: false, error: '目标集群当前未连接，无法保存该对话' });
@@ -2370,6 +2494,10 @@ app.post('/api/ai/stream', async (req, res) => {
     return;
   }
   const requestLocale: 'zh-CN' | 'en-US' = req.body?.locale === 'en-US' ? 'en-US' : 'zh-CN';
+  const requestedHeaderSid = req.get('X-SSH-Session-Id')?.trim();
+  if (requestedHeaderSid && requestedHeaderSid !== 'local-workbench' && hasKnownSession(requestedHeaderSid) && !hasSession(requestedHeaderSid)) {
+    await ensureSessionConnected(requestedHeaderSid, 15_000);
+  }
   const target = resolveAgentTarget(req.get('X-SSH-Session-Id'), (req.session as any)?.sshSessionId, hasSession);
   if (target.kind === 'expired') {
     res.status(409).json({ code: 'cluster_session_expired', error: requestLocale === 'en-US'
@@ -3491,6 +3619,18 @@ app.post('/api/transfer-credentials', (req, res) => {
       return;
     }
     setTransferCredentials(String(host), String(port || 22), String(username), String(password || ''), String(totpSecret || ''));
+    // 同步刷新对应活跃会话内存中的 TOTP 秘钥，避免登录完成后再补传秘钥时自动重连感知不到
+    const cleanHost = String(host).trim();
+    const cleanPort = Number(String(port || 22).trim()) || 22;
+    const cleanUser = String(username).trim();
+    const cleanSecret = String(totpSecret || '').trim();
+    if (cleanSecret) {
+      for (const active of sessions.values()) {
+        if (active.info.host === cleanHost && active.info.port === cleanPort && active.info.username === cleanUser) {
+          active.totpSecret = cleanSecret;
+        }
+      }
+    }
     res.json({ success: true });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || String(err) });

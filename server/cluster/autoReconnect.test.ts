@@ -130,4 +130,86 @@ describe('ClusterAutoReconnector', () => {
     expect(reconnect).not.toHaveBeenCalled();
     reconnector.stopAll();
   });
+
+  it('continues steady background recovery after fast retries exhaust instead of giving up forever', async () => {
+    let connected = false;
+    let attempts = 0;
+    const reconnector = new ClusterAutoReconnector({
+      canReconnect: () => !connected,
+      hasSavedTotp: () => false,
+      reconnect: async () => {
+        attempts += 1;
+        if (attempts < 4) throw new Error('connect ETIMEDOUT');
+        connected = true;
+      },
+      retryDelaysMs: [1000, 2000],
+      steadyRetryIntervalMs: 5000,
+    });
+
+    reconnector.schedule('s1', 'remote-transport-close');
+    await vi.advanceTimersByTimeAsync(1000); // attempt 1 fails
+    await vi.advanceTimersByTimeAsync(2000); // attempt 2 fails -> enters steady 5s loop
+    expect(attempts).toBe(2);
+    expect(reconnector.getMeta('s1', false).state).toBe('disconnected');
+
+    await vi.advanceTimersByTimeAsync(5000); // steady attempt 3 fails
+    expect(attempts).toBe(3);
+    await vi.advanceTimersByTimeAsync(5000); // steady attempt 4 succeeds!
+    expect(attempts).toBe(4);
+    expect(reconnector.getMeta('s1', true).state).toBe('connected');
+    reconnector.stopAll();
+  });
+
+  it('retries transient auth failures on non-OTP password clusters instead of misclassifying as otpRequired', async () => {
+    let connected = false;
+    let attempts = 0;
+    const reconnector = new ClusterAutoReconnector({
+      canReconnect: () => !connected,
+      hasSavedTotp: () => false,
+      isLikelyOtpSession: () => false,
+      reconnect: async () => {
+        attempts += 1;
+        if (attempts === 1) throw new Error('All configured authentication methods failed');
+        connected = true;
+      },
+      retryDelaysMs: [1000, 2000],
+    });
+
+    reconnector.schedule('s1', 'remote-transport-close');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(attempts).toBe(1);
+    const mid = reconnector.getMeta('s1', false);
+    expect(mid.otpRequired).toBe(false);
+    expect(mid.state).toBe('reconnecting');
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(attempts).toBe(2);
+    expect(reconnector.getMeta('s1', true).state).toBe('connected');
+    reconnector.stopAll();
+  });
+
+  it('waits for the next TOTP 30s window when saved TOTP secret was just consumed', async () => {
+    let connected = false;
+    let cooldown = 12_000;
+    const reconnect = vi.fn(async () => {
+      connected = true;
+    });
+    const reconnector = new ClusterAutoReconnector({
+      canReconnect: () => !connected,
+      hasSavedTotp: () => true,
+      getTotpCooldownMs: () => cooldown,
+      reconnect,
+      retryDelaysMs: [1000],
+    });
+
+    reconnector.schedule('s1', 'remote-transport-close');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(reconnect).not.toHaveBeenCalled();
+
+    cooldown = 0;
+    await vi.advanceTimersByTimeAsync(7500);
+    expect(reconnect).toHaveBeenCalledTimes(1);
+    expect(reconnector.getMeta('s1', true).state).toBe('connected');
+    reconnector.stopAll();
+  });
 });

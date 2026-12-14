@@ -18,15 +18,38 @@ export interface ClusterStatusEvent extends ClusterReconnectMeta {
 }
 
 const DEFAULT_RETRY_DELAYS_MS = [
-  3_000,
-  6_000,
-  12_000,
-  20_000,
+  2_000,
+  4_000,
+  8_000,
+  15_000,
+  25_000,
   30_000,
-  30_000,
-  30_000,
-  30_000,
+  45_000,
+  60_000,
 ];
+
+const DEFAULT_STEADY_RETRY_MS = 60_000;
+const MAX_CONSECUTIVE_NON_OTP_AUTH_FAILURES = 3;
+
+/**
+ * 明确包含 2FA / OTP / 验证码字样的错误（即使此前未记录过 OTP 提示，也应视作需要验证码）。
+ */
+export function isExplicitOtpError(message: string): boolean {
+  const lower = (message || '').toLowerCase();
+  if (!lower) return false;
+  if (/econnrefused|econnreset|etimedout|enetunreach|ehostunreach|enotfound|timed out|socket|network|transport closed/i.test(lower)) {
+    return false;
+  }
+  return (
+    lower.includes('verification code')
+    || lower.includes('totp')
+    || lower.includes('otp')
+    || lower.includes('two-factor')
+    || lower.includes('2fa')
+    || lower.includes('动态验证码')
+    || lower.includes('验证码')
+  );
+}
 
 /**
  * 判断重连失败是否大概率由动态验证码（OTP / 2FA）缺失或过期导致。
@@ -40,15 +63,9 @@ export function isOtpRequiredError(message: string): boolean {
     return false;
   }
   return (
-    lower.includes('verification code')
-    || lower.includes('totp')
-    || lower.includes('otp')
-    || lower.includes('two-factor')
-    || lower.includes('2fa')
+    isExplicitOtpError(lower)
     || lower.includes('keyboard-interactive')
     || lower.includes('all configured authentication methods failed')
-    || lower.includes('动态验证码')
-    || lower.includes('验证码')
   );
 }
 
@@ -57,34 +74,55 @@ export interface AutoReconnectorDeps {
   canReconnect: (sessionId: string) => boolean;
   /** 会话是否具备自动生成的 TOTP 种子（无种子时遇到 OTP 错误应立即停止自动重试） */
   hasSavedTotp: (sessionId: string) => boolean;
+  /**
+   * 该会话是否已知采用 OTP/2FA 认证（如握手过程中出现验证码提示，或初始登录提供了验证码）。
+   * 缺省为 true（保守策略）；当显式返回 false 时，纯密码集群遇到瞬时 PAM/MaxSessions 认证失败
+   * 不会立刻误报“需要动态验证码”，而是允许有限次数（最多 3 次）退避重试以等待旧会话释放。
+   */
+  isLikelyOtpSession?: (sessionId: string) => boolean;
+  /**
+   * 若账号配置了 TOTP 秘钥且本次重试仍处于上次已用过的 30 秒时间窗口内，
+   * 返回应等待至下一 TOTP 窗口的毫秒数，避免触发 PAM 防重放拒绝。
+   */
+  getTotpCooldownMs?: (sessionId: string) => number;
   /** 执行一次底层重连（与 /api/reconnect 共享去重逻辑） */
   reconnect: (sessionId: string) => Promise<void>;
   /** 每次状态变化时回调，供服务端广播 cluster:status */
   onStatusChange?: (sessionId: string, meta: ClusterReconnectMeta) => void;
   /** 可选自定义退避序列（单测用） */
   retryDelaysMs?: number[];
+  /**
+   * 初始指数退避结束后是否进入低频持续恢复心跳（默认生产 60s，传 0 关闭）。
+   * 避免电脑休眠/VPN 断开超过 2.6 分钟后永久放弃自动恢复。
+   */
+  steadyRetryIntervalMs?: number;
 }
 
 interface PendingEntry {
   timer: ReturnType<typeof setTimeout> | null;
   running: boolean;
+  consecutiveAuthFailures: number;
   meta: ClusterReconnectMeta;
 }
 
 /**
  * 集群断线自动重连调度器：
- * - 仅在非主动关闭（reason !== 'local-close'）时启动指数退避重试
- * - 任何时刻支持 cancel（注销/淘汰）与 triggerNow（手动重连或网络恢复）
+ * - 仅在非主动关闭（reason !== 'local-close'）时启动指数退避重试，并在超时后转入 60s 低频持久恢复
+ * - 任何时刻支持 cancel（注销/淘汰）与 triggerOnNetworkOnline（网络恢复/休眠唤醒/窗口回焦）
  * - 检测到缺少手动 OTP 时立即停止自动重试，并标记 otpRequired 提示用户输入验证码
+ * - 具备 TOTP 种子时自动对齐下一 30 秒窗口，避免同码重放被 PAM 拒绝
  */
 export class ClusterAutoReconnector {
   private readonly entries = new Map<string, PendingEntry>();
   private readonly delays: number[];
+  private readonly steadyRetryMs: number;
 
   constructor(private readonly deps: AutoReconnectorDeps) {
-    this.delays = deps.retryDelaysMs && deps.retryDelaysMs.length > 0
-      ? [...deps.retryDelaysMs]
-      : DEFAULT_RETRY_DELAYS_MS;
+    const customDelays = deps.retryDelaysMs && deps.retryDelaysMs.length > 0;
+    this.delays = customDelays ? [...deps.retryDelaysMs!] : DEFAULT_RETRY_DELAYS_MS;
+    this.steadyRetryMs = deps.steadyRetryIntervalMs !== undefined
+      ? Math.max(0, deps.steadyRetryIntervalMs)
+      : (customDelays ? 0 : DEFAULT_STEADY_RETRY_MS);
   }
 
   getMeta(sessionId: string, fallbackConnected = true): ClusterReconnectMeta {
@@ -129,6 +167,7 @@ export class ClusterAutoReconnector {
     const entry: PendingEntry = existing ?? {
       timer: null,
       running: false,
+      consecutiveAuthFailures: 0,
       meta: {
         state: 'disconnected',
         error: errorMessage,
@@ -165,12 +204,13 @@ export class ClusterAutoReconnector {
     this.entries.set(sessionId, {
       timer: null,
       running: true,
+      consecutiveAuthFailures: existing?.consecutiveAuthFailures ?? 0,
       meta,
     });
     this.deps.onStatusChange?.(sessionId, { ...meta });
   }
 
-  /** 外部（手动重连）失败后更新状态 */
+  /** 外部（手动重连）失败后更新状态；若为非 OTP 的瞬时网络故障且启用了持续恢复，则保留低频后台自动恢复。 */
   markFailed(sessionId: string, errorMessage: string, otpRequired: boolean): void {
     const existing = this.entries.get(sessionId);
     if (existing?.timer) clearTimeout(existing.timer);
@@ -181,15 +221,28 @@ export class ClusterAutoReconnector {
       attempt: existing?.meta.attempt ?? 1,
       maxAttempts: this.delays.length,
     };
-    this.entries.set(sessionId, {
+    const entry: PendingEntry = {
       timer: null,
       running: false,
+      consecutiveAuthFailures: otpRequired ? MAX_CONSECUTIVE_NON_OTP_AUTH_FAILURES : (existing?.consecutiveAuthFailures ?? 0),
       meta,
-    });
+    };
+    this.entries.set(sessionId, entry);
     this.deps.onStatusChange?.(sessionId, { ...meta });
+
+    // 网络尚未恢复导致的手动重连失败，不永久放弃：在低频间隔后继续后台静默尝试恢复
+    if (!otpRequired && this.steadyRetryMs > 0 && !isOtpRequiredError(errorMessage) && this.deps.canReconnect(sessionId)) {
+      const delayMs = this.steadyRetryMs;
+      entry.meta.nextRetryAt = Date.now() + delayMs;
+      entry.timer = setTimeout(() => {
+        entry.timer = null;
+        void this.runAttempt(sessionId, entry);
+      }, delayMs);
+      entry.timer.unref?.();
+    }
   }
 
-  /** 网络恢复事件触发：重置退避计数并立刻重连（等待手动 OTP 的会话跳过） */
+  /** 网络恢复 / 系统唤醒 / 窗口回到前台触发：重置退避计数并立刻重连（等待手动 OTP 的会话跳过） */
   triggerOnNetworkOnline(sessionId: string): void {
     if (!this.deps.canReconnect(sessionId)) return;
     const existing = this.entries.get(sessionId);
@@ -202,6 +255,7 @@ export class ClusterAutoReconnector {
     const entry: PendingEntry = {
       timer: null,
       running: false,
+      consecutiveAuthFailures: 0,
       meta: {
         state: 'reconnecting',
         error: '检测到网络恢复，正在尝试重新连接…',
@@ -228,12 +282,13 @@ export class ClusterAutoReconnector {
     this.entries.clear();
   }
 
-  private scheduleNextAttempt(sessionId: string, entry: PendingEntry, lastError?: string): void {
+  private scheduleNextAttempt(sessionId: string, entry: PendingEntry, lastError?: string, minDelayMs = 0): void {
     if (!this.deps.canReconnect(sessionId)) {
       this.cancel(sessionId);
       return;
     }
-    if (entry.meta.attempt >= this.delays.length) {
+    const exceededFastRetries = entry.meta.attempt >= this.delays.length;
+    if (exceededFastRetries && this.steadyRetryMs <= 0) {
       entry.timer = null;
       entry.running = false;
       entry.meta = {
@@ -247,11 +302,19 @@ export class ClusterAutoReconnector {
       return;
     }
 
-    const delayMs = this.delays[entry.meta.attempt] ?? this.delays[this.delays.length - 1];
+    const baseDelay = exceededFastRetries
+      ? this.steadyRetryMs
+      : (this.delays[entry.meta.attempt] ?? this.delays[this.delays.length - 1]);
+    const totpCooldown = this.deps.hasSavedTotp(sessionId)
+      ? Math.max(0, this.deps.getTotpCooldownMs?.(sessionId) ?? 0)
+      : 0;
+    const delayMs = Math.max(baseDelay, minDelayMs, totpCooldown);
     const nextRetryAt = Date.now() + delayMs;
     entry.meta = {
-      state: 'reconnecting',
-      error: lastError,
+      state: exceededFastRetries ? 'disconnected' : 'reconnecting',
+      error: exceededFastRetries
+        ? `${lastError ? `${lastError}；` : ''}后台将每 ${Math.round(this.steadyRetryMs / 1000)} 秒继续自动重连，也可点击手动重连`
+        : lastError,
       otpRequired: false,
       attempt: entry.meta.attempt,
       maxAttempts: this.delays.length,
@@ -270,6 +333,15 @@ export class ClusterAutoReconnector {
     if (this.entries.get(sessionId) !== entry) return;
     if (!this.deps.canReconnect(sessionId)) {
       this.cancel(sessionId);
+      return;
+    }
+
+    // 若配置了 TOTP 且当前 30 秒时间片的验证码刚被使用过，先延后到下一个时间窗口再握手，避免 PAM 防重放拒绝
+    const totpCooldown = this.deps.hasSavedTotp(sessionId)
+      ? Math.max(0, this.deps.getTotpCooldownMs?.(sessionId) ?? 0)
+      : 0;
+    if (totpCooldown > 0) {
+      this.scheduleNextAttempt(sessionId, entry, '等待下一动态验证码时间窗口自动重连…', totpCooldown);
       return;
     }
 
@@ -293,19 +365,46 @@ export class ClusterAutoReconnector {
       if (this.entries.get(sessionId) !== entry) return;
       entry.running = false;
       const rawMessage = error instanceof Error ? error.message : String(error);
-      const needsOtp = isOtpRequiredError(rawMessage) && !this.deps.hasSavedTotp(sessionId);
-      if (needsOtp) {
-        entry.meta = {
-          state: 'disconnected',
-          error: '该集群需要动态验证码（未保存 TOTP 秘钥），请输入最新验证码手动恢复连接',
-          otpRequired: true,
-          attempt: entry.meta.attempt,
-          maxAttempts: this.delays.length,
-        };
-        this.deps.onStatusChange?.(sessionId, { ...entry.meta });
+      const authLikeError = isOtpRequiredError(rawMessage);
+      const explicitOtp = isExplicitOtpError(rawMessage);
+      const hasTotp = this.deps.hasSavedTotp(sessionId);
+      const likelyOtpSession = this.deps.isLikelyOtpSession ? this.deps.isLikelyOtpSession(sessionId) : true;
+
+      if (authLikeError && !hasTotp) {
+        if (explicitOtp || likelyOtpSession) {
+          entry.meta = {
+            state: 'disconnected',
+            error: '该集群需要动态验证码（未保存 TOTP 秘钥），请输入最新验证码手动恢复连接',
+            otpRequired: true,
+            attempt: entry.meta.attempt,
+            maxAttempts: this.delays.length,
+          };
+          this.deps.onStatusChange?.(sessionId, { ...entry.meta });
+          return;
+        }
+        // 纯密码集群（未出现过 OTP 提示）偶尔因旧会话尚未释放/PAM 限流短暂报认证失败：允许有限次退避重试
+        entry.consecutiveAuthFailures += 1;
+        if (entry.consecutiveAuthFailures >= MAX_CONSECUTIVE_NON_OTP_AUTH_FAILURES) {
+          entry.meta = {
+            state: 'disconnected',
+            error: `集群认证连续失败（${rawMessage}），已暂停自动重试；请检查密码或点击手动重连`,
+            otpRequired: false,
+            attempt: entry.meta.attempt,
+            maxAttempts: this.delays.length,
+          };
+          this.deps.onStatusChange?.(sessionId, { ...entry.meta });
+          return;
+        }
+        this.scheduleNextAttempt(sessionId, entry, rawMessage, 10_000);
         return;
       }
-      this.scheduleNextAttempt(sessionId, entry, rawMessage);
+
+      entry.consecutiveAuthFailures = 0;
+      // 已保存 TOTP 秘钥时若遇认证失败（通常是 30 秒同码防重放），至少等到下一 30 秒窗口再试
+      const minDelay = authLikeError && hasTotp
+        ? Math.max(this.deps.getTotpCooldownMs?.(sessionId) ?? 0, 15_000)
+        : 0;
+      this.scheduleNextAttempt(sessionId, entry, rawMessage, minDelay);
     }
   }
 }

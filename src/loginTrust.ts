@@ -6,6 +6,8 @@ export interface LoginCredentials {
   username: string;
   password: string;
   verificationCode: string;
+  /** 可选 TOTP 秘钥（仅传入服务端内存用于断线自动重连生成新动态码，绝不落盘） */
+  totpSecret?: string;
   expectedFingerprint?: string;
   /** 按集群账号记忆的任务优化配置（登录时同步并立即生效） */
   jobConfig?: ClusterJobConfig;
