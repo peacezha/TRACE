@@ -52,11 +52,15 @@ vi.mock('../webapis/invoke', () => ({
 }));
 
 import {
+  assembleFinalAgentAnswer,
   buildAgentSystemPrompt,
   buildLocalWorkspacePromptSection,
   buildWorkflowExecutorPrompt,
   buildWorkflowInspectorPrompt,
   extractUserAuthorizedPaths,
+  isPureTransitionalNarration,
+  isReasoningCapableModel,
+  looksLikeFabricatedToolTranscript,
   needsAnswerPolish,
   normalizeAgentRuntimeConfig,
   planNeedsReview,
@@ -377,7 +381,7 @@ describe('runAgent ask_user handling', () => {
 
     expect(mockStreamText).toHaveBeenCalledTimes(3);
     expect(mockStreamText.mock.calls[1][0].messages.at(-1).content).toContain('先用已有证据作结论');
-    expect(mockStreamText.mock.calls[2][0].messages.at(-1).content).toContain('仅作背景、不要复述的推理');
+    expect(mockStreamText.mock.calls[2][0].messages.at(-1).content).toContain('本轮工具输出摘要');
     expect(visible.join('')).toContain('连续 2 个执行阶段只有只读诊断');
     expect(visible.join('')).not.toContain('Agent 已自动续跑 3 次');
   });
@@ -569,6 +573,54 @@ describe('runAgent ask_user handling', () => {
 
     expect(run).toHaveBeenCalledTimes(2);
     expect(dones).toEqual([expect.stringContaining('Agent stopped after repeating the same command')]);
+  });
+
+  it('retains the last successful cluster cwd on failure and guards the entire command body', async () => {
+    const runDetailed = vi.fn()
+      .mockResolvedValueOnce({ exitCode: 0, stdout: 'ok', stderr: '' })
+      .mockResolvedValueOnce({ exitCode: 1, stdout: '', stderr: 'cd failed' })
+      .mockResolvedValueOnce({ exitCode: 0, stdout: '/home/u/my work', stderr: '' });
+    const onErr = vi.fn();
+    mockStreamText.mockImplementation(({ tools }) => ({
+      fullStream: (async function* () {
+        await tools.run_command.execute({ command: "cd 'my work' && pwd" });
+        await tools.run_command.execute({ cwd: 'missing', command: 'ls; echo after' });
+        await tools.run_command.execute({ command: 'pwd' });
+        yield { type: 'text-delta', text: '已核对目录' };
+      })(),
+    }));
+    await runAgent({ sid: 'cwd', home: '/home/u', run: vi.fn(), runDetailed,
+      profile: { provider: 'deepseek', model: 'test', apiKey: 'test' } },
+      { onText: vi.fn(), onReason: vi.fn(), onToolCall: vi.fn(), onToolResult: vi.fn(), onStep: vi.fn(), onAsk: vi.fn(), onDone: vi.fn(), onErr, sig: () => undefined },
+      [{ role: 'user', content: '核对工作目录' }]);
+    expect(onErr).not.toHaveBeenCalled();
+    expect(runDetailed.mock.calls.map(call => call[1])).toEqual([
+      "cd '/home/u/my work' && {\npwd\n}",
+      "cd '/home/u/my work/missing' && {\nls; echo after\n}",
+      "cd '/home/u/my work' && {\npwd\n}",
+    ]);
+  });
+
+  it('uses real tool results when the provider stops without a final answer', async () => {
+    const onDone = vi.fn();
+    mockStreamText.mockImplementationOnce(({ tools }) => ({
+      fullStream: (async function* () {
+        yield { type: 'reasoning-delta', text: 'private draft' };
+        yield { type: 'tool-call', toolName: 'run_command' };
+        await tools.run_command.execute({ command: 'pwd' });
+      })(),
+    })).mockImplementationOnce(() => ({
+      fullStream: (async function* () { yield { type: 'text-delta', text: '目录为 /data/verified' }; })(),
+    }));
+    await runAgent({ sid: 'tool-stop', run: vi.fn().mockResolvedValue('/data/verified'),
+      profile: { provider: 'deepseek', model: 'test', apiKey: 'test' } },
+      { onText: vi.fn(), onReason: vi.fn(), onToolCall: vi.fn(), onToolResult: vi.fn(), onStep: vi.fn(), onAsk: vi.fn(), onDone, onErr: vi.fn(), sig: () => undefined },
+      [{ role: 'user', content: '检查目录' }]);
+    const summary = mockStreamText.mock.calls[1][0];
+    expect(summary.tools).toEqual({});
+    expect(summary.messages[0].content).toContain('/data/verified');
+    expect(summary.messages[0].content).not.toContain('private draft');
+    expect(onDone).toHaveBeenCalledExactlyOnceWith('目录为 /data/verified');
   });
 
   it('requires a verified plan before changing cluster state', async () => {
@@ -1738,7 +1790,7 @@ describe('web API tools (search_web_apis / call_web_api)', () => {
       })(),
     }));
     await runAgent(ctx as any, cbs([]) as any, [{ role: 'user', content: 'x' }]);
-    expect(mockInvokeWebApi).toHaveBeenCalledWith('uniprot', 'entry', { accession: 'P69905' });
+    expect(mockInvokeWebApi).toHaveBeenCalledWith('uniprot', 'entry', { accession: 'P69905' }, { signal: expect.any(AbortSignal) });
     expect(payload).toContain('P69905');
     expect(payload).toContain('"status":200');
   });
@@ -1785,6 +1837,24 @@ describe('web API tools (search_web_apis / call_web_api)', () => {
     await runAgent(ctx as any, cbs([]) as any, [{ role: 'user', content: 'x' }]);
     expect(payload).toContain('参数: query（必填）、size');
     expect(payload).toContain('不要猜参数名');
+  });
+
+  it('shares parallel database reads and allows retry after a failed call', async () => {
+    mockInvokeWebApi.mockResolvedValueOnce({ ok: false, error: { code: 'timeout', message: 'test' } })
+      .mockResolvedValue({ ok: true, service: 'mock', endpoint: 'lookup', status: 200, data: { count: 2 } });
+    let results: string[] = [];
+    mockStreamText.mockImplementation((options: any) => ({
+      fullStream: (async function* () {
+        const read = (params: any) => options.tools.call_web_api.execute({ service: 'mock', endpoint: 'lookup', params });
+        const failed = await read({ term: 'x', count: 2 });
+        results = [failed, ...await Promise.all([read({ term: 'x', count: 2 }), read({ count: 2, term: 'x' })])];
+      })(),
+    }));
+    await runAgent(ctx as any, cbs([]) as any, [{ role: 'user', content: 'x' }]);
+    expect(mockInvokeWebApi).toHaveBeenCalledTimes(2);
+    expect(results[0]).toContain('timeout');
+    expect(results[1]).toContain('"count":2');
+    expect(results[2]).toContain('缓存复用');
   });
 
   it('identical call_web_api invocations in one turn hit the cache instead of re-calling', async () => {
@@ -1868,7 +1938,9 @@ describe('ported dsh tools (cluster_fs / wheatomics_query / github_mirror_scout)
         await invoke(options.tools);
       })(),
     }));
-    await runAgent(ctx as any, cbs as any, [{ role: 'user', content: 'x' }]);
+    const onErr = vi.fn();
+    await runAgent(ctx as any, { ...cbs, onErr }, [{ role: 'user', content: 'x' }]);
+    expect(onErr).not.toHaveBeenCalled();
   };
 
   beforeEach(() => {
@@ -1920,7 +1992,7 @@ describe('ported dsh tools (cluster_fs / wheatomics_query / github_mirror_scout)
       expect(full).toBe('hello');
       const capped = await tools.cluster_fs.execute({ action: 'read', path: '/home/u/a.txt', maxBytes: 3 });
       expect(capped).toContain('hel');
-      expect(capped).toContain('...[truncated by server]');
+      expect(capped).toContain('...[truncated; use startLine/endLine to read more]');
     });
   });
 
@@ -2118,6 +2190,121 @@ describe('local mode (no cluster session)', () => {
     onDone: vi.fn(),
     onErr: vi.fn(),
     sig: () => undefined,
+  });
+
+  it('serializes concurrent command calls and distinguishes workspaces, then permits a rerun after editing the script', async () => {
+    const second = path.join(tmpWorkspace, 'second');
+    fs.mkdirSync(second);
+    const script = "require('fs').appendFileSync('trace.txt', 'a')";
+    for (const dir of [tmpWorkspace, second]) fs.writeFileSync(path.join(dir, 'record.cjs'), script);
+    const output: string[] = [];
+    const cb = localCbs([]);
+    mockStreamText.mockImplementation(({ tools }) => ({
+      fullStream: (async function* () {
+        const run = (workspace?: string) => tools.run_local_command.execute({ command: 'node record.cjs', workspace });
+        output.push(...await Promise.all([run(), run(), run(second)]));
+        await tools.edit_local_file.execute({ path: 'record.cjs', oldText: "'a'", newText: "'b'" });
+        output.push(await run());
+        yield { type: 'text-delta', text: '已确认' };
+      })(),
+    }));
+    await runAgent({ ...localCtx(tmpWorkspace), workspaces: [tmpWorkspace, second] } as any, cb, [{ role: 'user', content: '运行脚本' }]);
+    expect(cb.onErr).not.toHaveBeenCalled();
+    expect(output[1]).toContain('already succeeded');
+    expect(fs.readFileSync(path.join(tmpWorkspace, 'trace.txt'), 'utf8')).toBe('ab');
+    expect(fs.readFileSync(path.join(second, 'trace.txt'), 'utf8')).toBe('a');
+  });
+
+  it('stops at five local failures and does not launch a queued write after stopping', async () => {
+    const cb = localCbs([]);
+    mockStreamText.mockImplementation(({ tools }) => ({
+      fullStream: (async function* () {
+        const calls = Array.from({ length: 5 }, (_, i) =>
+          tools.run_local_command.execute({ command: `node -e "process.exit(${i + 1})"` }));
+        await Promise.all([...calls, tools.write_local_file.execute({ path: 'late.txt', content: 'ignored' })]);
+      })(),
+    }));
+    await runAgent(localCtx(tmpWorkspace) as any, cb, [{ role: 'user', content: '测试命令' }]);
+    expect(cb.onDone).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('连续 5 次命令失败'));
+    expect(fs.existsSync(path.join(tmpWorkspace, 'late.txt'))).toBe(false);
+  });
+
+  it('uses one command budget for both compute targets', async () => {
+    const cb = localCbs([]);
+    const run = vi.fn().mockResolvedValue('ok');
+    mockStreamText.mockImplementation(({ tools }) => ({
+      fullStream: (async function* () {
+        for (let i = 0; i < 4; i++) await tools.run_command.execute({ command: `echo ${i}` });
+        await tools.run_local_command.execute({ command: 'echo five' });
+        await tools.run_command.execute({ command: 'echo six' });
+      })(),
+    }));
+    await runAgent({ ...localCtx(tmpWorkspace), run, localOnly: false, runtimeConfig: { maxCommands: 5 } } as any,
+      cb, [{ role: 'user', content: '检查命令' }]);
+    expect(run).toHaveBeenCalledTimes(4);
+    expect(cb.onDone).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('5-command safety budget'));
+  });
+
+  it('ignores a late authorization and queued execution after cancellation', async () => {
+    const ctl = new AbortController();
+    let approve!: (approved: boolean) => void;
+    const confirm = vi.fn(() => new Promise<boolean>(resolve => { approve = resolve; }));
+    const cb = { ...localCbs([]), sig: () => ctl.signal };
+    let invoked!: Promise<string[]>;
+    mockStreamText.mockImplementation(({ tools }) => ({
+      fullStream: (async function* () {
+        invoked = Promise.all([
+          tools.write_local_file.execute({ path: 'late.txt', content: 'late' }),
+          tools.run_local_command.execute({ command: 'echo late' }),
+        ]);
+        await invoked;
+      })(),
+    }));
+    const turn = runAgent({ ...localCtx(tmpWorkspace, confirm), runtimeConfig: { confirmationPolicy: 'every_command' } } as any,
+      cb, [{ role: 'user', content: '测试确认' }]);
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledOnce());
+    ctl.abort();
+    await turn;
+    approve(true);
+    expect(await invoked).toEqual([expect.stringContaining('stopped'), expect.stringContaining('stopped')]);
+    expect(fs.existsSync(path.join(tmpWorkspace, 'late.txt'))).toBe(false);
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(cb.onDone).toHaveBeenCalledExactlyOnceWith('__CANCELLED__');
+  });
+
+  it('keeps a second workspace usable when the first drive disappears without silently changing the default', async () => {
+    const missing = path.join(tmpWorkspace, 'missing');
+    const cb = localCbs([]);
+    const outputs: string[] = [];
+    fs.writeFileSync(path.join(tmpWorkspace, 'example.txt'), 'available');
+    mockStreamText.mockImplementation(({ tools }) => ({
+      fullStream: (async function* () {
+        outputs.push(await tools.read_local_file.execute({ path: 'example.txt' }));
+        outputs.push(await tools.read_local_file.execute({ workspace: tmpWorkspace, path: 'example.txt' }));
+        yield { type: 'text-delta', text: '已读取第二个目录' };
+      })(),
+    }));
+    await runAgent({ ...localCtx(missing), workspaces: [missing, tmpWorkspace] } as any, cb, [{ role: 'user', content: '读取文件' }]);
+    expect(cb.onErr).not.toHaveBeenCalled();
+    expect(outputs[0]).toContain('工作区不存在');
+    expect(outputs[1]).toContain('available');
+  });
+
+  it('keeps scoped writes from overwriting an ordinary file even when the model requests overwrite', async () => {
+    const cb = localCbs([]);
+    fs.writeFileSync(path.join(tmpWorkspace, 'keep.txt'), 'original');
+    mockStreamText.mockImplementation(({ tools }) => ({
+      fullStream: (async function* () {
+        for (const file of ['keep.txt', '.agent-tmp/run.txt', '.agent-tmp/run.txt']) {
+          await tools.write_local_file.execute({ path: file, content: 'replacement', overwrite: true });
+        }
+        yield { type: 'text-delta', text: '检查完成' };
+      })(),
+    }));
+    await runAgent(localCtx(tmpWorkspace) as any, cb, [{ role: 'user', content: '测试临时文件' }]);
+    expect(cb.onErr).not.toHaveBeenCalled();
+    expect(fs.readFileSync(path.join(tmpWorkspace, 'keep.txt'), 'utf8')).toBe('original');
+    expect(fs.readFileSync(path.join(tmpWorkspace, '.agent-tmp/run.txt'), 'utf8')).toBe('replacement');
   });
 
   it('exposes the local workspace toolset instead of cluster tools and documents the constraints', async () => {
@@ -2353,6 +2540,41 @@ describe('plan review gate', () => {
     { title: '生成并提交 bsub 作业', verification: '调度器返回 Job ID' },
     { title: '核实输出文件', verification: '结果文件存在且非空' },
   ];
+
+  it('treats clarification of a pending plan as a single read-only turn', async () => {
+    const review = vi.fn();
+    const calls: string[] = [];
+    const collected = { plans: [] as any[], dones: [] as string[], toolResults: [] as string[] };
+    mockStreamText.mockImplementation(({ tools }) => ({
+      fullStream: (async function* () {
+        calls.push(await tools.cluster_fs.execute({ action: 'write', path: '/home/u/file', content: 'x' }));
+        expect(tools.call_mcp_tool).toBeUndefined();
+        yield { type: 'text-delta', text: '可先查看已有结果。' };
+      })(),
+    }));
+    await runAgent({ ...reviewCtx(review), home: '/home/u',
+      resumePlan: { goal: '执行旧计划', reviewStatus: 'pending', steps: [{ ...twoRiskySteps[0], id: '1', status: 'pending' }] } } as any,
+      reviewCbs(collected), [{ role: 'user', content: '有哪些修复方案？' }]);
+    expect(mockStreamText).toHaveBeenCalledTimes(1);
+    expect(review).not.toHaveBeenCalled();
+    expect(calls).toEqual([expect.stringContaining('Read-only')]);
+    expect(collected.plans).toEqual([]);
+    expect(collected.dones).toEqual(['可先查看已有结果。']);
+  });
+
+  it('discards an expired plan before building the next task prompt', async () => {
+    const review = vi.fn();
+    const collected = { plans: [] as any[], dones: [] as string[], toolResults: [] as string[] };
+    mockStreamText.mockImplementation(() => ({
+      fullStream: (async function* () { yield { type: 'text-delta', text: '新的任务' }; })(),
+    }));
+    await runAgent({ ...reviewCtx(review),
+      resumePlan: { goal: '继续运行旧任务', reviewStatus: 'expired', steps: [{ ...twoRiskySteps[0], id: '1', status: 'pending' }] } } as any,
+      reviewCbs(collected), [{ role: 'user', content: '换个任务，解释当前版本号' }]);
+    expect(review).not.toHaveBeenCalled();
+    expect(collected.plans.at(-1).status).toBe('cancelled');
+    expect(mockStreamText.mock.calls[0][0].system).not.toContain('继续运行旧任务');
+  });
 
   it('gates local execution before and during review and uses the final edited brief', async () => {
     const steps = [{ title: '统计行数', verification: '核对汇总表行数' }];
@@ -2682,6 +2904,10 @@ describe('waiting-plan turn end (v0.5.22)', () => {
     mockStreamText.mockImplementation((options: any) => ({
       fullStream: (async function* () {
         const tools = options.tools;
+        if (!tools.set_plan) {
+          yield { type: 'text-delta', text: '全部完成。' };
+          return;
+        }
         if (!options.messages.some((m: any) => typeof m.content === 'string' && m.content.includes('服务端计划推进校验'))) {
           await tools.set_plan.execute({ goal: '两件小事', steps: [
             { title: '读个文件', verification: '看到内容' },
@@ -2715,5 +2941,139 @@ describe('waiting-plan turn end (v0.5.22)', () => {
     expect(mockStreamText.mock.calls.length).toBeGreaterThanOrEqual(2);
     expect(mockStreamText.mock.calls[1][0].messages.at(-1).content).toContain('服务端计划推进校验');
     expect(dones.at(-1)).toContain('全部完成');
+  });
+});
+
+describe('native agent reasoning & multi-step output separation', () => {
+  it('recognizes deepseek-flash as a reasoning model (omits temperature, uses 16384 maxOutputTokens)', async () => {
+    expect(isReasoningCapableModel('deepseek', 'deepseek-flash')).toBe(true);
+    expect(isReasoningCapableModel('deepseek', 'deepseek-chat')).toBe(false);
+
+    mockStreamText.mockImplementation((options: any) => ({
+      fullStream: (async function* () {
+        expect(options.temperature).toBeUndefined();
+        expect(options.maxOutputTokens).toBe(16384);
+        yield { type: 'reasoning-start', id: 'r1' };
+        yield { type: 'reasoning-delta', text: '第一步思考' };
+        yield { type: 'reasoning-end', id: 'r1' };
+        yield { type: 'text-delta', text: '我先查一下调度器和产出目录的真实状态，再告诉你。' };
+        yield { type: 'tool-call', toolName: 'run_command' };
+        yield { type: 'finish-step' };
+        yield { type: 'start-step' };
+        yield { type: 'reasoning-start', id: 'r2' };
+        yield { type: 'reasoning-delta', text: '第二步分析结果' };
+        yield { type: 'reasoning-end', id: 'r2' };
+        yield { type: 'text-delta', text: '## 现状结论\n\n核实完毕，无在跑作业。' };
+        yield { type: 'finish-step' };
+      })(),
+    }));
+
+    const streamedText: string[] = [];
+    const reasonEvents: Array<{ text: string; step?: number }> = [];
+    const dones: string[] = [];
+
+    await runAgent(
+      {
+        sid: 'session-flash-test',
+        run: vi.fn().mockResolvedValue(''),
+        profile: { provider: 'deepseek', model: 'deepseek-flash', apiKey: 'test-key' },
+      },
+      {
+        onText: t => streamedText.push(t),
+        onReason: (t, step) => reasonEvents.push({ text: t, step }),
+        onToolCall: vi.fn(),
+        onToolResult: vi.fn(),
+        onStep: vi.fn(),
+        onAsk: vi.fn(),
+        onErr: vi.fn(),
+        onDone: text => dones.push(text),
+        sig: () => undefined,
+      },
+      [{ role: 'user', content: '查一下作业状态' }],
+    );
+
+    // 1. Live streamed text inserts paragraph break before `## 现状结论`
+    expect(streamedText.join('')).toContain('再告诉你。\n\n## 现状结论');
+    // 2. Multi-step reasoning carries distinct step indices (1 and 2)
+    expect(reasonEvents).toEqual([
+      { text: '第一步思考', step: 1 },
+      { text: '第二步分析结果', step: 2 },
+    ]);
+    // 3. Authoritative done text strips pure pre-tool transitional chatter so answer leads with `## 现状结论`
+    expect(dones).toHaveLength(1);
+    expect(dones[0]).toBe('## 现状结论\n\n核实完毕，无在跑作业。');
+  });
+
+  it('assembleFinalAgentAnswer preserves substantive findings across steps while stripping pure transitions', () => {
+    expect(isPureTransitionalNarration('我先查一下调度器和产出目录的真实状态，再告诉你。')).toBe(true);
+    expect(isPureTransitionalNarration('找到问题根因：作业 76994609 被队列 smp2 拒绝。')).toBe(false);
+
+    const assembled = assembleFinalAgentAnswer([
+      { text: '调度器已经查清：**没有任何作业在运行**。', hadToolCall: true },
+      { text: '我先看脚本和队列，再改用可用队列重新提交。', hadToolCall: true },
+      { text: '找到问题根因：队列 smp2 不可用。', hadToolCall: true },
+      { text: '作业 76994609 已提交至 high 队列。', hadToolCall: false },
+    ], '');
+    expect(assembled).toBe(
+      '调度器已经查清：**没有任何作业在运行**。\n\n找到问题根因：队列 smp2 不可用。\n\n作业 76994609 已提交至 high 队列。',
+    );
+  });
+
+  it('detects and retries when the model fabricates a plain-text [本轮工具执行记录] transcript with zero real tool calls', async () => {
+    expect(looksLikeFabricatedToolTranscript('[本轮工具执行记录]\n[AI 执行命令] ls -lh\n[命令输出]\nok')).toBe(true);
+    expect(looksLikeFabricatedToolTranscript('## 目录占用\n\n总计 2.9 GB。')).toBe(false);
+
+    let attempt = 0;
+    mockStreamText.mockImplementation((opts: any) => {
+      attempt += 1;
+      if (attempt === 1) {
+        return {
+          fullStream: (async function* () {
+            yield { type: 'start-step' };
+            yield { type: 'text-delta', text: '[本轮工具执行记录]\n[AI 执行命令] find . -size +1M\n[命令输出]\nfake 1.7 GB' };
+            yield { type: 'finish-step' };
+          })(),
+        };
+      }
+      return {
+        fullStream: (async function* () {
+          yield { type: 'start-step' };
+          const toolOut = await opts.tools.run_command.execute({ command: 'du -sh *' });
+          yield { type: 'tool-call', toolName: 'run_command', input: { command: 'du -sh *' } };
+          yield { type: 'text-delta', text: `## 真实核实结论\n\n已实际检查：${String(toolOut).trim()}` };
+          yield { type: 'finish-step' };
+        })(),
+      };
+    });
+
+    const dones: string[] = [];
+    const run = vi.fn().mockResolvedValue('2.9G\tresults');
+    await runAgent(
+      {
+        sid: 'session-hallucination-guard',
+        run,
+        profile: { provider: 'deepseek', model: 'deepseek-flash', apiKey: 'test-key' },
+        runtimeConfig: { answerPolish: 'off' },
+      },
+      {
+        onText: vi.fn(),
+        onReason: vi.fn(),
+        onToolCall: vi.fn(),
+        onToolResult: vi.fn(),
+        onStep: vi.fn(),
+        onAsk: vi.fn(),
+        onErr: vi.fn(),
+        onDone: text => dones.push(text),
+        sig: () => undefined,
+      },
+      [{ role: 'user', content: '看一下有什么大文件可以迁移的' }],
+    );
+
+    expect(attempt).toBe(2);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(dones).toHaveLength(1);
+    expect(dones[0]).toContain('真实核实结论');
+    expect(dones[0]).toContain('2.9G');
+    expect(dones[0]).not.toContain('[本轮工具执行记录]');
   });
 });

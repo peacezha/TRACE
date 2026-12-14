@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { selectDshEngine } from './engineRouter';
+import { selectAgentEngine, selectDshEngine } from './engineRouter';
 
 describe('selectDshEngine', () => {
   it('routes plain agent mode with a supported provider to the native engine by default', () => {
@@ -43,6 +43,13 @@ describe('selectDshEngine', () => {
       .toEqual({ engine: 'legacy', reason: 'user selected native' });
     expect(selectDshEngine({ requestedEngine: 'dsh', mode: 'agent', hasWorkflowRunContext: false, provider: 'deepseek' }))
       .toEqual({ engine: 'dsh', reason: 'user selected dsh' });
+    expect(selectDshEngine({ requestedEngine: 'dsh', needsStructuredPlan: true, mode: 'agent', hasWorkflowRunContext: false, provider: 'deepseek' }))
+      .toEqual({ engine: 'legacy', reason: 'structured plan review' });
+  });
+
+  it('still routes auto/env large structured plans to native when user did not explicitly select dsh', () => {
+    expect(selectDshEngine({ envEngine: 'dsh', needsStructuredPlan: true, mode: 'agent', hasWorkflowRunContext: false, provider: 'deepseek' }))
+      .toEqual({ engine: 'legacy', reason: 'structured plan review' });
   });
 
   it('keeps structured workflows on the native engine even when dsh is selected', () => {
@@ -53,5 +60,25 @@ describe('selectDshEngine', () => {
   it('applies env=legacy before the other constraints', () => {
     expect(selectDshEngine({ envEngine: 'legacy', mode: 'chat', hasWorkflowRunContext: true, provider: 'gemini' }))
       .toEqual({ engine: 'legacy', reason: 'env override' });
+  });
+});
+
+describe('turn capability routing', () => {
+  const base = {
+    mode: 'agent', hasWorkflowRunContext: false, provider: 'deepseek',
+    connected: true, nativeOnly: false,
+  };
+  it.each(['dsh', 'langgraph'])('keeps active reviews and multi-stage work on native for %s', requestedEngine => {
+    const choose = (opts = {}) => selectAgentEngine({ ...base, requestedEngine, ...opts }).engine;
+    expect(choose()).toBe(requestedEngine);
+    expect(choose({ connected: false })).toBe('native');
+    expect(choose({ needsStructuredPlan: true })).toBe('native');
+    expect(choose({ resumePlan: { steps: [{ status: 'waiting' }] } })).toBe('native');
+    expect(choose({ resumePlan: { steps: [{ status: 'done' }] } })).toBe(requestedEngine);
+    expect(choose({ planReview: 'always' })).toBe('native');
+    expect(choose({ nativeOnly: true })).toBe('native');
+  });
+  it('honors explicit LangGraph before an environment preference for DSH', () => {
+    expect(selectAgentEngine({ ...base, envEngine: 'dsh', requestedEngine: 'langgraph' }).engine).toBe('langgraph');
   });
 });

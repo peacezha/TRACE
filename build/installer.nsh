@@ -1,8 +1,57 @@
 ; 某些 Windows 环境的 32 位 PowerShell/.NET CLR 会在 Get-CimInstance
 ; 编译阶段触发 0xc0000005。安装、升级和卸载均使用 nsProcess 原生插件
 ; 检测 TRACE，避免启动 PowerShell。
+; 安装向导可选界面语言：English（默认）+ 简体中文。
+; 本文件在 electron-builder 主脚本里被 include 的位置可能早于 MUI 初始化，
+; 因此显式引入 MUI2（其 include guard 保证重复包含无副作用）。
+!include "MUI2.nsh"
 !include "StrFunc.nsh"
 !include "nsProcess.nsh"
+!include "nsDialogs.nsh"
+
+!define TRACE_IN_PLACE_UPGRADE
+!macro customHeader
+  LangString traceExtractionFailed ${LANG_ENGLISH} "Could not extract TRACE installation files. Download the installer again and check free space on the installation and Windows temporary drives."
+  LangString traceExtractionFailed ${LANG_SIMPCHINESE} "无法解压 TRACE 安装文件。请重新获取安装包，并检查安装盘和 Windows 临时目录所在磁盘的剩余空间。"
+  LangString traceInstallWriteFailed ${LANG_ENGLISH} "Could not write TRACE files to the installation folder. Check write permissions, free space, and whether another process has locked the files."
+  LangString traceInstallWriteFailed ${LANG_SIMPCHINESE} "无法将 TRACE 文件写入以下安装目录。请检查写入权限、磁盘剩余空间，或是否有其他程序占用安装文件。"
+!macroend
+
+Var TRACE_LANG_DIALOG
+Var TRACE_LANG_COMBO
+
+; 安装语言选择页（nsDialogs 自绘，避开 MUI_LANGDLL_DISPLAY 的注册顺序限制）。
+; 下拉框两项：English（默认，索引 0）/ 简体中文（索引 1）。
+Function traceLanguagePage
+  ; 提权内层再次进入时，外层已写入过选择文件：直接跳过，避免安装向导跑两遍
+  IfFileExists "$TEMP\trace-locale-choice.txt" 0 +2
+    Return
+  !insertmacro MUI_HEADER_TEXT "Choose installation language / 选择安装语言" "Select the language used by TRACE after installation."
+  nsDialogs::Create 1018
+  Pop $TRACE_LANG_DIALOG
+  ${If} $TRACE_LANG_DIALOG == error
+    Abort
+  ${EndIf}
+  ${NSD_CreateLabel} 0 0 100% 24u "Interface language / 界面语言："
+  Pop $R7
+  ${NSD_CreateComboBox} 0 28u 100% 26u ""
+  Pop $TRACE_LANG_COMBO
+  ${NSD_CB_AddString} $TRACE_LANG_COMBO "English (default)"
+  ${NSD_CB_AddString} $TRACE_LANG_COMBO "简体中文"
+  ; 用 NSD 自带的 SelectString 按文本选中默认项（比 SendMessage 更稳）
+  ${NSD_CB_SelectString} $TRACE_LANG_COMBO "English (default)"
+  nsDialogs::Show
+FunctionEnd
+
+Function traceLanguagePageLeave
+  ; 把选择（0/1）写入临时文件，供提权内层的 customInstall 读取（内层是新进程，变量不共享）
+  SendMessage $TRACE_LANG_COMBO 0x0147 0 0 $R6  ; CB_GETCURSEL
+  FileOpen $R0 "$TEMP\trace-locale-choice.txt" w
+  FileWrite $R0 "$R6"
+  FileClose $R0
+FunctionEnd
+
+Page custom traceLanguagePage traceLanguagePageLeave
 !ifdef BUILD_UNINSTALLER
   ${UnStrRep}
 !else
@@ -38,23 +87,6 @@
   !insertmacro traceStopBundledProcessesAt $INSTDIR target
 !macroend
 
-!macro traceDisableUpgradeUninstaller ROOT_KEY REGISTRY_KEY
-  ; electron-builder 的 --updated 旧卸载器会把整个安装目录原子 Rename 到
-  ; $PLUGINSDIR。安装目录与系统临时目录跨盘时该操作必然返回 2；进程刚退出、
-  ; 安全软件仍短暂持有文件时也会失败。升级不再调用任意旧版本卸载器：先由
-  ; 本安装器精确释放 TRACE 自有进程，再覆盖应用文件。用户显式卸载不受影响。
-  ClearErrors
-  ReadRegStr $R8 ${ROOT_KEY} "${REGISTRY_KEY}" "UninstallString"
-  ${If} $R8 != ""
-    DeleteRegValue ${ROOT_KEY} "${REGISTRY_KEY}" "UninstallString"
-    DeleteRegValue ${ROOT_KEY} "${REGISTRY_KEY}" "QuietUninstallString"
-  ${EndIf}
-  ClearErrors
-!macroend
-
-; “所有用户安装”的旧卸载记录在管理员区域。electron-builder 的提权后
-; 安装阶段不会再次执行 customCheckAppRunning，因此要在内层初始化时移除
-; 旧卸载入口，避免升级流程启动旧版卸载器中的 PowerShell。
 !macro customInit
   !ifndef BUILD_UNINSTALLER
     ; Preserve the upgrade GUID, but do not keep the legacy folder as the new
@@ -68,22 +100,33 @@
       StrCpy $INSTDIR "$R8\TRACE Competition"
     ${EndIf}
     ${If} ${UAC_IsInnerInstance}
-      !insertmacro traceDisableUpgradeUninstaller HKEY_LOCAL_MACHINE "${UNINSTALL_REGISTRY_KEY}"
-      !ifdef UNINSTALL_REGISTRY_KEY_2
-        !insertmacro traceDisableUpgradeUninstaller HKEY_LOCAL_MACHINE "${UNINSTALL_REGISTRY_KEY_2}"
-      !endif
+      !insertmacro customCheckAppRunning
     ${EndIf}
   !endif
 !macroend
 
 ; The selected wizard language seeds the first launch. Silent online updates
 ; preserve it; explicit in-app preferences live in userData and take priority.
-; v0.5.2 起不再弹语言选择框(提权会弹两遍),$LANGUAGE 直接取系统区域设置:
-; 中文区域(2052 简体/3076 繁中/4100 新加坡/5124 澳门/1028 繁中)给 zh-CN,其余 en-US。
+; v0.5.25 起安装向导第一页是自绘语言选择页（nsDialogs，默认 English），
+; 选择以 0/1 索引写入 $TEMP\trace-locale-choice.txt（0=English，1=简体中文）；
+; 本宏优先读它，读不到时回退系统区域设置。
 !macro customInstall
   ${IfNot} ${Silent}
+    ; 读取向导选择（若存在），用完即删，避免影响下次安装
+    StrCpy $R6 ""
+    ClearErrors
+    FileOpen $R1 "$TEMP\trace-locale-choice.txt" r
+    IfErrors trace_locale_read_done
+    FileRead $R1 $R6
+    FileClose $R1
+    Delete "$TEMP\trace-locale-choice.txt"
+    trace_locale_read_done:
     FileOpen $R0 "$INSTDIR\trace-install-locale.json" w
-    ${If} $LANGUAGE == 2052
+    ${If} $R6 == "1"
+      FileWrite $R0 '{$\"locale$\":$\"zh-CN$\"}'
+    ${ElseIf} $R6 == "0"
+      FileWrite $R0 '{$\"locale$\":$\"en-US$\"}'
+    ${ElseIf} $LANGUAGE == 2052
     ${OrIf} $LANGUAGE == 3076
     ${OrIf} $LANGUAGE == 4100
     ${OrIf} $LANGUAGE == 5124
@@ -96,114 +139,55 @@
   ${EndIf}
 !macroend
 
-; A rebranded installer must also close the old executable before updating app.asar.
-!macro traceStopLegacyApplication LEGACY_EXE LABEL_SUFFIX
-  StrCpy $R1 0
-  trace_legacy_check_${LABEL_SUFFIX}:
-    ${nsProcess::FindProcess} "${LEGACY_EXE}" $R0
-    ${If} $R0 != 0
-      Goto trace_legacy_closed_${LABEL_SUFFIX}
-    ${EndIf}
-    DetailPrint "Closing the previous application version before installing TRACE..."
-    ${nsProcess::CloseProcess} "${LEGACY_EXE}" $R0
+; tasklist can return exit code 0 even when the image is absent. Match the
+; first CSV field, which is invariant across Windows display languages.
+!macro traceProcessRunning EXE_NAME OUT_VAR
+  ${DisableX64FSRedirection}
+  nsExec::ExecToStack '"$SYSDIR\tasklist.exe" /FI "IMAGENAME eq ${EXE_NAME}" /FO CSV /NH'
+  ${EnableX64FSRedirection}
+  Pop $R2
+  Pop $R3
+  StrCpy ${OUT_VAR} 0
+  StrLen $R4 '$\"${EXE_NAME}$\",'
+  StrCpy $R3 $R3 $R4
+  StrCmp $R3 '$\"${EXE_NAME}$\",' 0 +2
+    StrCpy ${OUT_VAR} 1
+!macroend
+
+!macro traceStopApplication EXE_NAME LABEL_SUFFIX
+  trace_process_check_${LABEL_SUFFIX}:
+    !insertmacro traceProcessRunning "${EXE_NAME}" $R0
+    StrCmp $R0 0 trace_process_closed_${LABEL_SUFFIX}
+
+    DetailPrint "Closing ${EXE_NAME} before installation..."
+    ${nsProcess::CloseProcess} "${EXE_NAME}" $R0
     Sleep 1200
-    ${nsProcess::FindProcess} "${LEGACY_EXE}" $R0
-    ${If} $R0 == 0
-      ${nsProcess::KillProcess} "${LEGACY_EXE}" $R0
-      Sleep 800
+    !insertmacro traceProcessRunning "${EXE_NAME}" $R0
+    StrCmp $R0 0 trace_process_closed_${LABEL_SUFFIX}
+
+    nsExec::Exec '"$SYSDIR\taskkill.exe" /F /T /IM "${EXE_NAME}"'
+    Pop $R2
+    Sleep 1000
+    !insertmacro traceProcessRunning "${EXE_NAME}" $R0
+    StrCmp $R0 0 trace_process_closed_${LABEL_SUFFIX}
+
+    ${IfNot} ${Silent}
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(appCannotBeClosed)" /SD IDCANCEL IDRETRY trace_process_check_${LABEL_SUFFIX}
     ${EndIf}
-    ${nsProcess::FindProcess} "${LEGACY_EXE}" $R0
-    ${If} $R0 == 0
-      IntOp $R1 $R1 + 1
-      ${If} $R1 < 3
-        Goto trace_legacy_check_${LABEL_SUFFIX}
-      ${EndIf}
-      ; v0.5.2:nsProcess 三轮关不掉时,用 taskkill 强制终止整个进程树再查一次,
-      ; 尽量避免弹"程序占用"框打断安装(尤其 Electron 子进程无响应的场景)。
-      DetailPrint "Force closing leftover processes with taskkill..."
-      nsExec::Exec `"$SYSDIR\taskkill.exe" /F /T /IM "${LEGACY_EXE}"`
-      Pop $R0
-      Sleep 1000
-      ${nsProcess::FindProcess} "${LEGACY_EXE}" $R0
-      ${If} $R0 != 0
-        Goto trace_legacy_closed_${LABEL_SUFFIX}
-      ${EndIf}
-      ${If} ${Silent}
-        ${nsProcess::Unload}
-        Quit
-      ${EndIf}
-      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(appCannotBeClosed)" /SD IDCANCEL IDRETRY trace_legacy_check_${LABEL_SUFFIX}
-      ${nsProcess::Unload}
-      Quit
-    ${EndIf}
-  trace_legacy_closed_${LABEL_SUFFIX}:
+    ${nsProcess::Unload}
+    SetErrorLevel 1
+    Quit
+
+  trace_process_closed_${LABEL_SUFFIX}:
 !macroend
 
 !macro customCheckAppRunning
   !if "${APP_EXECUTABLE_FILENAME}" == "TRACE Competition.exe"
-    !insertmacro traceStopLegacyApplication "HPClaw Competition.exe" competition
+    !insertmacro traceStopApplication "HPClaw Competition.exe" legacy_competition
   !else
-    !insertmacro traceStopLegacyApplication "HPClaw.exe" standard
+    !insertmacro traceStopApplication "HPClaw.exe" legacy_standard
   !endif
-  ; TRACE may be running without a visible/login window because Electron keeps
-  ; the backend and renderer as TRACE.exe child processes. Use the native
-  ; process plugin instead of localized command output, close gracefully first,
-  ; then terminate exact-name leftovers so a hidden old version cannot block
-  ; the upgrade forever. The setup executable has a different name and is safe.
-  StrCpy $R1 0
-  trace_process_check:
-    ${nsProcess::FindProcess} "${APP_EXECUTABLE_FILENAME}" $R0
-    ${If} $R0 != 0
-      Goto trace_process_closed
-    ${EndIf}
-
-    DetailPrint "Closing background TRACE processes..."
-    ${nsProcess::CloseProcess} "${APP_EXECUTABLE_FILENAME}" $R0
-    Sleep 1200
-    ${nsProcess::FindProcess} "${APP_EXECUTABLE_FILENAME}" $R0
-    ${If} $R0 == 0
-      ${nsProcess::KillProcess} "${APP_EXECUTABLE_FILENAME}" $R0
-      Sleep 800
-    ${EndIf}
-
-    ${nsProcess::FindProcess} "${APP_EXECUTABLE_FILENAME}" $R0
-    ${If} $R0 == 0
-      IntOp $R1 $R1 + 1
-      ${If} $R1 < 3
-        Goto trace_process_check
-      ${EndIf}
-      ; v0.5.2:同上,三轮温和关闭失败后先 taskkill /F /T 整树强杀,再查一次。
-      DetailPrint "Force closing leftover TRACE processes with taskkill..."
-      nsExec::Exec `"$SYSDIR\taskkill.exe" /F /T /IM "${APP_EXECUTABLE_FILENAME}"`
-      Pop $R0
-      Sleep 1000
-      ${nsProcess::FindProcess} "${APP_EXECUTABLE_FILENAME}" $R0
-      ${If} $R0 != 0
-        Goto trace_process_closed
-      ${EndIf}
-      ${If} ${Silent}
-        ${nsProcess::Unload}
-        Quit
-      ${EndIf}
-      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(appCannotBeClosed)" /SD IDCANCEL IDRETRY trace_process_check
-      ${nsProcess::Unload}
-      Quit
-    ${EndIf}
-
-  trace_process_closed:
-    ${nsProcess::Unload}
-
-    !insertmacro traceStopAllBundledProcesses
-
-    ; 0.2.12 及更早版本可能有卸载/退出不完整或 CRC 半安装状态。升级到本版时
-    ; 保留安装目录，暂时移除旧卸载命令，让新文件直接覆盖；本次安装末尾
-    ; 会重新写入完整的新版卸载记录。
-    !ifndef BUILD_UNINSTALLER
-      !insertmacro traceDisableUpgradeUninstaller HKEY_CURRENT_USER "${UNINSTALL_REGISTRY_KEY}"
-      !insertmacro traceDisableUpgradeUninstaller HKEY_LOCAL_MACHINE "${UNINSTALL_REGISTRY_KEY}"
-      !ifdef UNINSTALL_REGISTRY_KEY_2
-        !insertmacro traceDisableUpgradeUninstaller HKEY_CURRENT_USER "${UNINSTALL_REGISTRY_KEY_2}"
-        !insertmacro traceDisableUpgradeUninstaller HKEY_LOCAL_MACHINE "${UNINSTALL_REGISTRY_KEY_2}"
-      !endif
-    !endif
+  !insertmacro traceStopApplication "${APP_EXECUTABLE_FILENAME}" current
+  ${nsProcess::Unload}
+  !insertmacro traceStopAllBundledProcesses
 !macroend

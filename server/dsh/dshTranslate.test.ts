@@ -172,6 +172,29 @@ describe('dshTranslate (sdk SessionEvent)', () => {
     }]);
   });
 
+  it.each(['zh-CN', 'en-US'] as const)('explains a Messages 404 without losing the request ID (%s)', locale => {
+    const send = vi.fn();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      createTranslator({ send, locale }).translateEvent(sdkEvent({
+        type: 'turn/end',
+        data: { reason: { kind: 'error', error: {
+          code: 'HTTP_404', message: 'Not Found (request_id: fixture-xyz) sk-1234567890abcdef',
+        } } },
+      }), createTranslateState('fixture'));
+      expect(send).toHaveBeenCalledTimes(1);
+      const event = send.mock.calls[0][0];
+      expect(event.type).toBe('error');
+      expect(event.error).toContain('HTTP_404');
+      expect(event.error).toContain('request_id: fixture-xyz');
+      expect(event.error).toContain('Anthropic Messages');
+      expect(event.error).toContain(locale === 'zh-CN' ? 'TRACE 原生智能体' : 'native TRACE agent');
+      expect(JSON.stringify([log.mock.calls, event])).not.toContain('sk-1234567890abcdef');
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it('turn/end error is also written to the server log for diagnosis', () => {
     // QUOTA(余额不足)等 dsh 侧错误此前只发前端、服务端无日志，排查无迹可查
     const { translator, state } = setup();
@@ -205,5 +228,66 @@ describe('dshTranslate (sdk SessionEvent)', () => {
     translator.translateEvent(sdkEvent({ type: 'turn/end', data: { turn: 1, reason: { kind: 'blocked' } } }), state);
     expect(sent[0].type).toBe('error');
     expect(sent[1].type).toBe('error');
+  });
+
+  it('translates DSH 0.3.0 compaction summary, retry, todo, goal and PTC subcall events', () => {
+    const { sent, translator, state } = setup();
+    translator.translateEvent(sdkEvent({
+      type: 'compaction/summary',
+      data: {
+        summary: [{ type: 'text', text: '已完成比对与质控摘要' }],
+        shadowedSeqs: [1, 2, 3, 4],
+        shadowedTokenCount: 12345,
+        model: 'deepseek-flash',
+      },
+    }), state);
+    translator.translateEvent(sdkEvent({
+      type: 'llm/retry',
+      data: { retry: 1, maxRetries: 5, delayMs: 2000, failure: { code: 'RATE_LIMIT' } },
+    }), state);
+    translator.translateEvent(sdkEvent({
+      type: 'todo/write',
+      data: { todos: [{ content: '检查 BAM 完整性', status: 'completed' }, { content: '生成峰值报告', status: 'in_progress' }] },
+    }), state);
+    translator.translateEvent(sdkEvent({
+      type: 'goal/change',
+      data: { operation: 'create', goal: { objective: '完成全套 ChIP-seq 质控', phase: 'active', roundsStarted: 1, maxGoalRounds: 10 } },
+    }), state);
+    translator.translateEvent(sdkEvent({
+      type: 'tool/ptc-dispatch',
+      data: { name: 'run_command', arguments: { command: 'bjobs' }, isError: false, content: [{ type: 'text', text: 'JOBID 123 RUN' }] },
+    }), state);
+
+    expect(state.lastCompactionSummary).toBe('已完成比对与质控摘要');
+    expect(sent).toContainEqual({
+      type: 'compacted',
+      count: 4,
+      tokens: 12345,
+      model: 'deepseek-flash',
+      summary: '已完成比对与质控摘要',
+    });
+    expect(sent).toContainEqual(expect.objectContaining({
+      type: 'status',
+      message: expect.stringContaining('第 1/5 次自动重试'),
+    }));
+    expect(sent).toContainEqual({
+      type: 'dsh_todo',
+      todos: [
+        { content: '检查 BAM 完整性', status: 'completed' },
+        { content: '生成峰值报告', status: 'in_progress' },
+      ],
+    });
+    expect(sent).toContainEqual(expect.objectContaining({
+      type: 'dsh_goal',
+      operation: 'create',
+      goal: expect.objectContaining({ objective: '完成全套 ChIP-seq 质控', phase: 'active' }),
+    }));
+    expect(sent).toContainEqual(expect.objectContaining({
+      type: 'ptc_subcall',
+      phase: 'end',
+      name: 'run_command',
+      result: 'JOBID 123 RUN',
+      failed: false,
+    }));
   });
 });

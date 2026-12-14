@@ -4,8 +4,10 @@ export function serializeAgentPlanCheckpoint(plan: unknown): string {
   return `${AGENT_PLAN_CHECKPOINT} ${JSON.stringify(plan)}`;
 }
 
-export function findLatestAgentPlanCheckpoint(messages: Array<{ content: string }>): unknown | null {
+export function findLatestAgentPlanCheckpoint(messages: Array<{ role?: string; content: string }>): unknown | null {
   for (let index = messages.length - 1; index >= 0; index--) {
+    const { role } = messages[index];
+    if (role !== undefined && role !== 'system') continue;
     const content = messages[index].content.trim();
     if (!/^\[(?:TRACE|HPCLAW)_AGENT_PLAN\] /.test(content)) continue;
     const raw = content.slice(content.indexOf(']') + 1).trim();

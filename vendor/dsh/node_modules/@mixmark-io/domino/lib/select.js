@@ -505,6 +505,9 @@ var operators = {
     return attr.indexOf(val) !== -1;
   },
   '~=': function(attr, val) {
+    // An empty token never matches and would prevent the search from advancing.
+    if (val === '') return false;
+
     var i
       , s
       , f
@@ -621,7 +624,14 @@ var combinators = {
  */
 
 var rules = {
-  escape: /\\(?:[^0-9A-Fa-f\r\n]|[0-9A-Fa-f]{1,6}[\r\n\t ]?)/g,
+  // A hexadecimal escape takes the longest run of hex digits it can, up to six.
+  // Spelling that as `[0-9A-Fa-f]{1,6}` also lets the engine hand digits back to
+  // the `[-_a-zA-Z0-9]` branch of `cssid`, so `\aaa` has three readings and an
+  // identifier built from n such runs has 3^n of them: a selector that ultimately
+  // fails to parse costs exponential time. Pinning the run to either "exactly six"
+  // or "fewer than six, and not followed by another hex digit" leaves a single
+  // reading without changing which escapes are accepted.
+  escape: /\\(?:[^0-9A-Fa-f\r\n]|(?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{1,5}(?![0-9A-Fa-f]))[\r\n\t ]?)/g,
   str_escape: /(escape)|\\(\n|\r\n?|\f)/g,
   nonascii: /[\u00A0-\uFFFF]/,
   cssid: /(?:(?!-?[0-9])(?:escape|nonascii|[-_a-zA-Z0-9])+)/,
@@ -631,7 +641,15 @@ var rules = {
   combinator: /^(?: +([^ \w*.#\\]) +|( )+|([^ \w*.#\\]))(?! *$)/,
   attr: /^\[(cssid)(?:([^\w]?=)(inside))?\]/,
   pseudo: /^(:cssid)(?:\((inside)\))?/,
-  inside: /(?:"(?:\\"|[^"])*"|'(?:\\'|[^'])*'|<[^"'>]*>|\\["'>]|[^"'>])*/,
+  // Every alternative below is disjoint on its first character, so a value has
+  // exactly one reading: `\` always starts an escape pair (the plain branch and
+  // the in-string branch both exclude it) and `<` always opens a nested group.
+  // Letting them overlap instead -- `\\["'>]` against `[^"'>]`, which also
+  // matches a lone `\` -- gives `\"` two readings and a value of n of them 2^n,
+  // the same exponential parse as `escape` above. The trailing `\\?` keeps a
+  // lone backslash before the closing delimiter acceptable, as browsers do,
+  // without putting that choice inside the loop.
+  inside: /(?:"(?:\\[\s\S]|[^\\"])*"|'(?:\\[\s\S]|[^\\'])*'|<[^"'>]*>|\\[\s\S]|[^\\"'<>])*\\?/,
   ident: /^(cssid)$/
 };
 
@@ -655,7 +673,10 @@ rules.str_escape = replace(rules.str_escape, 'escape', rules.escape);
  */
 
 var compile = function(sel_) {
-  var sel = sel_.replace(/^\s+|\s+$/g, '')
+  // `String.prototype.trim` removes exactly the code points `\s` matches, but scans
+  // instead of backtracking. `/^\s+|\s+$/g` makes `\s+$` retry from every position in
+  // an interior whitespace run, which is quadratic in the length of that run.
+  var sel = sel_.trim()
     , test
     , filter = []
     , buff = []
@@ -768,9 +789,16 @@ var tok = function(cap, qname) {
   // attr value
   if (cap[4]) {
     var value = cap[6];
-    var i = /["'\s]\s*I$/i.test(value);
+    // `["'\s]\s*I$` is equivalent to `["'\s]I$`: when `\s*` takes anything at all, the
+    // character before the `I` is itself whitespace and so satisfies `["'\s]` on its own.
+    // The shorter spelling cannot retry from every position of a long whitespace run.
+    var i = /["'\s]I$/i.test(value);
     if (i) {
-      value = value.replace(/\s*I$/i, '');
+      // Drop the `I` and the whitespace run immediately before it -- the same text
+      // `/\s*I$/` matched, found by scanning back rather than by backtracking.
+      var end = value.length - 1;
+      while (end > 0 && /\s/.test(value.charAt(end - 1))) { end--; }
+      value = value.slice(0, end);
     }
     return selectors.attr(decodeid(cap[4]), cap[5] || '-', unquote(value), i);
   }

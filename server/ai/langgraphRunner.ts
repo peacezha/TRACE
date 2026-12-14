@@ -106,8 +106,8 @@ export async function runLangGraphAgent(
   const config = normalizeAgentRuntimeConfig(ctx.runtimeConfig);
   const locale = ctx.locale === 'en-US' ? 'en-US' : 'zh-CN';
   const planState = new AgentPlanState();
-  if (ctx.resumePlan) {
-    planState.restore(ctx.resumePlan);
+  if (ctx.resumePlan && planState.restore(ctx.resumePlan) && planState.isComplete()) {
+    planState.reset();
   }
   const skillsDir = ctx.skillsDir || appPath('skills');
   const lsfSkillDir = ctx.lsfSkillDir || appPath('lsf_skills');
@@ -120,9 +120,12 @@ export async function runLangGraphAgent(
   let consecutiveFailures = 0;
   const externalSignal = cb.sig();
   const submittedJobIds: string[] = [];
+  let planCancelled = false;
+  const executionPaused = () => externalSignal?.aborted || planCancelled || planState.cancelled
+    || planState.reviewStatus === 'pending' || planState.reviewStatus === 'expired';
 
   const runCommand = lcTool(async ({ command }: { command: string }): Promise<string> => {
-    if (externalSignal?.aborted) return '已取消：用户停止了本轮任务。';
+    if (executionPaused()) return '任务已停止或仍在等待计划审批，未执行命令。';
     const risk = classifyCommandRisk(command);
     cb.onToolCall('run_command', { command, risk });
     // 机器级灾难命令（关机/写盘/批量杀进程等）在任何确认之前硬拒绝，与原生引擎一致。
@@ -156,11 +159,12 @@ export async function runLangGraphAgent(
         ? await ctx.confirmCommand(command, { risk, title: 'Agent 请求执行命令' })
         : false;
       if (!decision) {
-        const msg = 'Command rejected by user: ' + command;
+        const msg = 'Command not authorized or confirmation expired: ' + command;
         cb.onToolResult('run_command', msg);
         return msg;
       }
     }
+    if (executionPaused()) return '任务已暂停，未执行命令。';
     // 作业提交前检与去重守卫（与原生引擎对齐）
     let submissionClaim: JobSubmissionClaim | undefined;
     const isSubmit = isSubmissionCommand(command);
@@ -204,6 +208,10 @@ export async function runLangGraphAgent(
         return msg;
       }
       submissionClaim = decision.claim;
+    }
+    if (executionPaused() || commandCount >= config.maxCommands) {
+      if (submissionClaim) ctx.jobSubmissionGuard?.fail(submissionClaim);
+      return '任务已暂停或预算已用完，未执行命令。';
     }
     // 预算在执行前预留：失败同样消耗额度，避免"换着失败命令"绕过上限。
     commandCount += 1;
@@ -252,7 +260,6 @@ export async function runLangGraphAgent(
     schema: z.object({ command: z.string().describe('The shell command to execute') }),
   });
 
-  let planCancelled = false;
   const setPlan = lcTool(async ({ goal, steps }: { goal: string; steps: Array<{ title: string; verification: string }> }) => {
     cb.onToolCall('set_plan', { goal, steps });
     try {
@@ -263,7 +270,7 @@ export async function runLangGraphAgent(
         cb.onPlan?.(plan);
         const decision = await ctx.reviewPlan!(plan).catch(() => null);
         if (decision?.action === 'edit' && decision.steps) {
-          planState.replaceSteps(decision.steps);
+          planState.replaceSteps(decision.steps, Date.now(), decision.brief);
           plan = planState.markReview('edited');
           cb.onPlan?.(plan);
           const msg = `计划已创建并经用户修改后批准：${plan.goal}（${plan.steps.length} 步）。请按修改后的步骤执行：${JSON.stringify(plan.steps)}`;
@@ -410,17 +417,18 @@ export async function runLangGraphAgent(
       return hits.map(h => `- ${h.serverId}/${h.tool.name}: ${(h.tool.description || '').slice(0, 180)}`).join('\n');
     }), {
     name: 'search_mcp_tools',
-    description: 'Search tools across enabled MCP servers including askWheat (81 wheat genomics/breeding tools).',
+    description: 'Search tools across user-configured enabled MCP servers.',
     schema: z.object({ query: z.string().max(200).optional(), serverId: z.string().max(80).optional(), maxResults: z.number().int().min(1).max(30).optional() }),
   });
   const callMcpTool = lcTool(async ({ serverId, tool, arguments: args }: { serverId: string; tool: string; arguments?: Record<string, unknown> }) =>
     reportRead('call_mcp_tool', { serverId, tool, arguments: args }, async () => {
+      if (executionPaused()) return '任务已暂停，未调用外部工具。';
       const res = await invokeMcpTool(serverId, tool, args || {});
       if (!res.ok) return `MCP error (${res.serverId}/${res.tool}): ${res.error}`;
       return JSON.stringify({ serverId: res.serverId, tool: res.tool, data: res.parsed, text: res.parsed === undefined ? res.text : undefined }).slice(0, 4500);
     }), {
     name: 'call_mcp_tool',
-    description: 'Invoke an enabled MCP server tool (e.g. askwheat/wheat_gene_view).',
+    description: 'Invoke a tool on an enabled user-configured MCP server.',
     schema: z.object({ serverId: z.string().min(1), tool: z.string().min(1), arguments: z.record(z.string(), z.any()).optional() }),
   });
 
@@ -443,11 +451,15 @@ export async function runLangGraphAgent(
 
   const llm = modelFor(ctx.profile);
   const { extraSystem, chatMessages } = splitLcMessages(messages);
-  const schedulerSection = buildSchedulerPromptSection(ctx.scheduler);
+  const schedulerSection = buildSchedulerPromptSection(ctx.scheduler, locale, {
+    hasModule: ctx.moduleAvailable,
+    installers: ctx.installers,
+    jobConfig: ctx.clusterJobConfig,
+  });
   const combinedSystemPrompt = [
     buildSystemPrompt(locale),
     schedulerSection,
-    'Route first (TRACE Master Router): check matched saved workflows (get_workflow) FIRST before inventing pipeline steps, then call read_skill for matching installed skills, use search_mcp_tools/call_mcp_tool (e.g. askwheat) for wheat/crop genomics, and search_web_apis/call_web_api for bio databases. Cite returned URLs, open analysis/workflow/DB answers with a 1-line `> [!NOTE]` listing only the workflows/skills/databases truly consulted, and format answers cleanly with headings, bold metrics, tables, and callouts.',
+    'Route first (TRACE Master Router): check matched saved workflows (get_workflow) FIRST before inventing pipeline steps, then call read_skill for matching installed skills, use search_web_apis/call_web_api across TRACE Lab\'s 70+ species-organized bio databases (wheat/rice/maize/Arabidopsis/human/model animals/livestock/microbes), and use search_mcp_tools/call_mcp_tool only for user-configured custom MCP servers. Cite returned URLs, open analysis/workflow/DB answers with a 1-line `> [!NOTE]` listing only the workflows/skills/databases truly consulted, and format answers cleanly with headings, bold metrics, tables, and callouts.',
     SCIENTIFIC_PLOTTING_GUIDANCE,
     extraSystem,
   ].filter(Boolean).join('\n\n');

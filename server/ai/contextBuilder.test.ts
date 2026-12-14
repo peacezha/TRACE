@@ -62,6 +62,21 @@ async function restartBuilder() {
 }
 
 describe('buildSmartContext 自动压缩', () => {
+  it('重新压缩中间更正过的历史，即使首尾和总条数完全相同', async () => {
+    const { buildSmartContext } = await freshBuilder();
+    const calls: CompactionSummarizeRequest[] = [];
+    const messages = makeMessages(30);
+    const input = {
+      messages, mode: 'agent' as const, model: TEST_MODEL, skipSkills: true,
+      conversationId: 'middle-edit', compactSummarize: recordingSummarizer(calls),
+    };
+    await buildSmartContext(input);
+    messages[4] = { role: 'user', content: '4:' + '改'.repeat(2000) };
+    await buildSmartContext(input);
+    expect(calls).toHaveLength(2);
+    expect(calls[1].messages[4]).toEqual(messages[4]);
+  });
+
   it('历史未超 conversation 预算时不触发压缩', async () => {
     const { buildSmartContext } = await freshBuilder();
     const calls: CompactionSummarizeRequest[] = [];
@@ -284,5 +299,41 @@ describe('buildSmartContext 自动压缩', () => {
     expect(userMsg?.content).toBe('Check disk usage');
     expect(assistantMsg?.content).toContain('/data is 80% full.');
     expect(assistantMsg?.content).toContain('df -h');
+    expect(assistantMsg?.content.startsWith('/data is 80% full.')).toBe(true);
+    expect(assistantMsg?.content).not.toContain('[本轮工具执行记录]');
+    expect(assistantMsg?.content).not.toContain('[AI 执行命令]');
+  });
+
+  it('drops noisy plan/step markers, caps verbose traces, and sanitizes legacy hallucinated trace blocks', async () => {
+    const { buildSmartContext } = await freshBuilder();
+    const hugePlanJson = JSON.stringify({ goal: 'scan', steps: [{ id: '1', evidence: ['x'.repeat(4000)] }] });
+    const result = await buildSmartContext({
+      messages: [
+        { role: 'user', content: '盘点大文件' },
+        { role: 'system', content: '[Agent step 1]' },
+        { role: 'system', content: `[TRACE_AGENT_PLAN] ${hugePlanJson}` },
+        { role: 'system', content: '[计划进度] 1. scan → done' },
+        { role: 'system', content: '[AI 执行命令] du -sh *' },
+        { role: 'system', content: `[命令输出]\n${'line\n'.repeat(500)}` },
+        { role: 'assistant', content: '目录总占用 2.9 GB。' },
+        { role: 'user', content: '看下哪些可以迁移' },
+        { role: 'assistant', content: '[本轮工具执行记录]\n[AI 执行命令] find . -size +1M\n[命令输出]\nfake output' },
+        { role: 'user', content: '重新真实查一下' },
+      ],
+      mode: 'agent',
+      model: TEST_MODEL,
+      skipSkills: true,
+    });
+
+    const assistants = result.filter(m => m.role === 'assistant');
+    expect(assistants).toHaveLength(2);
+    expect(assistants[0].content).toContain('目录总占用 2.9 GB。');
+    expect(assistants[0].content).toContain('du -sh *');
+    expect(assistants[0].content).not.toContain('[TRACE_AGENT_PLAN]');
+    expect(assistants[0].content).not.toContain('[Agent step 1]');
+    expect(assistants[0].content.length).toBeLessThan(2000);
+    // Legacy hallucinated assistant message must not feed raw fake tool tags back to the model
+    expect(assistants[1].content).not.toContain('[本轮工具执行记录]');
+    expect(assistants[1].content).not.toContain('[AI 执行命令]');
   });
 });

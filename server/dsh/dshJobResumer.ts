@@ -6,6 +6,7 @@
 // 'rejected'（后台无人批准）；反问回 null（交还瀑布，工具以"无人应答"收尾，不留挂起）。
 
 import {
+  acquireSidecarLease,
   ensureSidecar as defaultEnsureSidecar,
   getSidecarClient,
   type EnsureSidecarOptions,
@@ -14,7 +15,7 @@ import {
 import type { DshSdkClient } from './dshSdkClient';
 import type { JobAgentBinding } from './jobAgentBindings';
 import { bindDshSession, registerDshInteractionHandler } from './bridgeState';
-import { normalizeDeepSeekBaseUrl, redactDshSensitiveText } from './dshConfigSafety';
+import { dshDeepSeekEnvironment, normalizeDeepSeekBaseUrl, redactDshSensitiveText } from './dshConfigSafety';
 import { createTranslateState, createTranslator } from './dshTranslate';
 import { extractSubmittedJobIds, isSubmissionCommand } from './jobAgentBindings';
 import { JobWakeQueue } from '../ai/jobWakeQueue';
@@ -44,6 +45,7 @@ export interface ResumeAgentDeps {
   dataRoot: string;
   pluginSourceDir: string;
   skillDirs: string[];
+  traceBaseUrl?: string;
   getBinding: (jobId: string, sshSessionId: string) => JobAgentBinding | undefined;
   markResumed: (jobId: string, sshSessionId: string) => void;
   exec: (sshSessionId: string, command: string, timeoutMs?: number) => Promise<string>;
@@ -72,12 +74,12 @@ function buildWakeText(binding: JobAgentBinding, jobId: string, status: string, 
     return `Job ${jobId} has finished. Final status: ${status}.`
       + (excerpt ? `\n\nOutput excerpt:\n${excerpt}` : '')
       + '\n\nPlease read the full output and continue the previous task; if the task is already complete, briefly summarize the results.'
-      + ' Continue all authorized steps without asking for routine permission to proceed. Register and monitor every new job. Do not resubmit active jobs. Pause only for missing essential inputs, failed QC, required approval or an explicit user stop; never invent scientific parameters or bypass approval.';
+      + ' Continue all authorized steps without asking for routine permission to proceed. Register and monitor every new job. Do not resubmit active jobs. After submitting a new job, verify submission once, report the Job ID, and end the turn immediately without sleep-polling loops. Pause only for missing essential inputs, failed QC, required approval or an explicit user stop; never invent scientific parameters or bypass approval.';
   }
   return `作业 ${jobId} 已结束，终态：${status}。`
     + (excerpt ? `\n\n输出摘要：\n${excerpt}` : '')
     + '\n\n请读取完整输出并继续之前的任务；如果任务已完成，请简要总结结果。'
-    + ' 请连续完成已授权的后续步骤，不要每步询问是否继续。新作业必须登记并交给监控，不重复提交存活作业。仅在缺少关键输入、QC 不合格、需要审批或用户明确停止时暂停；不得擅自猜测科学参数或绕过审批。';
+    + ' 请连续完成已授权的后续步骤，不要每步询问是否继续。新作业必须登记并交给监控，不重复提交存活作业；提交新作业拿到 Job ID 后核实一次即汇报并结束本轮，严禁使用 sleep 循环轮询等待作业结束。仅在缺少关键输入、QC 不合格、需要审批或用户明确停止时暂停；不得擅自猜测科学参数或绕过审批。';
 }
 
 function buildSysMessage(binding: JobAgentBinding, jobId: string, status: string): string {
@@ -193,8 +195,9 @@ async function runResume(evt: ResumeJobEvent, binding: JobAgentBinding, deps: Re
     ? await deps.exec(evt.sessionId, `bpeek ${jobId} | tail -60`, 20_000).catch(() => '')
     : '';
 
-  const extraEnv: Record<string, string | undefined> = {};
+  let extraEnv: Record<string, string> = {};
   if (binding.profile?.provider === 'deepseek') {
+    const endpoint = normalizeDeepSeekBaseUrl(binding.profile.baseUrl);
     // apiKey 不落盘（job-agent-bindings.json 只存 provider/model/baseUrl）；
     // 唤醒时从服务端共享配置（加密存储）读取。
     let apiKey = binding.profile.apiKey;
@@ -202,14 +205,23 @@ async function runResume(evt: ResumeJobEvent, binding: JobAgentBinding, deps: Re
       try {
         const { loadServerAiProfile } = await import('../ai/serverAiProfile');
         const saved = loadServerAiProfile();
-        if (saved?.provider === 'deepseek'
-            && normalizeDeepSeekBaseUrl(saved.baseUrl) === normalizeDeepSeekBaseUrl(binding.profile.baseUrl)) {
+        if (saved?.provider === 'deepseek' && normalizeDeepSeekBaseUrl(saved.baseUrl) === endpoint) {
           apiKey = saved.apiKey;
         }
-      } catch { /* 无可用 key 时交给 dsh 自身凭据 */ }
+      } catch { /* Only the official endpoint may use DSH's own credentials. */ }
     }
-    if (apiKey) extraEnv.DEEPSEEK_API_KEY = apiKey;
-    extraEnv.DEEPSEEK_BASE_URL = normalizeDeepSeekBaseUrl(binding.profile.baseUrl);
+    const env = dshDeepSeekEnvironment(endpoint, apiKey);
+    if (!env) {
+      console.warn('[dsh-resume] 作业 %s 的网关与当前凭据不匹配，已暂停自动续跑', evt.jobId);
+      await deps.notify?.(
+        binding.locale === 'en-US' ? 'DSH auto-resume paused' : 'DSH 自动续跑已暂停',
+        binding.locale === 'en-US'
+          ? `Check the AI gateway and credentials for job ${evt.jobId}.`
+          : `请核对作业 ${evt.jobId} 使用的 AI 网关地址和密钥。`,
+      );
+      return;
+    }
+    extraEnv = env;
   }
   const ensure = deps.ensureSidecar ?? defaultEnsureSidecar;
   const sidecar = await ensure({
@@ -218,6 +230,7 @@ async function runResume(evt: ResumeJobEvent, binding: JobAgentBinding, deps: Re
     extraEnv,
     provider: 'deepseek-official',
     model: binding.profile?.model || 'deepseek-v4-pro',
+    traceBaseUrl: deps.traceBaseUrl,
   });
   if (!sidecar.ok) {
     console.warn('[dsh-resume] sidecar 不可用，跳过作业 %s 唤醒: %s', evt.jobId, sidecar.reason || 'unknown');
@@ -229,6 +242,8 @@ async function runResume(evt: ResumeJobEvent, binding: JobAgentBinding, deps: Re
     console.warn('[dsh-resume] sidecar 客户端不可用，跳过作业 %s 唤醒', evt.jobId);
     return;
   }
+  const releaseLease = typeof acquireSidecarLease === 'function' ? acquireSidecarLease() : () => {};
+  try {
   // 冷恢复绑定会话；失败（不存在/不可读）则按原 id 继续（prompt 会惰性创建同名新会话）。
   try {
     await client.resume(binding.dshSessionId);
@@ -301,4 +316,7 @@ async function runResume(evt: ResumeJobEvent, binding: JobAgentBinding, deps: Re
     console.warn('[dsh-resume] 通知失败: %s', err instanceof Error ? err.message : String(err));
   }
   if (result.completed) deps.markResumed(evt.jobId, evt.sessionId);
+  } finally {
+    releaseLease();
+  }
 }

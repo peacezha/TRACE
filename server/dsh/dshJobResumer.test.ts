@@ -6,6 +6,10 @@ import {
 } from './dshJobResumer';
 import type { JobAgentBinding } from './jobAgentBindings';
 import type { EnsureSidecarResult } from './dshSidecar';
+import { loadServerAiProfile } from '../ai/serverAiProfile';
+
+// A persisted binding deliberately omits the API key. Never consult the desktop profile in tests.
+vi.mock('../ai/serverAiProfile', () => ({ loadServerAiProfile: vi.fn() }));
 
 function makeBinding(overrides: Partial<JobAgentBinding> = {}): JobAgentBinding {
   return {
@@ -66,6 +70,7 @@ function makeDeps(overrides: Partial<ResumeAgentDeps> = {}): ResumeAgentDeps & {
 
 afterEach(() => {
   delete process.env.TRACE_JOB_RESUME;
+  vi.mocked(loadServerAiProfile).mockReset();
   vi.useRealTimers();
 });
 
@@ -144,13 +149,6 @@ describe('maybeResumeAgent (sdk channel)', () => {
     await vi.waitFor(() => expect(deps.client.prompt).toHaveBeenCalled());
 
     expect(deps.exec).toHaveBeenCalledWith('ssh-1', 'bpeek 424242 | tail -60', 20_000);
-    expect(deps.ensureSidecar).toHaveBeenCalledWith(expect.objectContaining({
-      pluginSourceDir: '/plugin',
-      skillDirs: ['/skills'],
-      provider: 'deepseek-official',
-      model: 'deepseek-chat',
-      extraEnv: { DEEPSEEK_API_KEY: 'sk-test', DEEPSEEK_BASE_URL: 'https://api.deepseek.com' },
-    }));
     expect(deps.client.resume).toHaveBeenCalledWith('dsh-sess-1');
     expect(deps.client.setWorkingDirectory).toHaveBeenCalledWith('dsh-sess-1', '/data/work');
     const promptText = deps.client.prompt.mock.calls[0][0].text as string;
@@ -166,6 +164,13 @@ describe('maybeResumeAgent (sdk channel)', () => {
     deps.client.emit('dsh-sess-1', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
     await running;
 
+    expect(deps.ensureSidecar).toHaveBeenCalledWith(expect.objectContaining({
+      pluginSourceDir: '/plugin',
+      skillDirs: ['/skills'],
+      provider: 'deepseek-official',
+      model: 'deepseek-chat',
+      extraEnv: { DEEPSEEK_API_KEY: 'sk-test', DEEPSEEK_BASE_URL: 'https://api.deepseek.com/anthropic' },
+    }));
     expect(deps.appendConversation).toHaveBeenCalledWith('conv-1', [
       { role: 'user', content: '【系统】作业 424242 已结束（DONE），已自动继续处理。' },
       { role: 'assistant', content: '表达量正常。' },
@@ -179,6 +184,78 @@ describe('maybeResumeAgent (sdk channel)', () => {
     expect(deps.notify).toHaveBeenCalledWith('作业完成，AI 已继续处理', '表达量正常。');
     expect(deps.markResumed).toHaveBeenCalledWith('424242', 'ssh-1');
     expect(deps.client.subCount()).toBe(0);
+  });
+
+  it.each([
+    [undefined, 'https://api.deepseek.com/v1', 'https://api.deepseek.com/anthropic'],
+    ['https://api.deepseek.com/v1/', undefined, 'https://api.deepseek.com/anthropic'],
+    ['https://api.deepseek.com', 'https://api.deepseek.com/anthropic', 'https://api.deepseek.com/anthropic'],
+    ['https://proxy.example/tenant-a/v1', 'https://proxy.example/tenant-a/v1/', 'https://proxy.example/tenant-a/v1'],
+  ])('recovers the saved key for an equivalent bound Messages endpoint %s', async (baseUrl, savedUrl, expected) => {
+    const profile = { provider: 'deepseek', model: 'deepseek-v4-pro', baseUrl };
+    const savedKey = 'fake-saved-key';
+    vi.mocked(loadServerAiProfile).mockReturnValue({
+      provider: 'deepseek', model: profile.model, baseUrl: savedUrl, apiKey: savedKey,
+    });
+    const deps = makeDeps({ getBinding: () => makeBinding({ profile }) });
+    const running = maybeResumeAgent({ sessionId: 'ssh-1', jobId: '424242', status: 'DONE' }, deps);
+    await vi.waitFor(() => expect(deps.client.prompt).toHaveBeenCalledTimes(1));
+    deps.client.emit('dsh-sess-1', { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'ok' }] } } });
+    deps.client.emit('dsh-sess-1', { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+    await running;
+    expect(deps.ensureSidecar).toHaveBeenCalledTimes(1);
+    expect(deps.ensureSidecar).toHaveBeenCalledWith(expect.objectContaining({
+      provider: 'deepseek-official', model: profile.model,
+      extraEnv: { DEEPSEEK_API_KEY: savedKey, DEEPSEEK_BASE_URL: expected },
+    }));
+    expect(profile).not.toHaveProperty('apiKey');
+    expect(deps.client.prompt.mock.calls[0][0].text).not.toContain(savedKey);
+    expect(deps.markResumed).toHaveBeenCalledWith('424242', 'ssh-1');
+  });
+
+  it.each([
+    ['https://proxy.example/tenant-a/v1', 'deepseek', undefined],
+    ['https://proxy.example/tenant-a/v1', 'deepseek', 'https://proxy.example/tenant-b/v1'],
+    ['https://proxy.example/tenant-a/v1', 'deepseek', 'https://other.example/tenant-a/v1'],
+    ['https://proxy.example/tenant-a/v1', 'custom-openai', 'https://proxy.example/tenant-a/v1'],
+    ['https://api.deepseek.com.proxy.example/v1', 'deepseek', 'https://api.deepseek.com/v1'],
+  ] as const)('never starts a custom gateway %s with credentials for %s at %s', async (baseUrl, provider, savedUrl) => {
+    const profile = { provider: 'deepseek', model: 'deepseek-flash', baseUrl };
+    vi.mocked(loadServerAiProfile).mockReturnValue({
+      provider, baseUrl: savedUrl, model: profile.model, apiKey: 'wrong-saved-key',
+    });
+    const deps = makeDeps({ getBinding: () => makeBinding({ profile }) });
+    // Fail fast even if a future regression starts the sidecar.
+    vi.mocked(deps.ensureSidecar!).mockResolvedValue({ ok: false, reason: 'unexpected start' });
+    await maybeResumeAgent({ sessionId: 'ssh-1', jobId: '424242', status: 'DONE' }, deps);
+    expect(loadServerAiProfile).toHaveBeenCalled();
+    expect(deps.ensureSidecar).not.toHaveBeenCalled();
+    expect(deps.client.prompt).not.toHaveBeenCalled();
+    expect(deps.markResumed).not.toHaveBeenCalled();
+    expect(deps.notify).toHaveBeenCalledWith(expect.stringContaining('暂停'), expect.stringContaining('424242'));
+    expect(JSON.stringify(vi.mocked(deps.notify!).mock.calls)).not.toContain('wrong-saved-key');
+  });
+
+  it('does not pass a custom gateway key to an official DeepSeek binding', async () => {
+    const profile = { provider: 'deepseek', model: 'deepseek-v4-pro', baseUrl: 'https://api.deepseek.com/v1' };
+    vi.mocked(loadServerAiProfile).mockReturnValue({
+      provider: 'deepseek', baseUrl: 'https://proxy.example/v1', model: profile.model, apiKey: 'wrong-saved-key',
+    });
+    const deps = makeDeps({ getBinding: () => makeBinding({ profile }) });
+    vi.mocked(deps.ensureSidecar!).mockResolvedValue({ ok: false, reason: 'stop at SDK launch' });
+    await maybeResumeAgent({ sessionId: 'ssh-1', jobId: '424242', status: 'DONE' }, deps);
+    expect(deps.ensureSidecar).toHaveBeenCalledWith(expect.objectContaining({
+      extraEnv: { DEEPSEEK_BASE_URL: 'https://api.deepseek.com/anthropic' },
+    }));
+  });
+
+  it('does not start a custom gateway when no saved key is available', async () => {
+    const profile = { provider: 'deepseek', model: 'deepseek-flash', baseUrl: 'https://proxy.example/v1' };
+    const deps = makeDeps({ getBinding: () => makeBinding({ profile }) });
+    vi.mocked(deps.ensureSidecar!).mockResolvedValue({ ok: false, reason: 'unexpected start' });
+    await maybeResumeAgent({ sessionId: 'ssh-1', jobId: '424242', status: 'DONE' }, deps);
+    expect(deps.ensureSidecar).not.toHaveBeenCalled();
+    expect(deps.markResumed).not.toHaveBeenCalled();
   });
 
   it('uses the default model and skips conversation echo when profile/conversationId are absent', async () => {
@@ -245,5 +322,20 @@ describe('maybeResumeAgent (sdk channel)', () => {
     expect(deps.appendConversation).toHaveBeenCalledWith('conv-1', expect.arrayContaining([
       expect.objectContaining({ role: 'assistant', content: expect.stringContaining('未完成') }),
     ]), 'ssh-1');
+  });
+
+  it('forwards traceBaseUrl to ensureSidecar and forbids sleep-polling in the wake prompt', async () => {
+    const deps = makeDeps({ traceBaseUrl: 'http://127.0.0.1:3017' });
+    const running = maybeResumeAgent({ sessionId: 'ssh-1', jobId: '424242', status: 'DONE' }, deps);
+    await vi.waitFor(() => expect(deps.client.prompt).toHaveBeenCalledTimes(1));
+    expect(deps.ensureSidecar).toHaveBeenCalledWith(expect.objectContaining({
+      traceBaseUrl: 'http://127.0.0.1:3017',
+    }));
+    const promptText = deps.client.prompt.mock.calls[0][0].text as string;
+    expect(promptText).toContain('sleep');
+    deps.client.emit('dsh-sess-1', { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已核验。' }] } } });
+    deps.client.emit('dsh-sess-1', { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+    await running;
+    expect(deps.markResumed).toHaveBeenCalledTimes(1);
   });
 });

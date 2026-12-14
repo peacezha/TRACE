@@ -4,6 +4,7 @@
 import { GITHUB_COPILOT_MODELS } from "../../providers/github-copilot.models.js";
 import { sleep } from "../../utils/sleep.js";
 import { pollOAuthDeviceCodeFlow } from "./device-code.js";
+import { trustedHttpUrl } from "./trusted-url.js";
 const decode = (s) => atob(s);
 const CLIENT_ID = decode("SXYxLmI1MDdhMDhjODdlY2ZlOTg=");
 const COPILOT_HEADERS = {
@@ -78,11 +79,16 @@ function parseGitHubCopilotModelCatalog(raw, allowPolicyFallback) {
         return [
             {
                 id,
+                type: capabilities?.type,
                 pickerEnabled: item.model_picker_enabled === true,
                 policyState: asRecord(item.policy)?.state,
             },
         ];
     });
+    // Decision models are never picker-enabled; the catalog lists only those the account can call.
+    const classifierModelIds = accountModels
+        .filter((model) => model.type === "decisions" && model.policyState !== "disabled")
+        .map((model) => model.id);
     const pickerModelIds = accountModels
         .filter((model) => model.pickerEnabled && model.policyState !== "disabled")
         .map((model) => model.id);
@@ -95,7 +101,7 @@ function parseGitHubCopilotModelCatalog(raw, allowPolicyFallback) {
         Object.hasOwn(GITHUB_COPILOT_MODELS, model.id) &&
         (model.pickerEnabled || usePolicyFallback))
         .map((model) => model.id);
-    return { availableModelIds, policyModelIds };
+    return { availableModelIds, classifierModelIds, policyModelIds };
 }
 async function fetchWithRateLimitRetry(url, init, signal, retryPolicy) {
     const retryBudgetSignal = retryPolicy.maxRetries > 0 && retryPolicy.maxElapsedMs > 0
@@ -181,22 +187,14 @@ async function startDeviceFlow(domain, signal) {
         typeof expiresIn !== "number") {
         throw new Error("Invalid device code response fields");
     }
-    // The verification URI is opened in the user's browser and to prevent `open` from
-    // opening an executable or similar, we force it to be a URL.
-    let parsedUri;
-    try {
-        parsedUri = new URL(verificationUri);
-    }
-    catch {
-        throw new Error("Untrusted verification_uri in device code response");
-    }
-    if (parsedUri.protocol !== "https:" && parsedUri.protocol !== "http:") {
+    const trustedVerificationUri = trustedHttpUrl(verificationUri);
+    if (!trustedVerificationUri) {
         throw new Error("Untrusted verification_uri in device code response");
     }
     return {
         device_code: deviceCode,
         user_code: userCode,
-        verification_uri: parsedUri.href,
+        verification_uri: trustedVerificationUri,
         interval,
         expires_in: expiresIn,
     };
@@ -273,13 +271,11 @@ async function refreshGitHubCopilotAccessToken(refreshToken, enterpriseDomain, s
  */
 async function refreshGitHubCopilotToken(refreshToken, enterpriseDomain, signal) {
     const credentials = await refreshGitHubCopilotAccessToken(refreshToken, enterpriseDomain, signal);
-    const { availableModelIds } = await fetchGitHubCopilotModels(credentials.access, enterpriseDomain, signal, {
-        maxRetries: 0,
-        maxElapsedMs: 0,
-    });
+    const { availableModelIds, classifierModelIds } = await fetchGitHubCopilotModels(credentials.access, enterpriseDomain, signal, { maxRetries: 0, maxElapsedMs: 0 });
     return {
         ...credentials,
         availableModelIds,
+        availableClassifierModelIds: classifierModelIds,
     };
 }
 /**
@@ -368,6 +364,7 @@ async function loginGitHubCopilot(interaction) {
     return {
         ...credentials,
         availableModelIds: [...new Set([...models.availableModelIds, ...enabledModelIds])],
+        availableClassifierModelIds: models.classifierModelIds,
     };
 }
 function copilotEnterpriseDomain(credential) {

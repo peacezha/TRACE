@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { normalizeAIProfile, resolveOpenAIEndpoint } from '../ai/providerAdapters';
 import {
   DEFAULT_DEEPSEEK_BASE_URL,
   normalizeDeepSeekBaseUrl,
@@ -16,6 +17,36 @@ afterEach(() => {
 });
 
 describe('dshConfigSafety', () => {
+  it.each([
+    undefined, '', '   ', 'https://api.deepseek.com', 'https://API.DEEPSEEK.COM:443/v1/',
+    'https://api.deepseek.com/v1/chat/completions', 'https://api.deepseek.com/chat/completions/',
+    'https://api.deepseek.com/v1/messages', 'https://api.deepseek.com/anthropic',
+    'https://api.deepseek.com/anthropic/v1', 'https://api.deepseek.com/anthropic/v1/messages/',
+  ])('selects the official Messages API exactly once for %s', input => {
+    const resolved = normalizeDeepSeekBaseUrl(input);
+    expect(resolved).toBe('https://api.deepseek.com/anthropic');
+    expect(normalizeDeepSeekBaseUrl(resolved)).toBe(resolved);
+  });
+
+  it('uses separate DSH and native endpoints from one profile', () => {
+    const profile = normalizeAIProfile({ provider: 'deepseek', model: 'deepseek-flash', apiKey: 'test' });
+    expect(normalizeDeepSeekBaseUrl(profile.baseUrl)).toBe('https://api.deepseek.com/anthropic');
+    expect(resolveOpenAIEndpoint(profile)).toBe('https://api.deepseek.com/v1/chat/completions');
+    expect(profile.baseUrl).toBeUndefined();
+  });
+
+  it.each([
+    'https://api.deepseek.com.example.org/v1', 'https://api.deepseek.com:4443/v1',
+    'https://gateway.example/tenant/anthropic/v1', 'https://api.deepseek.com/custom',
+    'http://localhost:8901/v1',
+  ])('does not redirect custom gateways or nonstandard paths (%s)', endpoint => {
+    expect(normalizeDeepSeekBaseUrl(endpoint + '/')).toBe(endpoint);
+  });
+
+  it.each(['?api_key=example', '#token', '?', '#'])('rejects endpoint suffix %s', suffix => {
+    expect(() => normalizeDeepSeekBaseUrl('https://api.deepseek.com/v1' + suffix)).toThrow('查询参数');
+  });
+
   it('accepts HTTP(S) endpoints and supplies the official default', () => {
     expect(normalizeDeepSeekBaseUrl(undefined)).toBe(DEFAULT_DEEPSEEK_BASE_URL);
     expect(normalizeDeepSeekBaseUrl('https://proxy.example/v1/')).toBe('https://proxy.example/v1');

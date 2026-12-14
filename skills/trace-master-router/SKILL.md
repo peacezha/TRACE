@@ -19,7 +19,7 @@ trigger: 当用户提出生信分析、流程规划、科研绘图、集群作�
 ### 2. 第二顺位：读取端到端 Skill 蓝图 + 环境适配层
 - 若无完全匹配的正式流程，或需细化某一步参数/代码，**必须先调用 `read_skill(source, filename)`** 读取上下文路由卡或 `search_skills` 命中的主 `SKILL.md`（优先读 `bioSkills/workflows/*` 蓝图与对应步骤技能），再编写命令或脚本：
   - **生物学方法与参数层**：`bioSkills/workflows/*`、`bioSkills/<family>/<skill>`（工具组合、参数阈值、QC 指标）。
-  - **科研绘图与可视化层**：`scientific-agent-skills/scientific-visualization` + `matplotlib` / `seaborn`（配色、排版、矢量图输出规范）。
+  - **科研绘图与可视化层（主方案）**：优先使用 `scientific-figures`（`firefly-hefeng/scientific-figures` V4 规范 + `scripts/palettes.py` 八组学术色卡 + `scripts/studio.py` 毫米级精准拼版 + `scripts/vectorart.py` 矢量组织插画，输出可编辑 SVG/PDF），按需配合 `scientific-agent-skills/scientific-visualization`、`matplotlib` / `seaborn`。
   - **集群执行适配层**（仅连接集群且涉及计算时叠加）：`ncpgr-bio-router` + `ncpgr-software` + `ncpgr-lsf`（LSF 集群）或 `donau-hpc`（多瑙集群）；无集群连接时严格走本机工作区工具。
 
 ### 3. 第三顺位：实时数据库 / MCP 权威核实（Live Data First）
@@ -47,6 +47,6 @@ trigger: 当用户提出生信分析、流程规划、科研绘图、集群作�
 | 宏基因组 / 16S 微生物组 | `bioskills-metagenomics-pipeline` / `bioskills-microbiome-pipeline` | `bioSkills/workflows/metagenomics-pipeline` | `metagenomics/*`, `microbiome/*` |
 | 甲基化 WGBS / Hi-C | `encode-wgbs` / `encode-hic` / `bioskills-methylation-pipeline` | `bioSkills/workflows/methylation-pipeline` | `methylation-analysis/*`, `hi-c-analysis/*` |
 | CRISPR / 扩增子编辑 | `builtin-hidog-amplicon` / `builtin-hidog-vector-trace` / `bioskills-crispr-editing-pipeline` | `bioSkills/workflows/crispr-editing-pipeline` | `crispr-screens/*`, `genome-engineering/*` |
-| 科研绘图 / 论文配图 | — | `scientific-agent-skills/scientific-visualization` | `scientific-agent-skills/matplotlib`, `seaborn` |
+| 科研绘图 / 论文配图 / 多子图拼版 | — | `scientific-figures` | `scientific-figures/references/production.md`, `scripts/palettes.py`, `scripts/studio.py`, `scripts/vectorart.py`, `matplotlib`, `seaborn` |
 | 小麦 / 作物基因育种 | — | `wheatomics-query` | `askWheat MCP` (`wheat_gene_view`, `watkins_gene_presence`, `wheat_qtl`) |
 | 集群提交 / 队列排查 | `builtin-job-troubleshoot` | `ncpgr-lsf` / `lsf-ncpgr` / `donau-hpc` | `ncpgr-software`, `hpc/lsf-memory-scaling` |

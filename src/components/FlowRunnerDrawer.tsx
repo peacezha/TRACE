@@ -16,6 +16,7 @@ import { unresolvedQcFailures } from '@/shared/workflowQc';
 import { needsAutomaticOutputReview } from '@/shared/workflowContinuation';
 import { useWorkflowText, useWorkflowLocale } from '../i18n';
 import { writeClipboardText } from '../services/clipboard';
+import { safeConfirm } from '../services/safeConfirm';
 import { buildDataPrepGuide } from '../features/workflows/dataPrepGuide';
 import { encodeExampleFor } from '../features/workflows/encodeExample';
 import type { Workflow } from '@/shared/workflow';
@@ -229,7 +230,7 @@ export default function FlowRunnerDrawer({ workflow, sessionId: requestedSession
       || Object.keys(stepCommandOverrides).length > 0
       || JSON.stringify(paramValues) !== JSON.stringify(defaultParamValues(workflow))
       || JSON.stringify(stepValues) !== JSON.stringify(defaultStepValues(workflow));
-    if (modified && !window.confirm('当前流程配置有修改，确定放弃这些修改并恢复默认吗？')) return;
+    if (modified && !safeConfirm('当前流程配置有修改，确定放弃这些修改并恢复默认吗？')) return;
     resetConfig();
   }, [inputs, paramValues, refOverrides, resetConfig, skippedSteps, stepCommandOverrides, stepValues, workflow]);
 
@@ -1360,7 +1361,7 @@ export function RunCodeDialog({ run, sessionId, onClose, onRunUpdated }: {
 
   const selectStep = (step: number) => {
     if (saving) return; // 保存期间禁止切换：防止 A 步骤内容被写进 B 步骤
-    if (dirty && !window.confirm('当前脚本尚未保存，确定切换步骤吗？')) return;
+    if (dirty && !safeConfirm('当前脚本尚未保存，确定切换步骤吗？')) return;
     setSelectedStep(step);
   };
 
@@ -1387,7 +1388,7 @@ export function RunCodeDialog({ run, sessionId, onClose, onRunUpdated }: {
   };
 
   const close = () => {
-    if (dirty && !window.confirm('脚本尚未保存，确定关闭吗？')) return;
+    if (dirty && !safeConfirm('脚本尚未保存，确定关闭吗？')) return;
     onClose();
   };
 

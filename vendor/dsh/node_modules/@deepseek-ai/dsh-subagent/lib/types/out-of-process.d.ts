@@ -35,6 +35,7 @@ export declare function assertPositiveFinite(prefix: string, name: string, value
  * @param label - which source supplied the value, for the diagnostic.
  * @param cwd - the candidate working directory.
  * @returns `cwd`, validated.
+ * @throws {SubagentError} `INVALID_CWD` when `cwd` is relative or not an enterable directory.
  */
 export declare function assertUsableCwd(prefix: string, label: string, cwd: string): string;
 /** Inputs to {@link settleRunResult}. */

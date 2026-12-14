@@ -174,3 +174,71 @@ describe('JobsPanel 通知渠道提示', () => {
     expect(screen.getByDisplayValue('Slurm')).toBeInTheDocument();
   });
 });
+
+describe('JobsPanel 任务配置页（按集群探测队列与保存配置）', () => {
+  it('支持切换任务配置页、一键探测队列、点击队列快捷填入并保存', async () => {
+    const savedBodies: any[] = [];
+    const respond = (body: unknown) => ({ ok: true, status: 200, json: async () => body }) as Response;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, options?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/api/cluster/job-config/probe')) {
+        return respond({
+          success: true,
+          scheduler: 'slurm',
+          schedulerLabel: 'Slurm',
+          config: {
+            scheduler: 'auto',
+            probed: {
+              scheduler: 'slurm',
+              queues: ['bio_cpu', 'a100_gpu'],
+              accounts: ['lab_wheat'],
+              cpuCount: 64,
+              hasGpu: true,
+            },
+          },
+        });
+      }
+      if (url.includes('/api/cluster/job-config')) {
+        if (options?.method === 'PUT') {
+          const parsed = JSON.parse(String(options.body || '{}'));
+          savedBodies.push(parsed);
+          return respond({ success: true, scheduler: 'slurm', config: parsed.config });
+        }
+        return respond({
+          success: true,
+          exists: true,
+          host: 'hpc.edu',
+          port: 22,
+          username: 'alice',
+          scheduler: 'slurm',
+          config: { scheduler: 'slurm', cores: 8 },
+        });
+      }
+      if (url.includes('/api/jobs/events')) return respond({ events: [] });
+      if (url.includes('/api/notify/config')) return respond({ config: null });
+      if (url.includes('/api/jobs/scheduler')) return respond({ scheduler: 'slurm' });
+      return respond({ jobs: [], processes: [] });
+    }));
+
+    render(<JobsPanel isOpen onClose={() => undefined} sessionId="ssh-1" />);
+    fireEvent.click(screen.getByRole('button', { name: /任务配置/ }));
+    expect(await screen.findByText('当前集群任务优化配置')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /一键探测队列与环境/ }));
+    const gpuChip = await screen.findByRole('button', { name: 'a100_gpu' });
+    fireEvent.click(gpuChip);
+
+    const acctChip = screen.getByRole('button', { name: 'lab_wheat' });
+    fireEvent.click(acctChip);
+
+    fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
+    await screen.findByText(/已保存并同步到 AI 引擎与正式流程/);
+    expect(savedBodies).toHaveLength(1);
+    expect(savedBodies[0].config).toMatchObject({
+      scheduler: 'slurm',
+      queue: 'a100_gpu',
+      account: 'lab_wheat',
+      cores: 8,
+    });
+  });
+});

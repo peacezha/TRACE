@@ -21,6 +21,7 @@ import {
   LoaderCircle,
   LogOut,
   Moon,
+  Palette,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRight,
@@ -56,6 +57,7 @@ const navigation = [
   { id: 'conversations', icon: FolderKanban, label: '项目任务', short: '项目' },
   { id: 'skills', icon: BookOpen, label: '技能库', short: '技能' },
   { id: 'workflows', icon: GitBranch, label: '流程库', short: '流程' },
+  { id: 'figures', icon: Palette, label: '科研绘图', short: '绘图' },
   { id: 'compute', icon: Cpu, label: '计算资源', short: '计算' },
   { id: 'files', icon: Files, label: '文件存储', short: '存储' },
   { id: 'webapis', icon: Database, label: '公共数据库', short: '数据库' },
@@ -92,8 +94,8 @@ export default function LabSidebar(props: Props) {
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   const storageCount = props.computeTargets.filter(target => target.kind === 'cluster').length;
 
-  // Hide the empty left sub-pane when browsing Public Databases (full-width catalog).
-  const autoHidePane = props.activeTab === 'webapis';
+  // Hide the left sub-pane on full-width views (Public Databases & Scientific Figure Studio).
+  const autoHidePane = props.activeTab === 'webapis' || props.activeTab === 'figures';
   const paneHidden = collapsed || autoHidePane;
 
   const revealResults = () => {
@@ -126,7 +128,7 @@ export default function LabSidebar(props: Props) {
     setSaveState('idle');
     setSaveError('');
     setConfirmDeleteTaskId(null);
-  }, [state.taskId]);
+  }, [state.taskId, props.activeComputeTargetId, activeResource?.connectionState]);
 
   const addTask = () => {
     const next = createTask(state.projectId);
@@ -295,7 +297,7 @@ export default function LabSidebar(props: Props) {
                       window.dispatchEvent(new Event('lab-skills-open'));
                       return;
                     }
-                    if (item.id !== 'webapis' && item.id !== 'files') setCollapsed(false);
+                    if (item.id !== 'webapis' && item.id !== 'files' && item.id !== 'figures') setCollapsed(false);
                     props.onActiveTabChange(item.id);
                   }}
                 >
@@ -944,6 +946,7 @@ export default function LabSidebar(props: Props) {
             <button
               type="button"
               className="lab-setting-row"
+              data-testid="lab-settings-update-btn"
               onClick={() => {
                 setSettingsOpen(false);
                 props.onOpenUpdateCenter();
@@ -951,10 +954,12 @@ export default function LabSidebar(props: Props) {
             >
               <RefreshCw size={17} />
               <span>
-                <b>软件更新</b>
-                <small>查看当前版本与离线/在线更新</small>
+                <b>检查在线更新</b>
+                <small>自动检测新版本、差量增量下载并一键重启升级</small>
               </span>
-              <ArrowUpRight size={15} />
+              <span className="rounded-md bg-accent/15 px-2 py-0.5 text-[11px] font-medium text-accent">
+                在线更新
+              </span>
             </button>
             <div className="lab-setting-row">
               <Sun size={17} />

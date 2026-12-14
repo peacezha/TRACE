@@ -1,6 +1,7 @@
 /** One Host-generation model catalog shared by every Session selector. */
 import type { Context as ClientContext } from '@deepseek-ai/cordis';
-import type { ModelCatalog, ModelSelection, ModelProviderGroup } from '@deepseek-ai/dsh-api-remotes/client';
+import type { ModelSelection } from '@deepseek-ai/dsh-api-remotes/client';
+import type { ModelCatalog, ModelProviderGroup } from '@deepseek-ai/dsh-api-settings-controller/types';
 import { type SnapshotStore } from '@deepseek-ai/dsh-client-store';
 /** Observable lifecycle of the shared model catalog. */
 export interface ModelCatalogState {
@@ -23,7 +24,7 @@ export declare class ModelCatalogDirectory {
     private generation;
     private inflight;
     /**
-     * @param ctx - the providing plugin's context, whose `remote.session`
+     * @param ctx - the providing plugin's context, whose `remote.models`
      * namespace carries the Host-generation catalog.
      */
     constructor(ctx: ClientContext);

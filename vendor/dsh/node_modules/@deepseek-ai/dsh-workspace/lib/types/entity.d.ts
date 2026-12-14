@@ -21,7 +21,8 @@ export declare class WorkspaceMoveInvalidError extends Error {
 /**
  * The registry-owned machinery an entity mutates through. Entities never see
  * the registry itself — only the open table, the canonical session-path
- * index backing the `sessionIds` projection, and attach-time header reads.
+ * index backing the `sessionIds` projection, its header index, and
+ * attach-time header reads.
  */
 export interface WorkspaceEntityHost {
     /**
@@ -45,6 +46,12 @@ export interface WorkspaceEntityHost {
      */
     readSessionHeader(id: SessionId): Promise<SessionHeader>;
     /**
+     * Read the indexed header of a session that {@link candidateMatches} accepted.
+     * @param id - Session currently returned by `sessionIds`.
+     * @returns the immutable indexed header.
+     */
+    sessionHeader(id: SessionId): SessionHeader;
+    /**
      * Publish a successfully validated canonical cwd to the projection index.
      * @param id - Validated session id.
      * @param path - Canonical existing directory from the immutable header cwd.
@@ -67,6 +74,8 @@ export declare class WorkspaceEntity implements Workspace {
     get createdAt(): string;
     get updatedAt(): string;
     get sessionIds(): readonly SessionId[];
+    /** Reads the registry's startup and attach-time header index without persistence I/O. */
+    getSessionHeaders(): readonly SessionHeader[];
     setTitle(title: string): Promise<void>;
     attachSession(sessionId: SessionId): Promise<void>;
     insertSessionBefore(sessionId: SessionId, beforeSessionId?: SessionId): Promise<void>;

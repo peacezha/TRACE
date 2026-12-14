@@ -35,6 +35,10 @@ function makeFakeService() {
       dirs.add(dir);
     },
     async chmod() {},
+    async stat(dir: string) {
+      if (!dirs.has(dir)) throw new Error('No such directory');
+      return { kind: 'directory' };
+    },
     async list(dir: string) {
       if (!dirs.has(dir)) throw new Error('No such directory');
       const prefix = dir.endsWith('/') ? dir : dir + '/';
@@ -53,7 +57,7 @@ function makeFakeService() {
       if (content === undefined) throw new Error('No such file');
       return Buffer.from(content, 'utf8');
     },
-    async writeFile(p: string, content: string) {
+    async writeFileAtomic(p: string, content: string) {
       files.set(p, content);
     },
     async remove(p: string) {

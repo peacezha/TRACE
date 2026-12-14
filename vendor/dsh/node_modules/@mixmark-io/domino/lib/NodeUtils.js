@@ -11,6 +11,7 @@ module.exports = {
   // on the megamorphic stub cache.
   // See https://github.com/fgnass/domino/pull/142 for more information.
   serializeOne: serializeOne,
+  serializeChildren: serializeChildren,
 
   // Export util functions so that we can run extra test for them.
   // Note: we prefix function names with `ɵ`, similar to what we do
@@ -22,18 +23,43 @@ module.exports = {
 
 var utils = require('./utils');
 var NAMESPACE = utils.NAMESPACE;
+var templateSerialize;
 
-var hasRawContent = {
+// The lookup tables below have no prototype, so that a tag name such as
+// `constructor` or `toString` doesn't match an inherited property.
+var hasRawContent = Object.assign(Object.create(null), {
   STYLE: true,
   SCRIPT: true,
   XMP: true,
   IFRAME: true,
   NOEMBED: true,
+  NOSCRIPT: true,
   NOFRAMES: true,
   PLAINTEXT: true
-};
+});
 
-var emptyElements = {
+var hasRawContentFallback = Object.assign(Object.create(null), {
+  // Text in these fallback raw-content elements is inert for browser parsing,
+  // but downstream SSR post-processing may reparse it without raw-text state.
+  IFRAME: true,
+  NOEMBED: true,
+  NOSCRIPT: true,
+  NOFRAMES: true
+});
+
+// HTML's *escapable raw text* elements (a.k.a. RCDATA). Unlike the raw-text
+// elements above, their text content IS escaped for character references --
+// but the element is still terminated only by its own closing tag. So any
+// payload that we emit verbatim underneath one of them (comment data,
+// processing-instruction data, or the serialization of a nested raw-content
+// element) must have that closing tag escaped, or it breaks the element open.
+// https://html.spec.whatwg.org/multipage/syntax.html#escapable-raw-text-elements
+var hasEscapableRawContent = Object.assign(Object.create(null), {
+  TEXTAREA: true,
+  TITLE: true
+});
+
+var emptyElements = Object.assign(Object.create(null), {
   area: true,
   base: true,
   basefont: true,
@@ -52,15 +78,7 @@ var emptyElements = {
   source: true,
   track: true,
   wbr: true
-};
-
-var extraNewLine = {
-  /* Removed in https://github.com/whatwg/html/issues/944
-  pre: true,
-  textarea: true,
-  listing: true
-  */
-};
+});
 
 const ESCAPE_REGEXP = /[&<>\u00A0]/g;
 const ESCAPE_ATTR_REGEXP = /[&"<>\u00A0]/g;
@@ -123,6 +141,81 @@ function attrname(a) {
   return a.name;
 }
 
+function serializedTagName(node) {
+  var ns = node.namespaceURI;
+  // Reads `_localName` directly: `localName` is a megamorphic getter here.
+  return (ns === NAMESPACE.HTML || ns === NAMESPACE.SVG || ns === NAMESPACE.MATHML)
+    ? node._localName
+    : node.tagName;
+}
+
+function fallbackRawContentTags(node) {
+  const tags = [];
+  while (node) {
+    if (node.nodeType === 1 /*ELEMENT_NODE*/) {
+      const tagname = serializedTagName(node);
+      if (tagname &&
+          (hasRawContentFallback[tagname.toUpperCase()] ||
+           hasEscapableRawContent[tagname.toUpperCase()])) {
+        tags.push(tagname);
+      }
+      node = node.parentNode;
+    } else if (node.nodeType === 11 /*DOCUMENT_FRAGMENT_NODE*/ && node._host) {
+      node = node._host;
+    } else {
+      node = node.parentNode;
+    }
+  }
+  return tags;
+}
+
+/**
+ * Whether a parser that re-reads our output may parse the content of `node`
+ * as foreign (SVG or MathML) content.
+ *
+ * In foreign content, a parser reads the text of an HTML raw-text element such
+ * as `<style>` as markup, so that text has to be escaped. Rather than track
+ * where a parser leaves and re-enters foreign content, this conservatively
+ * looks for any `svg` or `math` element around `node`, by the name that we
+ * serialize, as `fallbackRawContentTags()` does for its tags. A detached
+ * subtree is parsed in whatever namespace its root ends up in, so an SVG or
+ * MathML root counts as well.
+ */
+function hasForeignAncestor(node) {
+  var root = null;
+  while (node) {
+    if (node.nodeType === 1 /*ELEMENT_NODE*/) {
+      if (isSvgOrMathTagName(serializedTagName(node))) return true;
+      root = node;
+      node = node.parentNode;
+    } else if (node.nodeType === 11 /*DOCUMENT_FRAGMENT_NODE*/ && node._host) {
+      node = node._host;
+    } else {
+      break;
+    }
+  }
+  return root !== null &&
+    (root.namespaceURI === NAMESPACE.SVG ||
+     root.namespaceURI === NAMESPACE.MATHML);
+}
+
+// ASCII case-insensitive `svg` or `math`, as a parser reads the tag name,
+// without allocating.
+function isSvgOrMathTagName(name) {
+  if (name.length === 3) {
+    return (name.charCodeAt(0) | 32) === 115 &&
+      (name.charCodeAt(1) | 32) === 118 &&
+      (name.charCodeAt(2) | 32) === 103;
+  }
+  if (name.length === 4) {
+    return (name.charCodeAt(0) | 32) === 109 &&
+      (name.charCodeAt(1) | 32) === 97 &&
+      (name.charCodeAt(2) | 32) === 116 &&
+      (name.charCodeAt(3) | 32) === 104;
+  }
+  return false;
+}
+
 /**
  * Escapes matching closing tag in a raw text.
  *
@@ -133,32 +226,110 @@ function attrname(a) {
  * and unsafe behavior after de-serialization.
  */
 function escapeMatchingClosingTag(rawText, parentTag) {
-  const parentClosingTag = '</' + parentTag;
+  const parentClosingTag = ('</' + parentTag).toLowerCase();
   if (!rawText.toLowerCase().includes(parentClosingTag)) {
     return rawText; // fast path
   }
-  const result = [...rawText];
-  const matches = rawText.matchAll(new RegExp(parentClosingTag, 'ig'));
-  for (const match of matches) {
-    result[match.index] = '&lt;';
+  // Replace via String.prototype.replace so we don't have to reconcile
+  // UTF-16 code-unit offsets (match.index) with code-point indexing
+  // (`[...rawText]`). Astral characters (e.g. emoji) before the match
+  // would otherwise shift the replacement and leave a real `</tag>`
+  // break-out in the output.
+  return rawText.replace(
+    new RegExp(escapeRegExp(parentClosingTag), 'ig'),
+    (m) => '&lt;' + m.slice(1)
+  );
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function escapeMatchingClosingTags(rawText, parentTag, ancestorTags) {
+  let result = escapeMatchingClosingTag(rawText, parentTag);
+  if (ancestorTags) {
+    for (const ancestorTag of ancestorTags) {
+      result = escapeMatchingClosingTag(result, ancestorTag);
+    }
   }
-  return result.join('');
+  return result;
+}
+
+function escapeFallbackRawText(rawText, parentTag, ancestorTags) {
+  let result = '';
+  let index = 0;
+
+  while (index < rawText.length) {
+    const commentStart = rawText.indexOf('<!--', index);
+    if (commentStart === -1) {
+      result += escape(rawText.slice(index));
+      break;
+    }
+
+    result += escape(rawText.slice(index, commentStart));
+
+    const commentEnd = findCommentEnd(rawText, commentStart + 4);
+    if (commentEnd === -1) {
+      result += escapeMatchingClosingTags(rawText.slice(commentStart), parentTag, ancestorTags);
+      break;
+    }
+
+    // A complete HTML comment remains inert if downstream tooling reparses
+    // fallback raw text as normal HTML, so preserve its comment semantics.
+    result += escapeMatchingClosingTags(rawText.slice(commentStart, commentEnd), parentTag, ancestorTags);
+    index = commentEnd;
+  }
+
+  return result;
+}
+
+function findCommentEnd(rawText, index) {
+  if (rawText.charAt(index) === '>')
+    return index + 1;
+  if (rawText.charAt(index) === '-' && rawText.charAt(index + 1) === '>')
+    return index + 2;
+
+  const match = CLOSING_COMMENT_REGEXP.exec(rawText.slice(index));
+  return match ? index + match.index + match[0].length : -1;
 }
 
 const CLOSING_COMMENT_REGEXP = /--!?>/;
+
+/**
+ * Escapes a comment content that abruptly closes the comment.
+ *
+ * A comment can not carry content that starts with `>` or `->`: the parser
+ * closes the comment as soon as it comes across such a sequence right after
+ * `<!--` (the "abrupt-closing-of-empty-comment" parse error). For example,
+ * `#comment('><img src=x onerror=alert(1)>')` would otherwise serialize into
+ * `<!--><img src=x onerror=alert(1)>-->`, which de-serializes into an empty
+ * comment followed by a live `<img>` element. Escaping the leading `>` keeps
+ * the content inside the comment, where it stays inert.
+ */
+function escapeAbruptClosingCommentTag(rawContent) {
+  if (rawContent.startsWith('>')) {
+    return '&gt;' + rawContent.slice(1);
+  }
+  if (rawContent.startsWith('->')) {
+    return '-&gt;' + rawContent.slice(2);
+  }
+  return rawContent; // fast path
+}
 
 /**
  * Escapes closing comment tag in a comment content.
  *
  * For example, given `#comment('-->')`, the content of a comment would be
  * updated to `--&gt;` to avoid unexpected and unsafe behavior after
- * de-serialization.
+ * de-serialization. Content that abruptly closes an empty comment is
+ * escaped as well, see `escapeAbruptClosingCommentTag()`.
  */
 function escapeClosingCommentTag(rawContent) {
-  if (!CLOSING_COMMENT_REGEXP.test(rawContent)) {
-    return rawContent; // fast path
+  const content = escapeAbruptClosingCommentTag(rawContent);
+  if (!CLOSING_COMMENT_REGEXP.test(content)) {
+    return content; // fast path
   }
-  return rawContent.replace(/(--\!?)>/g, '$1&gt;');
+  return content.replace(/(--\!?)>/g, '$1&gt;');
 }
 
 /**
@@ -170,13 +341,56 @@ function escapeProcessingInstructionContent(rawContent) {
     : rawContent;
 }
 
-function serializeOne(kid, parent) {
+function serializeChildren(parent, serialize) {
+  if (parent._innerHTML) return parent._innerHTML;
+  var kid = parent.firstChild;
+  if (kid === null) return '';
+
+  // Keep custom serializers, including the template serializer's content root.
+  if (templateSerialize === undefined) {
+    templateSerialize = require('./htmlelts').elements.HTMLTemplateElement.prototype.serialize;
+  }
+  var stack = [];
+  var s = '';
+  while (true) {
+    if (kid === null) {
+      if (stack.length === 0) return s;
+      var frame = stack.pop();
+      s = frame.output + serializeOne(frame.kid, frame.parent, s);
+      parent = frame.parent;
+      kid = frame.kid.nextSibling;
+      continue;
+    }
+
+    var kidSerialize = kid.nodeType === 1 ? kid.serialize : undefined;
+    if (kid.nodeType === 1 &&
+        (kidSerialize === serialize ||
+         (kidSerialize === templateSerialize && kid.content.serialize === serialize))) {
+      var content = kidSerialize === templateSerialize ? kid.content : kid;
+      if (!content._innerHTML && content.firstChild !== null &&
+          !(kid.namespaceURI === NAMESPACE.HTML && emptyElements[serializedTagName(kid)])) {
+        stack.push({kid: kid, parent: parent, output: s});
+        s = '';
+        parent = content;
+        kid = content.firstChild;
+        continue;
+      }
+      s += serializeOne(kid, parent, content._innerHTML || '');
+    }
+    else {
+      s += serializeOne(kid, parent);
+    }
+    kid = kid.nextSibling;
+  }
+}
+
+function serializeOne(kid, parent, children) {
   var s = '';
   switch(kid.nodeType) {
     case 1: //ELEMENT_NODE
       var ns = kid.namespaceURI;
       var html = ns === NAMESPACE.HTML;
-      var tagname = (html || ns === NAMESPACE.SVG || ns === NAMESPACE.MATHML) ? kid.localName : kid.tagName;
+      var tagname = serializedTagName(kid);
 
       s += '<' + tagname;
 
@@ -188,13 +402,28 @@ function serializeOne(kid, parent) {
       s += '>';
 
       if (!(html && emptyElements[tagname])) {
-        var ss = kid.serialize();
+        var ss = children === undefined ? kid.serialize() : children;
         // If an element can have raw content, this content may
         // potentially require escaping to avoid XSS.
-        if (hasRawContent[tagname.toUpperCase()]) {
-          ss = escapeMatchingClosingTag(ss, tagname);
+        var upperTag = tagname.toUpperCase();
+        if (hasRawContent[upperTag] && !hasRawContentFallback[upperTag] && ss.includes('</')) {
+          var escaped = escapeMatchingClosingTag(ss, tagname);
+          const fallbackTags = fallbackRawContentTags(parent);
+          for (const fallbackTag of fallbackTags) {
+            escaped = escapeMatchingClosingTag(escaped, fallbackTag);
+          }
+          // Read as foreign content, the end tags that this escapes are real
+          // ones of nested elements; read as raw text, they would end it. The
+          // text in it is escaped already, so escape all of its markup instead.
+          ss = escaped !== ss && hasForeignAncestor(kid) ?
+            ss.replace(/</g, '&lt;') : escaped;
         }
-        if (html && extraNewLine[tagname] && ss.charAt(0)==='\n') s += '\n';
+        // Read as raw text, `<!--<script` puts a <script> in a state where its
+        // end tag doesn't end it, so that it swallows the end tags of the
+        // foreign elements around it.
+        if (upperTag === 'SCRIPT' && ss.includes('<!--') && hasForeignAncestor(kid)) {
+          ss = ss.replace(/</g, '&lt;');
+        }
         // Serialize children and add end tag for all others
         s += ss;
         s += '</' + tagname + '>';
@@ -209,35 +438,41 @@ function serializeOne(kid, parent) {
       else
         parenttag = '';
 
-      if (hasRawContent[parenttag] ||
-          (parenttag==='NOSCRIPT' && parent.ownerDocument._scripting_enabled)) {
-        s += kid.data;
+      if (hasRawContent[parenttag]) {
+        if (hasForeignAncestor(parent)) {
+          // Read as foreign content, raw text is parsed as normal text.
+          s += escape(kid.data);
+        } else {
+          // Preserve actual child element markup in fallback elements such as
+          // <noscript>, but do not emit text-node payloads as raw HTML.
+          s += hasRawContentFallback[parenttag] ? escapeFallbackRawText(kid.data, parent.localName, fallbackRawContentTags(parent.parentNode)) : kid.data;
+        }
       } else {
         s += escape(kid.data);
       }
       break;
     case 8: //COMMENT_NODE
-      s += '<!--' + escapeClosingCommentTag(kid.data) + '-->';
+      let commentData = escapeClosingCommentTag(kid.data);
+      if (commentData.includes('</')) {
+        const fallbackTags = fallbackRawContentTags(parent);
+        for (const fallbackTag of fallbackTags) {
+          commentData = escapeMatchingClosingTag(commentData, fallbackTag);
+        }
+      }
+      s += '<!--' + commentData + '-->';
       break;
     case 7: //PROCESSING_INSTRUCTION_NODE
-      const content = escapeProcessingInstructionContent(kid.data);
+      let content = escapeProcessingInstructionContent(kid.data);
+      if (content.includes('</')) {
+        const fallbackTags = fallbackRawContentTags(parent);
+        for (const fallbackTag of fallbackTags) {
+          content = escapeMatchingClosingTag(content, fallbackTag);
+        }
+      }
       s += '<?' + kid.target + ' ' + content + '?>';
       break;
     case 10: //DOCUMENT_TYPE_NODE
-      s += '<!DOCTYPE ' + kid.name;
-
-      if (false) {
-        // Latest HTML serialization spec omits the public/system ID
-        if (kid.publicID) {
-          s += ' PUBLIC "' + kid.publicId + '"';
-        }
-
-        if (kid.systemId) {
-          s += ' "' + kid.systemId + '"';
-        }
-      }
-
-      s += '>';
+      s += '<!DOCTYPE ' + kid.name + '>';
       break;
     default:
       utils.InvalidStateError();

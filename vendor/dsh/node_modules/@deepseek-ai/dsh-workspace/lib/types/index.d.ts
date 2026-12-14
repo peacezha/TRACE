@@ -5,6 +5,7 @@
  * @module @deepseek-ai/dsh-workspace
  */
 import { Context, Service } from '@deepseek-ai/cordis';
+import z from '@deepseek-ai/schemastery';
 import type { SessionId } from '@deepseek-ai/dsh-session';
 export { WorkspaceMoveInvalidError } from './entity.ts';
 import type { SessionActivity, Workspace, WorkspaceId as WorkspaceIdBrand } from './types.ts';
@@ -54,6 +55,26 @@ export declare class WorkspaceArchivedSessionPinError extends Error {
      * @param sessionId - The archived session id.
      */
     constructor(sessionId: SessionId);
+}
+/** One active member that refused {@link WorkspaceRegistry.archiveAllSessions}. */
+export interface ActiveWorkspaceSession {
+    readonly sessionId: SessionId;
+    /** Activity the `workspace/session-activity` providers reported, in listener order. */
+    readonly activity: readonly SessionActivity[];
+}
+/**
+ * An archiveAllSessions request found at least one member that a
+ * `workspace/session-activity` listener reported active. Nothing was written;
+ * `sessions` lists every active member with what must stop first.
+ */
+export declare class WorkspaceActiveSessionsError extends Error {
+    readonly workspaceId: WorkspaceId;
+    readonly sessions: readonly ActiveWorkspaceSession[];
+    /**
+     * @param workspaceId - The Workspace whose Sessions were requested.
+     * @param sessions - Every active member, in Workspace order.
+     */
+    constructor(workspaceId: WorkspaceId, sessions: readonly ActiveWorkspaceSession[]);
 }
 /** A workspace reorder named a source or anchor absent from the durable registry order. */
 export declare class WorkspaceOrderInvalidError extends Error {
@@ -108,7 +129,31 @@ declare module '@deepseek-ai/cordis' {
          * @mode parallel
          */
         'workspace/session-stop'(request: SessionActivityRequest): Promise<void> | void;
+        /**
+         * Admit optional follow-up work after durable archival and any stop requests.
+         * Dispatched inside the registry's write queue: a listener registers its work
+         * and returns, and runs the work and any unbounded I/O afterwards. Listener
+         * failures are logged without undoing archival. Listeners own and drain their background work.
+         * @param request - newly archived Session; repeated archive requests do not dispatch.
+         * @mode parallel
+         */
+        'workspace/session-archived'(request: SessionActivityRequest): Promise<void> | void;
+        /**
+         * Cancel or settle archive follow-up work before making a Session available again.
+         * A rejection retains the archived state.
+         * @param request - Session about to leave the archive set.
+         * @mode parallel
+         */
+        'workspace/session-unarchiving'(request: SessionActivityRequest): Promise<void> | void;
     }
+}
+/** Workspace registry deployment policy. */
+export interface Config {
+    /**
+     * Maximum Session cwd resolutions (`realpath` and `stat`) in flight while the
+     * registry indexes Session headers. Defaults to 4.
+     */
+    readonly indexConcurrency?: number;
 }
 /**
  * Durable workspace registry. Startup waits for `sessionPersistence`, builds
@@ -119,9 +164,12 @@ declare module '@deepseek-ai/cordis' {
  */
 export declare class WorkspaceRegistry extends Service {
     static inject: string[];
+    static Config: z<Config, Required<Config>>;
     private table?;
     private global?;
     private state?;
+    /** Bounds Session cwd resolutions across concurrent header indexing. */
+    private readonly indexLimit;
     private readonly entities;
     private readonly headers;
     private readonly sessionPaths;
@@ -129,7 +177,11 @@ export declare class WorkspaceRegistry extends Service {
     private readonly invalidSessionPaths;
     private operationTail;
     private readonly host;
-    constructor(ctx: Context);
+    /**
+     * @param ctx - the owning plugin context.
+     * @param config - header indexing deployment policy.
+     */
+    constructor(ctx: Context, config?: Config);
     /** Open the domain, finish bootstrap when required, and rebuild the ordered cache. */
     protected [Service.init](): Promise<void>;
     /**
@@ -209,9 +261,23 @@ export declare class WorkspaceRegistry extends Service {
      * resolves without writing, asking, or stopping.
      * @param sessionId - The session to archive.
      * @param options - Whether running work is stopped instead of refusing.
-     * @returns resolution after durability and, with `stopActivity`, after every stop request was issued.
+     * @returns resolution after durability, any stop requests, and follow-up admission.
      */
     archiveSession(sessionId: SessionId, options?: ArchiveSessionOptions): Promise<void>;
+    /**
+     * Archive every unarchived Session the Workspace accounts, in one durable
+     * write that also drops those Sessions' pins. Archived members, the Workspace
+     * itself, and every accounting slot stay as they are, so each Session can be
+     * unarchived individually back to its position. The
+     * `workspace/session-activity` waterfall is asked once per candidate; when
+     * any candidate is active the call rejects with
+     * {@link WorkspaceActiveSessionsError} and writes nothing. A later Workspace
+     * deletion leaves the archive set unchanged.
+     * @param workspaceId - The Workspace whose Sessions are archived.
+     * @returns the newly archived Session ids in Workspace order (empty when none
+     *   remained), or `undefined` when no Workspace has that id.
+     */
+    archiveAllSessions(workspaceId: WorkspaceId): Promise<readonly SessionId[] | undefined>;
     /**
      * Unarchive one session durably by dropping it from the registry-global
      * archive set; the accounting slot was never touched, so the session
@@ -253,6 +319,8 @@ export declare class WorkspaceRegistry extends Service {
      * masquerade as an unknown session.
      */
     private sessionKnown;
+    /** Dispatch `workspace/session-archived` for a newly archived Session; a listener failure is logged without undoing archival. */
+    private admitArchiveFollowUp;
     /** Request every provider's stop; a failing provider is logged, never a reason to keep the session visible. */
     private stopSessionActivity;
     /**
@@ -275,6 +343,11 @@ export declare class WorkspaceRegistry extends Service {
     private validateStoredState;
     private rebuildEntities;
     private replaceHeaderIndex;
+    /**
+     * Index headers in order. Each distinct cwd resolves once per call, so the
+     * index observes one filesystem state per directory; nothing is retained
+     * after the call.
+     */
     private indexHeaders;
     private indexHeader;
     /** Every stored session's header, projected from the persistence snapshot listing. */

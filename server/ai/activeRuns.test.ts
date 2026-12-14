@@ -22,7 +22,16 @@ describe('activeRuns（后台 AI 运行登记处）', () => {
     expect(replayRunEvents(run)[0]).toMatchObject({ type: 'ask', id: 'q', multiSelect: true });
     pushRunEvent(run, { type: 'ask_resolved', id: 'q', reason: 'answered' });
     expect(replayRunEvents(run).some(event => event.type === 'ask')).toBe(false);
+    expect(run.latestAsk).toBeUndefined();
     finishActiveRun(run, 'done', 'answered');
+  });
+  it('replays a native question and its options after the stream ends', () => {
+    const run = registerActiveRun({ requestId: 'next-turn-question', abort: new AbortController() });
+    const ask = { type: 'ask', question: '选择输出格式', options: ['CSV', 'TSV'] };
+    pushRunEvent(run, ask);
+    pushRunEvent(run, { type: 'done', content: '__ASK__' });
+    finishActiveRun(run, 'done', '');
+    expect(replayRunEvents(run)).toEqual([ask, { type: 'done', content: '__ASK__' }]);
   });
   it('preserves actionable approvals across truncation but never replays settled approvals', () => {
     const run = registerActiveRun({ requestId: 'approval-replay', abort: new AbortController() });
@@ -112,6 +121,26 @@ describe('activeRuns（后台 AI 运行登记处）', () => {
     });
 
     finishActiveRun(runB, 'done', 'done');
+  });
+
+  it('tracks multi-step thoughtSteps and preserves evicted content/reasoning on replay past 500 events', () => {
+    const run = registerActiveRun({ requestId: 'r-thoughts', conversationId: 'conv-t', abort: new AbortController() });
+    pushRunEvent(run, { type: 'reasoning', content: '步骤一思考', step: 1 });
+    pushRunEvent(run, { type: 'content', content: '前缀输出' });
+    pushRunEvent(run, { type: 'tool_call', name: 'run_command', args: { command: 'bjobs' } });
+    pushRunEvent(run, { type: 'reasoning', content: '步骤二思考', step: 2 });
+    for (let i = 0; i < 520; i += 1) {
+      pushRunEvent(run, { type: 'status', i });
+    }
+    expect(run.thoughtSteps).toEqual([
+      { step: 1, content: '步骤一思考' },
+      { step: 2, content: '步骤二思考' },
+    ]);
+    const replayed = replayRunEvents(run);
+    expect(replayed.some(e => e.type === 'reasoning' && e.step === 1 && e.content === '步骤一思考')).toBe(true);
+    expect(replayed.some(e => e.type === 'reasoning' && e.step === 2 && e.content === '步骤二思考')).toBe(true);
+    expect(replayed.some(e => e.type === 'content' && e.content === '前缀输出')).toBe(true);
+    finishActiveRun(run, 'done', 'ok');
   });
 });
 

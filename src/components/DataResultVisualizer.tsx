@@ -1,7 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  ArrowDown,
-  ArrowUp,
   BarChart3,
   BookOpen,
   Check,
@@ -11,18 +9,19 @@ import {
   Code2,
   Copy,
   Dna,
-  Download,
   ExternalLink,
   FlaskConical,
   Globe,
   Layers,
   MessageSquare,
   Microscope,
-  Search,
   Sparkles,
   Table2,
 } from 'lucide-react';
 import { highlightCode } from './codeHighlight';
+import { collectResultTables, fieldPath, fieldTable, humanizeValue, isPlainObject, prettifyFieldLabel } from './dataResultTables';
+import ResultTableExplorer from './ResultTableExplorer';
+export { humanizeValue } from './dataResultTables';
 import BioVisualGallery, {
   proxyBioImageUrl,
   type FederatedVisualAsset,
@@ -55,12 +54,6 @@ interface ChartSpec {
   title: string;
   kind: 'bar' | 'donut' | 'heatmap';
   bars: ChartBar[];
-}
-
-interface ExtractedTable {
-  sourceKey: string;
-  rows: Array<Record<string, unknown>>;
-  columns: string[];
 }
 
 interface GenomicLocusInfo {
@@ -118,110 +111,15 @@ interface LiteratureInfo {
 }
 
 const CHART_COLORS = [
-  '#7c3aed',
-  '#059669',
   '#0284c7',
+  '#0d9488',
+  '#0369a1',
   '#d97706',
   '#db2777',
   '#4f46e5',
   '#0d9488',
   '#ea580c',
 ];
-
-const FIELD_LABELS: Record<string, string> = {
-  id: 'ID',
-  _id: '记录 ID',
-  gene_id: '基因 ID',
-  gene: '基因',
-  symbol: '基因符号',
-  display_name: '显示名称',
-  name: '名称',
-  pref_name: '首选名称',
-  title: '标题',
-  full_name: '全称',
-  description: '功能描述',
-  summary: '摘要说明',
-  abstract: '摘要',
-  biotype: '生物类型',
-  type_of_gene: '基因类型',
-  type: '类型',
-  category: '类别',
-  source: '数据来源',
-  database: '数据库',
-  databaseName: '数据库',
-  species: '物种',
-  organism: '物种',
-  taxid: '分类号 (TaxID)',
-  chromosome: '染色体',
-  chr: '染色体',
-  seq_region_name: '染色体/区段',
-  start: '起始位点',
-  end: '终止位点',
-  strand: '链方向',
-  assembly_name: '参考基因组',
-  iwgsc_v2: 'RefSeq v2.1',
-  iwgsc_v1: 'RefSeq v1.1',
-  subgenome: '亚基因组',
-  primaryAccession: 'UniProt 登录号',
-  uniProtkbId: 'UniProt 条目名',
-  rcsb_id: 'PDB 编号',
-  uniprotAccession: 'UniProt 登录号',
-  globalMetricValue: '平均 pLDDT',
-  entrezgene: 'NCBI Gene ID',
-  hgnc_id: 'HGNC ID',
-  stId: 'Reactome ID',
-  CID: 'PubChem CID',
-  molecule_chembl_id: 'ChEMBL ID',
-  MolecularFormula: '分子式',
-  full_molformula: '分子式',
-  MolecularWeight: '分子量',
-  full_mwt: '分子量',
-  CanonicalSMILES: 'Canonical SMILES',
-  canonical_smiles: 'Canonical SMILES',
-  alogp: 'LogP',
-  XLogP: 'XLogP',
-  pmid: 'PubMed ID',
-  pmcid: 'PMC ID',
-  doi: 'DOI',
-  pubYear: '发表年份',
-  citedByCount: '被引次数',
-  journalTitle: '期刊',
-  total: '总记录数',
-  count: '命中数量',
-  total_hits: '总命中数',
-  present: '存在样本数',
-  absent: '缺失样本数',
-  frequency: '频率',
-  score: '匹配分',
-  _score: '相关度分',
-  status: '状态',
-  url: '链接',
-  homepage: '主页',
-  ENTRY: 'KEGG 编号',
-  NAME: '名称',
-  DEFINITION: '定义',
-  ORTHOLOGY: '直系同源 (KO)',
-  ORGANISM: '物种',
-  PATHWAY: '关联通路',
-  MODULE: '功能模块',
-  DISEASE: '相关疾病',
-  CLASS: '分类层级',
-  DBLINKS: '外部库映射',
-};
-
-function prettifyFieldLabel(key: string): string {
-  if (FIELD_LABELS[key]) return FIELD_LABELS[key];
-  const last = key.includes('.') ? key.slice(key.lastIndexOf('.') + 1) : key;
-  if (FIELD_LABELS[last]) return FIELD_LABELS[last];
-  return last
-    .replace(/([a-z])([A-Z])/g, '$1 $2')
-    .replace(/[_-]+/g, ' ')
-    .replace(/\b\w/g, c => c.toUpperCase());
-}
-
-function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return !!v && typeof v === 'object' && !Array.isArray(v);
-}
 
 /** Parse KEGG flatfile text (ENTRY / NAME / DEFINITION / PATHWAY ...) into structured object */
 function tryParseKeggFlatfile(raw: string): Record<string, unknown> | null {
@@ -264,10 +162,10 @@ function tryParseKeggFlatfile(raw: string): Record<string, unknown> | null {
 
 /** Parse tab-separated text (e.g. KEGG list/find, STRING TSV) into structured records */
 function tryParseTsvText(raw: string): { rows: Array<Record<string, unknown>>; format: 'tsv' } | null {
-  const lines = raw.split(/\r?\n/).map(l => l.trimEnd()).filter(l => l.trim().length > 0);
+  const lines = raw.split(/\r?\n/).filter(l => l.trim().length > 0);
   if (lines.length < 2) return null;
   const firstCols = lines[0].split('\t');
-  if (firstCols.length < 2 || firstCols.length > 20) return null;
+  if (firstCols.length < 2 || firstCols.length > 256) return null;
 
   const sampleLines = lines.slice(0, Math.min(lines.length, 30));
   const consistent = sampleLines.filter(l => l.split('\t').length === firstCols.length).length;
@@ -284,9 +182,9 @@ function tryParseTsvText(raw: string): { rows: Array<Record<string, unknown>>; f
   const startIdx = looksLikeDataRow ? 0 : 1;
 
   const rows: Array<Record<string, unknown>> = [];
-  for (let i = startIdx; i < Math.min(lines.length, 300); i++) {
+  for (let i = startIdx; i < lines.length; i++) {
     const parts = lines[i].split('\t');
-    const row: Record<string, unknown> = {};
+    const row: Record<string, unknown> = Object.create(null);
     headers.forEach((h, idx) => {
       row[h] = (parts[idx] ?? '').trim();
     });
@@ -296,80 +194,21 @@ function tryParseTsvText(raw: string): { rows: Array<Record<string, unknown>>; f
 }
 
 function tryParseStructured(data: unknown, text?: string): unknown {
-  if (data !== undefined && data !== null) {
-    if (typeof data === 'string') {
-      const t = data.trim();
-      if ((t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']'))) {
-        try { return JSON.parse(t); } catch { /* fall through */ }
-      }
-      const kegg = tryParseKeggFlatfile(t);
-      if (kegg) return kegg;
-      const tsv = tryParseTsvText(t);
-      if (tsv) return { records: tsv.rows, total: tsv.rows.length };
-      return data;
-    }
-    return data;
+  const raw = data ?? text ?? null;
+  if (typeof raw !== 'string') return raw;
+  const t = raw.trim().replace(/^```(?:json|tsv)?\s*\r?\n([\s\S]*?)\r?\n```$/i, '$1');
+  if ((t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']'))) {
+    try { return JSON.parse(t); } catch { /* fall through */ }
   }
-  if (typeof text === 'string') {
-    const t = text.trim();
-    if ((t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']'))) {
-      try { return JSON.parse(t); } catch { /* fall through */ }
-    }
-    const kegg = tryParseKeggFlatfile(t);
-    if (kegg) return kegg;
-    const tsv = tryParseTsvText(t);
-    if (tsv) return { records: tsv.rows, total: tsv.rows.length };
-    return text;
+  const kegg = tryParseKeggFlatfile(t);
+  if (kegg) return kegg;
+  const tsv = tryParseTsvText(raw.includes('```') ? t : raw);
+  if (tsv) return { records: tsv.rows };
+  const lines = t.split(/\r?\n/).filter(line => line.trim());
+  if (lines.length > 1 && lines.every(line => /^\s*(?:[-*•]|\d+[.)])\s+\S+/.test(line))) {
+    return lines.map(line => line.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '').trim());
   }
-  return null;
-}
-
-/** Human-readable single-line representation for any nested bio object (NEVER dumps raw JSON!) */
-export function humanizeValue(value: unknown, depth = 0): string {
-  if (value === null || value === undefined || value === '') return '—';
-  if (typeof value === 'string') return value.trim() || '—';
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) return String(value);
-    if (Math.abs(value) >= 1000 && Number.isInteger(value)) return value.toLocaleString();
-    return Number.isInteger(value) ? String(value) : String(Math.round(value * 1000) / 1000);
-  }
-  if (typeof value === 'boolean') return value ? '是' : '否';
-  if (Array.isArray(value)) {
-    if (value.length === 0) return '—';
-    const items = value
-      .slice(0, 4)
-      .map(item => humanizeValue(item, depth + 1))
-      .filter(s => s && s !== '—');
-    if (items.length === 0) return `${value.length} 项`;
-    return items.join(' · ') + (value.length > 4 ? ` (+${value.length - 4})` : '');
-  }
-  if (isPlainObject(value)) {
-    if (depth > 3) return `${Object.keys(value).length} 个字段`;
-    // Genomic coordinate object
-    if ((value.chr || value.chromosome || value.seq_region_name) && value.start !== undefined && value.end !== undefined) {
-      const chr = String(value.chr || value.chromosome || value.seq_region_name);
-      return `${chr.startsWith('chr') ? chr : `chr${chr}`}:${Number(value.start).toLocaleString()}-${Number(value.end).toLocaleString()}`;
-    }
-    // UniProt-style nested wrappers
-    if (typeof value.value === 'string' || typeof value.value === 'number') return humanizeValue(value.value, depth + 1);
-    if (isPlainObject(value.recommendedName)) return humanizeValue(value.recommendedName, depth + 1);
-    if (isPlainObject(value.fullName)) return humanizeValue(value.fullName, depth + 1);
-    // Common named fields
-    for (const k of ['scientificName', 'displayName', 'display_name', 'pref_name', 'fullName', 'name', 'title', 'label', 'symbol', 'geneName', 'text', 'description', 'id', 'accession', 'term']) {
-      if (value[k] !== undefined && value[k] !== null && value[k] !== '') {
-        const rendered = humanizeValue(value[k], depth + 1);
-        if (rendered && rendered !== '—') return rendered;
-      }
-    }
-    // Compact key: val summary (no curly braces!)
-    const pairs = Object.entries(value)
-      .filter(([, v]) => v !== null && v !== undefined && v !== '' && typeof v !== 'object')
-      .slice(0, 3)
-      .map(([k, v]) => `${prettifyFieldLabel(k)}: ${humanizeValue(v, depth + 1)}`);
-    if (pairs.length > 0) return pairs.join(' · ');
-    return `${Object.keys(value).length} 个属性`;
-  }
-  return String(value);
+  return raw;
 }
 
 function detectFasta(parsed: unknown, rawText?: string): { header: string; seq: string } | null {
@@ -834,50 +673,6 @@ function formatChemicalFormula(formula: string): React.ReactNode {
   );
 }
 
-function extractPrimaryTable(parsed: unknown): ExtractedTable | null {
-  const candidateArrays: Array<{ key: string; rows: Array<Record<string, unknown>> }> = [];
-
-  const collect = (node: unknown, pathKey: string, depth: number) => {
-    if (depth > 3 || !node) return;
-    if (Array.isArray(node)) {
-      const objRows = node.filter(isPlainObject);
-      if (objRows.length > 0 && objRows.length >= node.length * 0.5) {
-        candidateArrays.push({ key: pathKey || 'records', rows: objRows });
-      }
-      return;
-    }
-    if (isPlainObject(node)) {
-      for (const [k, v] of Object.entries(node)) {
-        collect(v, pathKey ? `${pathKey}.${k}` : k, depth + 1);
-      }
-    }
-  };
-
-  collect(parsed, '', 0);
-  if (candidateArrays.length === 0) return null;
-
-  const preferredKeys = /(?:results|result|hits|docs|genes|mutants|qtls|qtl|associations|homoeologues|homologs|orthologues|cultivars|haplotypes|papers|articles|sources|candidates|records|molecules|entries|pathways|PATHWAY|MODULE|data|items|Properties)$/i;
-  candidateArrays.sort((a, b) => {
-    const ap = preferredKeys.test(a.key) ? 1 : 0;
-    const bp = preferredKeys.test(b.key) ? 1 : 0;
-    if (ap !== bp) return bp - ap;
-    return b.rows.length - a.rows.length;
-  });
-
-  const best = candidateArrays[0];
-  const colCounts = new Map<string, number>();
-  for (const row of best.rows.slice(0, 40)) {
-    for (const [k, v] of Object.entries(row)) {
-      if (v !== null && v !== undefined && v !== '') {
-        colCounts.set(k, (colCounts.get(k) || 0) + 1);
-      }
-    }
-  }
-  const columns = [...colCounts.keys()].slice(0, 10);
-  if (columns.length === 0) return null;
-  return { sourceKey: best.key, rows: best.rows, columns };
-}
-
 function subgenomeColor(label: string, idx: number): string {
   if (/^\d?A$/i.test(label) || /chr\dA/i.test(label)) return '#d97706';
   if (/^\d?B$/i.test(label) || /chr\dB/i.test(label)) return '#0284c7';
@@ -892,13 +687,13 @@ function subgenomeBadgeClass(text: string): string {
   return 'border-accent/35 bg-accent/12 text-accent';
 }
 
-function extractCharts(parsed: unknown, table: ExtractedTable | null): ChartSpec[] {
+function extractCharts(parsed: unknown): ChartSpec[] {
   const charts: ChartSpec[] = [];
 
   const scanObj = (obj: Record<string, unknown>, prefix = '') => {
     const present = Number(obj.present ?? obj.present_count ?? obj.n_present);
     const absent = Number(obj.absent ?? obj.absent_count ?? obj.n_absent);
-    if (Number.isFinite(present) && Number.isFinite(absent) && present + absent > 0) {
+    if (Number.isFinite(present) && Number.isFinite(absent) && present >= 0 && absent >= 0 && present + absent > 0) {
       const total = present + absent;
       charts.push({
         title: prefix ? `${prettifyFieldLabel(prefix)} 存在/缺失占比 (PAV)` : '泛基因组存在/缺失占比 (PAV)',
@@ -916,9 +711,11 @@ function extractCharts(parsed: unknown, table: ExtractedTable | null): ChartSpec
           const sorted = entries.sort((a, b) => Number(b[1]) - Number(a[1])).slice(0, 14);
           const max = Math.max(...sorted.map(([, val]) => Number(val)), 1);
           const isExpressionLike = /expr|tpm|fpkm|tissue|stage|condition|heat/i.test(k);
+          // Coordinates, sequence length and mass, or pagination are not parts of a whole.
+          if (!isExpressionLike && !/count|distribution|frequency|by_|histogram|分类|分布/i.test(k)) continue;
           charts.push({
             title: prettifyFieldLabel(k),
-            kind: isExpressionLike ? 'heatmap' : sorted.length <= 5 ? 'donut' : 'bar',
+            kind: isExpressionLike ? 'heatmap' : 'bar',
             bars: sorted.map(([label, val], idx) => ({
               label,
               value: Number(val),
@@ -938,72 +735,18 @@ function extractCharts(parsed: unknown, table: ExtractedTable | null): ChartSpec
     }
   }
 
-  if (table && table.rows.length >= 2) {
-    const groupKey = table.columns.find(c =>
-      /^(?:chr|chromosome|subgenome|genome|effect|consequence|category|source|database|type|biotype|type_of_gene|trait|species|pubYear|status)$/i.test(c),
-    );
-    if (groupKey) {
-      const counts = new Map<string, number>();
-      for (const row of table.rows) {
-        const label = humanizeValue(row[groupKey]);
-        const key = label === '—' ? '未知' : label;
-        counts.set(key, (counts.get(key) || 0) + 1);
-      }
-      if (counts.size >= 2 && counts.size <= 30) {
-        const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12);
-        const max = Math.max(...sorted.map(x => x[1]), 1);
-        charts.push({
-          title: `按${prettifyFieldLabel(groupKey)}分布（共 ${table.rows.length} 条）`,
-          kind: sorted.length <= 6 ? 'donut' : 'bar',
-          bars: sorted.map(([label, val], idx) => ({
-            label,
-            value: val,
-            max,
-            detail: `${((val / table.rows.length) * 100).toFixed(0)}%`,
-            color: subgenomeColor(label, idx),
-          })),
-        });
-      }
-    }
-
-    const labelKey = table.columns.find(c => /^(?:name|title|gene|gene_id|symbol|source|database|tissue|trait|cultivar|id|marker|snp|primaryAccession|molecule_chembl_id)$/i.test(c));
-    const numKey = table.columns.find(c =>
-      /^(?:count|records|total|tpm|fpkm|expression|score|_score|lod|r2|pve|neg_log10_p|log10p|identity|bitscore|hits|citedByCount|cited_by_count|n_genes|n_records)$/i.test(c),
-    );
-    if (labelKey && numKey) {
-      const pairs = table.rows
-        .map(r => ({ label: humanizeValue(r[labelKey]), value: Number(r[numKey]) }))
-        .filter(p => p.label && p.label !== '—' && Number.isFinite(p.value) && p.value > 0)
-        .sort((a, b) => b.value - a.value)
-        .slice(0, 10);
-      if (pairs.length >= 2) {
-        const max = Math.max(...pairs.map(p => p.value), 1);
-        charts.push({
-          title: `${prettifyFieldLabel(numKey)} 排行 Top ${pairs.length}`,
-          kind: 'bar',
-          bars: pairs.map((p, idx) => ({
-            label: p.label,
-            value: p.value,
-            max,
-            color: CHART_COLORS[idx % CHART_COLORS.length],
-          })),
-        });
-      }
-    }
-  }
-
   return charts.slice(0, 3);
 }
 
-function extractKpis(parsed: unknown, table: ExtractedTable | null): Array<{ label: string; value: string }> {
-  const kpis: Array<{ label: string; value: string }> = [];
+function extractKpis(parsed: unknown) {
+  const kpis: Array<{ key: string; label: string; value: string }> = [];
   const seen = new Set<string>();
-  const pushKpi = (label: string, value: unknown) => {
+  const pushKpi = (key: string, label: string, value: unknown) => {
     if (kpis.length >= 6 || seen.has(label) || value === undefined || value === null || value === '') return;
     const s = humanizeValue(value);
     if (s && s !== '—' && s.length <= 48) {
       seen.add(label);
-      kpis.push({ label, value: s });
+      kpis.push({ key, label, value: s });
     }
   };
 
@@ -1040,7 +783,7 @@ function extractKpis(parsed: unknown, table: ExtractedTable | null): Array<{ lab
       ['absent', '缺失数'],
     ];
     for (const [k, label] of keyMap) {
-      if (parsed[k] !== undefined) pushKpi(label, parsed[k]);
+      if (parsed[k] !== undefined) pushKpi(k, label, parsed[k]);
     }
     // Unwrap single wrapper objects like { esearchresult: { count: '1', ... } }
     if (kpis.length === 0) {
@@ -1048,13 +791,10 @@ function extractKpis(parsed: unknown, table: ExtractedTable | null): Array<{ lab
       if (keys.length === 1 && isPlainObject(parsed[keys[0]])) {
         const inner = parsed[keys[0]] as Record<string, unknown>;
         for (const [k, label] of keyMap) {
-          if (inner[k] !== undefined) pushKpi(label, inner[k]);
+          if (inner[k] !== undefined) pushKpi(k, label, inner[k]);
         }
       }
     }
-  }
-  if (table && !seen.has('总记录数') && !seen.has('命中数') && !seen.has('总命中')) {
-    pushKpi('记录条数', table.rows.length);
   }
   return kpis.slice(0, 6);
 }
@@ -1184,8 +924,8 @@ function DonutChart({ chart }: { chart: ChartSpec }) {
                 <span className="truncate" title={bar.label}>{bar.label}</span>
               </span>
               <span className="shrink-0 font-mono text-[11px] tabular-nums text-scholar-100">
-                {Number.isInteger(bar.value) ? bar.value : bar.value.toFixed(2)}
-                <span className="ml-1 text-scholar-400">({bar.detail || `${pct}%`})</span>
+                {bar.value}
+                <span className="ml-1 text-scholar-200">({bar.detail || `${pct}%`})</span>
               </span>
             </div>
           );
@@ -1211,9 +951,9 @@ function HeatmapChart({ chart }: { chart: ChartSpec }) {
             <span className="truncate text-[11px] text-scholar-200" title={bar.label}>{bar.label}</span>
             <div className="mt-1 flex items-baseline justify-between gap-1">
               <span className="font-mono text-xs font-semibold tabular-nums text-scholar-50">
-                {Number.isInteger(bar.value) ? bar.value : bar.value.toFixed(2)}
+                {bar.value}
               </span>
-              <span className="font-mono text-[10px] text-scholar-400">{Math.round(intensity * 100)}%</span>
+              <span className="font-mono text-[10px] text-scholar-200">{Math.round(intensity * 100)}%</span>
             </div>
           </div>
         );
@@ -1382,7 +1122,7 @@ function ProteinStructureCard({
                 {protein.plddt.toFixed(1)}
               </text>
             </svg>
-            <span className="text-[10px] text-scholar-400">pLDDT · {plddtLabel}</span>
+            <span className="text-[10px] text-scholar-200">pLDDT · {plddtLabel}</span>
           </div>
         )}
 
@@ -1483,7 +1223,7 @@ function CompoundCard({
 
           {lipinskiChecks.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] text-scholar-400">成药性 (Lipinski):</span>
+              <span className="text-[11px] text-scholar-200">成药性 (Lipinski):</span>
               {lipinskiChecks.map(c => (
                 <span
                   key={c.label}
@@ -1503,7 +1243,7 @@ function CompoundCard({
 
           {compound.smiles && (
             <div className="flex items-center gap-2 rounded-lg trace-code-surface px-2.5 py-1.5 text-[11px]">
-              <span className="shrink-0 text-[10px] text-scholar-400">SMILES</span>
+              <span className="shrink-0 text-[10px] text-scholar-200">SMILES</span>
               <code className="min-w-0 flex-1 truncate">{compound.smiles}</code>
               <button
                 type="button"
@@ -1665,7 +1405,7 @@ function StructuredObjectViewer({
                 key={k}
                 className={`flex flex-col gap-0.5 rounded-lg border border-scholar-700/55 bg-scholar-900/65 px-2.5 py-1.5 ${isLong ? 'sm:col-span-2' : ''}`}
               >
-                <span className="text-[10px] font-medium text-scholar-400" title={k}>
+                <span className="text-[10px] font-medium text-scholar-200" title={k}>
                   {prettifyFieldLabel(k)}
                 </span>
                 {isUrl ? (
@@ -1697,7 +1437,7 @@ function StructuredObjectViewer({
         <div className="flex flex-col gap-2">
           {primitiveArrays.slice(0, 8).map(([k, arr]) => (
             <div key={k} className="rounded-lg border border-scholar-700/55 bg-scholar-900/55 px-2.5 py-2">
-              <div className="mb-1 text-[10px] font-medium text-scholar-400">
+              <div className="mb-1 text-[10px] font-medium text-scholar-200">
                 {prettifyFieldLabel(k)} <span className="font-mono">({arr.length})</span>
               </div>
               <div className="flex flex-wrap gap-1">
@@ -1707,7 +1447,7 @@ function StructuredObjectViewer({
                   </span>
                 ))}
                 {arr.length > 24 && (
-                  <span className="px-1.5 py-0.5 text-[10px] text-scholar-400">+{arr.length - 24} 项</span>
+                  <span className="px-1.5 py-0.5 text-[10px] text-scholar-200">+{arr.length - 24} 项</span>
                 )}
               </div>
             </div>
@@ -1734,13 +1474,13 @@ function StructuredObjectViewer({
                   onClick={() => setOpenSections(prev => ({ ...prev, [k]: !isOpen }))}
                   className="flex w-full items-center gap-2 px-2.5 py-2 text-left text-xs hover:bg-scholar-800/50"
                 >
-                  {isOpen ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-accent" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-scholar-400" />}
+                  {isOpen ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-accent" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-scholar-200" />}
                   <Layers className="h-3.5 w-3.5 shrink-0 text-accent/80" />
                   <span className="font-medium text-scholar-100">{prettifyFieldLabel(k)}</span>
-                  <span className="font-mono text-[10px] text-scholar-400">{k}</span>
+                  <span className="font-mono text-[10px] text-scholar-200">{k}</span>
                   <span className="rounded-full bg-scholar-800 px-1.5 py-0.5 font-mono text-[10px] text-scholar-300">{countLabel}</span>
                   {!isOpen && summaryPreview && (
-                    <span className="ml-auto truncate max-w-[42%] text-[11px] text-scholar-400">{summaryPreview}</span>
+                    <span className="ml-auto truncate max-w-[42%] text-[11px] text-scholar-200">{summaryPreview}</span>
                   )}
                 </button>
                 {isOpen && (
@@ -1757,7 +1497,7 @@ function StructuredObjectViewer({
                           ),
                         )}
                         {(v as unknown[]).length > 12 && (
-                          <p className="text-[11px] text-scholar-400">… 其余 {(v as unknown[]).length - 12} 条可在“表格”或“JSON”页查看</p>
+                          <p className="text-[11px] text-scholar-200">… 其余 {(v as unknown[]).length - 12} 条可在“表格”或“JSON”页查看</p>
                         )}
                       </div>
                     ) : (
@@ -1787,9 +1527,8 @@ export default function DataResultVisualizer({
   compact = false,
 }: DataResultVisualizerProps) {
   const parsed = useMemo(() => tryParseStructured(data, text), [data, text]);
-  const table = useMemo(() => extractPrimaryTable(parsed), [parsed]);
-  const charts = useMemo(() => extractCharts(parsed, table), [parsed, table]);
-  const kpis = useMemo(() => extractKpis(parsed, table), [parsed, table]);
+  const charts = useMemo(() => extractCharts(parsed), [parsed]);
+  const kpis = useMemo(() => extractKpis(parsed), [parsed]);
   const geneHighlights = useMemo(() => extractGeneHighlights(parsed), [parsed]);
   const fasta = useMemo(() => detectFasta(parsed, text), [parsed, text]);
   const genomicLocus = useMemo(() => extractGenomicLocus(parsed), [parsed]);
@@ -1798,7 +1537,22 @@ export default function DataResultVisualizer({
   const literature = useMemo(() => extractLiterature(parsed), [parsed]);
   const externalVisuals = useMemo(() => extractExternalVisualAssets(parsed, sourceUrl), [parsed, sourceUrl]);
 
-  const structuredRoot = useMemo(() => (isPlainObject(parsed) ? parsed : null), [parsed]);
+  const hasDomainCard = Boolean(genomicLocus || proteinStructure || compound || literature || fasta || charts.length);
+  const { tables, metadata: structuredRoot } = useMemo(() => {
+    const result = collectResultTables(parsed);
+    if (!result.tables.length && result.metadata && !hasDomainCard) {
+      const fields = fieldTable(result.metadata);
+      if (fields) return { tables: [fields], metadata: null };
+    }
+    if (result.metadata && kpis.length) {
+      const extra = Object.entries(result.metadata).filter(([key, value]) =>
+        typeof value === 'object' || !kpis.some(kpi => kpi.key === key));
+      return { tables: result.tables, metadata: extra.length ? Object.fromEntries(extra) : null };
+    }
+    return result;
+  }, [parsed, hasDomainCard, kpis]);
+  const [tableIndex, setTableIndex] = useState(0);
+  const table = tables[tableIndex] ?? tables[0];
   const hasVisual = Boolean(
     kpis.length > 0 ||
     charts.length > 0 ||
@@ -1815,50 +1569,25 @@ export default function DataResultVisualizer({
   );
 
   const [view, setView] = useState<ViewTab>(hasVisual ? 'visual' : 'raw');
-  const [tableFilter, setTableFilter] = useState('');
-  const [sortCol, setSortCol] = useState<string>('');
-  const [sortAsc, setSortAsc] = useState(true);
   const [copied, setCopied] = useState(false);
 
   // Reset to visual mode automatically whenever a new query result arrives
   useEffect(() => {
     setView(hasVisual ? 'visual' : 'raw');
-    setTableFilter('');
-    setSortCol('');
+    setTableIndex(0);
   }, [data, text, hasVisual]);
 
   const rawString = useMemo(() => {
     if (data !== undefined && data !== null && typeof data === 'object') {
       return JSON.stringify(data, null, 2);
     }
+    if (typeof data === 'string') return data;
+    if (typeof text === 'string' && text.length > 0) return text;
     if (parsed !== null && typeof parsed === 'object') {
       return JSON.stringify(parsed, null, 2);
     }
-    return text || (parsed !== null ? String(parsed) : '');
+    return parsed !== null ? String(parsed) : '';
   }, [data, parsed, text]);
-
-  const filteredSortedRows = useMemo(() => {
-    if (!table) return [];
-    const q = tableFilter.trim().toLowerCase();
-    const rows = q
-      ? table.rows.filter(r => table.columns.some(col => humanizeValue(r[col]).toLowerCase().includes(q)))
-      : [...table.rows];
-    if (sortCol) {
-      rows.sort((a, b) => {
-        const av = a[sortCol];
-        const bv = b[sortCol];
-        const an = Number(av);
-        const bn = Number(bv);
-        if (Number.isFinite(an) && Number.isFinite(bn)) {
-          return sortAsc ? an - bn : bn - an;
-        }
-        return sortAsc
-          ? humanizeValue(av).localeCompare(humanizeValue(bv))
-          : humanizeValue(bv).localeCompare(humanizeValue(av));
-      });
-    }
-    return rows.slice(0, 120);
-  }, [table, tableFilter, sortCol, sortAsc]);
 
   const handleCopy = () => {
     navigator.clipboard?.writeText(fasta ? `>${fasta.header}\n${fasta.seq}` : rawString).catch(() => {});
@@ -1866,50 +1595,25 @@ export default function DataResultVisualizer({
     setTimeout(() => setCopied(false), 1600);
   };
 
-  const handleExportCsv = () => {
-    if (!table) return;
-    const esc = (v: unknown) => {
-      const s = humanizeValue(v);
-      return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-    };
-    const headerLine = table.columns.map(esc).join(',');
-    const bodyLines = table.rows.map(r => table.columns.map(c => esc(r[c])).join(','));
-    const csv = `\uFEFF${[headerLine, ...bodyLines].join('\n')}`;
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${(title || 'bio-result').replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]+/g, '_')}.csv`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  };
-
   const openLink = (url: string, linkTitle?: string) => {
     if (onOpenWebPanel) onOpenWebPanel(url, linkTitle);
     else window.open(url, '_blank', 'noopener,noreferrer');
   };
 
-  const toggleSort = (col: string) => {
-    if (sortCol === col) setSortAsc(prev => !prev);
-    else {
-      setSortCol(col);
-      setSortAsc(true);
-    }
-  };
-
   const effectiveView: ViewTab = view === 'table' && !table ? 'visual' : view;
-  const hasDomainCard = Boolean(genomicLocus || proteinStructure || compound || literature);
+  const isJson = typeof parsed === 'object' && parsed !== null &&
+    (typeof data === 'object' && data !== null || /^\s*[\[{]/.test(rawString));
 
   return (
     <div
-      className={`flex flex-col gap-3 rounded-xl border border-scholar-700/80 bg-scholar-950/90 ${compact ? 'p-2.5' : 'p-3.5'}`}
+      className={`flex min-w-0 flex-col gap-3 rounded-xl border border-scholar-700/80 bg-scholar-950/90 ${compact ? 'p-2.5' : 'p-3.5'}`}
       data-testid="data-result-visualizer"
     >
       {/* Header bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-scholar-700/60 pb-2">
         <div className="min-w-0">
           {title && <div className="truncate text-xs font-semibold text-scholar-50">{title}</div>}
-          <div className="flex flex-wrap items-center gap-2 text-[11px] text-scholar-400">
+          <div className="flex flex-wrap items-center gap-2 text-[11px] text-scholar-200">
             {subtitle && <span className="truncate">{subtitle}</span>}
             {statusCode !== undefined && (
               <span className="rounded border bio-pill-emerald px-1.5 py-0.5 font-mono text-[10px] font-medium">
@@ -1935,7 +1639,7 @@ export default function DataResultVisualizer({
               type="button"
               onClick={() => setView('visual')}
               className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
-                effectiveView === 'visual' ? 'bg-accent/20 text-scholar-50 font-medium' : 'text-scholar-400 hover:text-scholar-200'
+                effectiveView === 'visual' ? 'bg-accent/20 text-scholar-50 font-medium' : 'text-scholar-200 hover:text-scholar-200'
               }`}
             >
               <BarChart3 className="h-3 w-3" /> 可视化
@@ -1945,7 +1649,7 @@ export default function DataResultVisualizer({
                 type="button"
                 onClick={() => setView('table')}
                 className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
-                  effectiveView === 'table' ? 'bg-accent/20 text-scholar-50 font-medium' : 'text-scholar-400 hover:text-scholar-200'
+                  effectiveView === 'table' ? 'bg-accent/20 text-scholar-50 font-medium' : 'text-scholar-200 hover:text-scholar-200'
                 }`}
               >
                 <Table2 className="h-3 w-3" /> 表格 ({table.rows.length})
@@ -1955,10 +1659,10 @@ export default function DataResultVisualizer({
               type="button"
               onClick={() => setView('raw')}
               className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
-                effectiveView === 'raw' ? 'bg-accent/20 text-scholar-50 font-medium' : 'text-scholar-400 hover:text-scholar-200'
+                effectiveView === 'raw' ? 'bg-accent/20 text-scholar-50 font-medium' : 'text-scholar-200 hover:text-scholar-200'
               }`}
             >
-              <Code2 className="h-3 w-3" /> JSON
+              <Code2 className="h-3 w-3" /> {isJson ? 'JSON' : '原文'}
             </button>
           </div>
 
@@ -1977,7 +1681,7 @@ export default function DataResultVisualizer({
               type="button"
               onClick={() =>
                 onAskAi(
-                  `请结合以下数据库/MCP 返回结果（${title || '查询结果'}），为我做结构化生物学解读、提取核心结论并给出后续实验或分析建议：\n\n\`\`\`json\n${rawString.slice(0, 4200)}\n\`\`\``,
+                  `请结合以下数据库/MCP 返回结果（${title || '查询结果'}），为我做结构化生物学解读、提取核心结论并给出后续实验或分析建议：\n\n\`\`\`${isJson ? 'json' : 'text'}\n${rawString.slice(0, 4200)}\n\`\`\``,
                 )
               }
               className="btn-primary !px-2.5 !py-1 text-[11px]"
@@ -1990,16 +1694,16 @@ export default function DataResultVisualizer({
 
       {/* VISUAL VIEW */}
       {effectiveView === 'visual' && (
-        <div className="flex flex-col gap-3">
+        <div className="flex min-w-0 flex-col gap-3 empty:hidden">
           {/* KPI summary strip */}
-          {kpis.length > 0 && (
+          {kpis.length > 0 && table?.kind !== 'fields' && (
             <div className={`grid grid-cols-2 gap-2 ${compact ? 'sm:grid-cols-3' : 'sm:grid-cols-3 lg:grid-cols-6'}`}>
               {kpis.map((kpi, idx) => (
                 <div
                   key={`${kpi.label}-${idx}`}
                   className="rounded-lg border border-scholar-700/70 bg-scholar-900/75 px-2.5 py-2"
                 >
-                  <div className="text-[10px] text-scholar-400">{kpi.label}</div>
+                  <div className="text-[10px] text-scholar-200">{kpi.label}</div>
                   <div className="mt-0.5 truncate font-mono text-xs font-semibold text-scholar-50" title={kpi.value}>
                     {kpi.value}
                   </div>
@@ -2075,7 +1779,7 @@ export default function DataResultVisualizer({
                   ) : (
                     <div className="flex flex-col gap-1.5">
                       {chart.bars.map((bar, bIdx) => {
-                        const pct = Math.max(4, Math.min(100, (bar.value / Math.max(bar.max, 1e-9)) * 100));
+                        const pct = Math.max(0, Math.min(100, (bar.value / Math.max(bar.max, 1e-9)) * 100));
                         return (
                           <div key={`${bar.label}-${bIdx}`} className="flex items-center gap-2 text-[11px]">
                             <span className="w-28 shrink-0 truncate text-right font-mono text-scholar-300" title={bar.label}>
@@ -2087,7 +1791,7 @@ export default function DataResultVisualizer({
                               </svg>
                             </div>
                             <span className="w-20 shrink-0 text-right font-mono text-[10px] tabular-nums text-scholar-200">
-                              {Number.isInteger(bar.value) ? bar.value : bar.value.toFixed(2)}
+                              {bar.value}
                               {bar.detail ? ` (${bar.detail})` : ''}
                             </span>
                           </div>
@@ -2105,7 +1809,7 @@ export default function DataResultVisualizer({
             <div className="rounded-xl border border-scholar-700/70 bg-scholar-900/70 p-3">
               <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="font-mono font-medium text-scholar-100">&gt;{fasta.header}</span>
-                <span className="font-mono text-[11px] text-scholar-400">
+                <span className="font-mono text-[11px] text-scholar-200">
                   长度: {fasta.seq.length.toLocaleString()} bp/aa
                   {/^[ACGTUN]+$/i.test(fasta.seq)
                     ? ` · GC: ${(((fasta.seq.match(/[GC]/gi)?.length || 0) / fasta.seq.length) * 100).toFixed(1)}%`
@@ -2119,82 +1823,48 @@ export default function DataResultVisualizer({
             </div>
           )}
 
-          {/* Quick embedded table preview */}
-          {table && (
-            <div className="rounded-xl border border-scholar-700/70 bg-scholar-900/50 p-2.5">
-              <div className="mb-2 flex items-center justify-between gap-2">
-                <span className="text-xs font-medium text-scholar-200">
-                  结构化记录预览（{prettifyFieldLabel(table.sourceKey)} · 共 {table.rows.length} 条）
-                </span>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={handleExportCsv}
-                    className="inline-flex items-center gap-1 text-[11px] text-scholar-300 hover:text-accent"
-                  >
-                    <Download className="h-3 w-3" /> 导出 CSV
-                  </button>
-                  {table.rows.length > 8 && (
-                    <button
-                      type="button"
-                      onClick={() => setView('table')}
-                      className="text-[11px] text-accent hover:underline"
-                    >
-                      展开全部 {table.rows.length} 条 →
-                    </button>
-                  )}
-                </div>
-              </div>
-              <div className="overflow-x-auto">
-                <table className="w-full border-collapse text-left text-[11px]">
-                  <thead>
-                    <tr className="border-b border-scholar-700/70 text-scholar-400">
-                      {table.columns.slice(0, 6).map(col => (
-                        <th key={col} className="whitespace-nowrap px-2 py-1.5 font-medium">
-                          {prettifyFieldLabel(col)}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {table.rows.slice(0, 8).map((row, rIdx) => (
-                      <tr key={rIdx} className="border-b border-scholar-800/70 hover:bg-scholar-800/40">
-                        {table.columns.slice(0, 6).map(col => {
-                          const cell = humanizeValue(row[col]);
-                          const isUrl = /^https?:\/\//.test(cell);
-                          return (
-                            <td key={col} className="max-w-[220px] truncate px-2 py-1.5 font-mono text-scholar-200" title={cell}>
-                              {isUrl ? (
-                                <button
-                                  type="button"
-                                  onClick={() => openLink(cell, prettifyFieldLabel(col))}
-                                  className="inline-flex items-center gap-1 text-accent hover:underline"
-                                >
-                                  <ExternalLink className="h-3 w-3 shrink-0" /> 打开
-                                </button>
-                              ) : (
-                                cell
-                              )}
-                            </td>
-                          );
-                        })}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
+        </div>
+      )}
 
+      {table && effectiveView !== 'raw' && (
+        <div className="flex min-w-0 flex-col gap-2">
+          {tables.length > 1 && (
+            <label className="flex min-w-0 flex-wrap items-center gap-2 text-xs font-semibold text-scholar-100">
+              结果集
+              <select
+                aria-label="切换结果集"
+                className="min-w-0 max-w-full rounded-md border border-scholar-700 bg-scholar-900 px-2 py-1"
+                value={tableIndex}
+                onChange={event => setTableIndex(Number(event.target.value))}
+              >
+                {tables.map((item, i) => (
+                  <option key={i} value={i}>{fieldPath(item.sourceKey)}（{item.rows.length} 条）</option>
+                ))}
+              </select>
+            </label>
+          )}
+          <ResultTableExplorer
+            table={table}
+            title={title}
+            showSummary={!hasDomainCard || (tables.length > 1 && table.rows.length > 1)}
+            full={effectiveView === 'table'}
+            onExpand={() => setView('table')}
+            onOpenLink={openLink}
+          />
+        </div>
+      )}
+
+      {effectiveView === 'visual' && (
+        <div className="flex min-w-0 flex-col gap-3 empty:hidden">
           {/* Universal Structured Object Property Explorer (guarantees zero raw JSON walls!) */}
-          {structuredRoot && (!table || Object.keys(structuredRoot).length > 1 || !hasDomainCard) && (
+          {structuredRoot && (
             <StructuredObjectViewer obj={structuredRoot} onOpenLink={openLink} />
           )}
 
           {/* Source links */}
           {geneHighlights.links.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] text-scholar-400">关联链接：</span>
+              <span className="text-[11px] text-scholar-200">关联链接：</span>
               {geneHighlights.links.map(link => (
                 <button
                   key={link.url}
@@ -2217,89 +1887,15 @@ export default function DataResultVisualizer({
         </div>
       )}
 
-      {/* FULL TABLE VIEW */}
-      {effectiveView === 'table' && table && (
-        <div className="flex flex-col gap-2">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <label className="relative flex-1 max-w-xs">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-scholar-400" />
-              <input
-                value={tableFilter}
-                onChange={e => setTableFilter(e.target.value)}
-                placeholder="筛选表格行..."
-                className="w-full rounded-lg border border-scholar-700 bg-scholar-900 py-1 pl-8 pr-2.5 text-xs text-scholar-100 focus:outline-none focus:ring-1 focus:ring-accent/50"
-              />
-            </label>
-            <div className="flex items-center gap-2.5">
-              <span className="text-[11px] text-scholar-400">
-                显示 {filteredSortedRows.length} / {table.rows.length} 条
-              </span>
-              <button
-                type="button"
-                onClick={handleExportCsv}
-                className="btn-ghost !px-2 !py-1 text-[11px]"
-              >
-                <Download className="h-3 w-3 text-accent" /> 导出 CSV
-              </button>
-            </div>
-          </div>
-          <div className="max-h-96 overflow-auto rounded-lg border border-scholar-700/70">
-            <table className="w-full border-collapse text-left text-[11px]">
-              <thead className="sticky top-0 bg-scholar-900 text-scholar-300">
-                <tr className="border-b border-scholar-700">
-                  {table.columns.map(col => (
-                    <th key={col} className="whitespace-nowrap px-2.5 py-2 font-medium">
-                      <button
-                        type="button"
-                        onClick={() => toggleSort(col)}
-                        className="inline-flex items-center gap-1 hover:text-scholar-50"
-                      >
-                        {prettifyFieldLabel(col)}
-                        {sortCol === col && (sortAsc ? <ArrowUp className="h-3 w-3" /> : <ArrowDown className="h-3 w-3" />)}
-                      </button>
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {filteredSortedRows.map((row, idx) => (
-                  <tr key={idx} className="border-b border-scholar-800/70 hover:bg-scholar-800/40">
-                    {table.columns.map(col => {
-                      const cell = humanizeValue(row[col]);
-                      const isUrl = /^https?:\/\//.test(cell);
-                      return (
-                        <td key={col} className="max-w-[260px] truncate px-2.5 py-1.5 font-mono text-scholar-200" title={cell}>
-                          {isUrl ? (
-                            <button
-                              type="button"
-                              onClick={() => openLink(cell, prettifyFieldLabel(col))}
-                              className="inline-flex items-center gap-1 text-accent hover:underline"
-                            >
-                              <ExternalLink className="h-3 w-3 shrink-0" /> 链接
-                            </button>
-                          ) : (
-                            cell
-                          )}
-                        </td>
-                      );
-                    })}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
       {/* SYNTAX-HIGHLIGHTED RAW JSON VIEW (only when explicitly selected) */}
       {effectiveView === 'raw' && (
         <div className="trace-code-block !my-0">
           <div className="trace-code-header">
-            <span className="trace-code-lang">json</span>
+            <span className="trace-code-lang">{isJson ? 'json' : 'text'}</span>
             <span className="font-mono text-[10px]">{rawString.length.toLocaleString()} chars</span>
           </div>
           <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-all leading-relaxed">
-            <code>{rawString ? highlightCode(rawString, 'json') : '（空返回）'}</code>
+            <code>{isJson ? highlightCode(rawString, 'json') : rawString || '（空返回）'}</code>
           </pre>
         </div>
       )}

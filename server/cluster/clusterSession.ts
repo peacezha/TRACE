@@ -89,6 +89,8 @@ export class ClusterSession extends EventEmitter {
   moduleAvailable?: boolean;
   /** 探测到的直装包管理器（mamba/conda/uv/pip3） */
   installers?: string[];
+  /** 按集群账号持久化的任务优化配置（队列/账号/QOS/核数/内存/环境初始化/探测队列） */
+  jobConfig?: import('../../shared/clusterJobConfig').ClusterJobConfig;
   /** shell 通道死亡（bash 退出/通道断开）时触发 */
   onShellDead?: (reason?: string) => void;
 
@@ -149,10 +151,18 @@ export class ClusterSession extends EventEmitter {
       client.off('keyboard-interactive', onKeyboardInteractive);
     };
 
+    const absorbLateClientError = (): void => {
+      // ssh2 在握手失败或 client.end() 后的下一拍可能补发 `Connection lost before handshake`
+      // 等延迟 error 事件；保留空监听防止变成 Node uncaughtException 拖垮整个后端进程。
+    };
+
     const removeClientListeners = (): void => {
       removeAuthenticationListeners();
       client.off('error', onClientError);
       client.off('close', onClientClose);
+      if (client.listenerCount('error') === 0) {
+        client.on('error', absorbLateClientError);
+      }
       if (this.clientListenerCleanup === removeClientListeners) {
         this.clientListenerCleanup = undefined;
       }

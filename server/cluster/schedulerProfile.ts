@@ -4,6 +4,10 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { dataPath } from '../paths';
+import {
+  buildClusterJobDirectives,
+  type ClusterJobConfig,
+} from '../../shared/clusterJobConfig';
 
 export type SchedulerKind = 'lsf' | 'slurm' | 'pbs' | 'donau' | 'none' | 'unknown';
 
@@ -145,11 +149,11 @@ export async function clearSchedulerTag(key: string): Promise<void> {
   await fs.rename(tmp, file);
 }
 
-/** 注入 Agent 系统提示的调度器段落：明确当前集群的作业系统与正确命令。 */
+/** 注入 Agent 系统提示的调度器段落：明确当前集群的作业系统、专属默认配置与探测队列。 */
 export function buildSchedulerPromptSection(
   kind: SchedulerKind | undefined,
   locale: 'zh-CN' | 'en-US' = 'zh-CN',
-  env?: { hasModule?: boolean; installers?: string[] },
+  env?: { hasModule?: boolean; installers?: string[]; jobConfig?: ClusterJobConfig },
 ): string {
   if (!kind) return '';
   const en = locale === 'en-US';
@@ -194,6 +198,79 @@ export function buildSchedulerPromptSection(
     section += en
       ? `\n- Package managers available alongside modules: ${env.installers.join(', ')}. Prefer \`module load\` for software the site provides; install into the workspace only when no module exists.`
       : `\n- 除 module 外还检测到包管理器：${env.installers.join('、')}。站点已有的软件优先 module load；没有的软件才装到工作区。`;
+  }
+
+  const jobConfig = env?.jobConfig;
+  if (jobConfig) {
+    const details: string[] = [];
+    if (jobConfig.queue) {
+      details.push(en
+        ? `default ${kind === 'slurm' ? 'partition' : 'queue'}: \`${jobConfig.queue}\``
+        : `默认${kind === 'slurm' ? '分区' : '队列'}：\`${jobConfig.queue}\``);
+    }
+    if (jobConfig.account) {
+      details.push(en ? `account/project: \`${jobConfig.account}\`` : `计费账号/项目组：\`${jobConfig.account}\``);
+    }
+    if (jobConfig.qos && kind === 'slurm') {
+      details.push(`QOS: \`${jobConfig.qos}\``);
+    }
+    if (jobConfig.cores) {
+      details.push(en ? `default cores/threads: ${jobConfig.cores}` : `默认核数/线程：${jobConfig.cores}`);
+    }
+    if (jobConfig.memory) {
+      details.push(en ? `default memory: ${jobConfig.memory}` : `默认内存：${jobConfig.memory}`);
+    }
+    if (jobConfig.walltime) {
+      details.push(en ? `default walltime: ${jobConfig.walltime}` : `默认限时：${jobConfig.walltime}`);
+    }
+    if (jobConfig.accelerator) {
+      details.push(en ? `accelerator: \`${jobConfig.accelerator}\`` : `加速卡资源：\`${jobConfig.accelerator}\``);
+    }
+    if (jobConfig.workDir) {
+      details.push(en ? `preferred working dir: \`${jobConfig.workDir}\`` : `默认工作目录：\`${jobConfig.workDir}\``);
+    }
+
+    const directives = buildClusterJobDirectives(jobConfig, kind);
+    if (details.length > 0 || directives.length > 0) {
+      section += en
+        ? `\n- CLUSTER JOB DEFAULTS (user-configured for this cluster; apply to all job scripts unless overridden in the current request): ${details.join('; ') || 'see directives below'}.`
+        : `\n- 当前集群专属任务配置（用户已为该集群优化配置，编写作业脚本时必须默认遵循，除非本轮对话明确改用其他规格）：${details.join('；') || '见下方标准脚本头'}。`;
+      if (directives.length > 0) {
+        section += en
+          ? `\n  Standard job header directives:\n\`\`\`bash\n${directives.join('\n')}\n\`\`\``
+          : `\n  推荐直接复用的作业脚本头：\n\`\`\`bash\n${directives.join('\n')}\n\`\`\``;
+      }
+    }
+    if (jobConfig.envInit) {
+      section += en
+        ? `\n- CLUSTER ENV INIT (include at the start of every job script before invoking tools):\n\`\`\`bash\n${jobConfig.envInit}\n\`\`\``
+        : `\n- 集群作业环境初始化（每个作业脚本在调用生信/计算命令前必须先执行）：\n\`\`\`bash\n${jobConfig.envInit}\n\`\`\``;
+    }
+    const probed = jobConfig.probed;
+    if (probed) {
+      const probedNotes: string[] = [];
+      if (probed.queues?.length) {
+        probedNotes.push(en
+          ? `verified ${kind === 'slurm' ? 'partitions' : 'queues'}: ${probed.queues.slice(0, 20).join(', ')}`
+          : `已探测真实可用${kind === 'slurm' ? '分区' : '队列'}：${probed.queues.slice(0, 20).join('、')}`);
+      }
+      if (probed.accounts?.length) {
+        probedNotes.push(en
+          ? `verified accounts: ${probed.accounts.slice(0, 10).join(', ')}`
+          : `已探测可用计费账号：${probed.accounts.slice(0, 10).join('、')}`);
+      }
+      if (probed.cpuCount) {
+        probedNotes.push(en ? `login-node CPUs: ${probed.cpuCount}` : `登录节点核数：${probed.cpuCount}`);
+      }
+      if (probed.hasGpu) {
+        probedNotes.push(en ? 'GPU/NPU tool detected' : '检测到 GPU/NPU 设备工具');
+      }
+      if (probedNotes.length > 0) {
+        section += en
+          ? `\n- PROBED CLUSTER PROFILE (use only verified queue/partition/account names, never invent them): ${probedNotes.join('; ')}.`
+          : `\n- 集群实时探测画像（只能选用已验证存在的队列/分区/账号名称，严禁臆造）：${probedNotes.join('；')}。`;
+      }
+    }
   }
   return section;
 }

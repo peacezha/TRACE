@@ -27,13 +27,50 @@ export function selectDshEngine(opts: SelectDshEngineOptions): EngineSelection {
   if (opts.envEngine === 'legacy') return { engine: 'legacy', reason: 'env override' };
   // 正式流程（workflow run）有自有关键路径与结构化状态工具，dsh 暂不接。
   if (opts.hasWorkflowRunContext) return { engine: 'legacy', reason: 'workflow run context' };
-  if (opts.needsStructuredPlan) return { engine: 'legacy', reason: 'structured plan review' };
   // 当前 dsh sidecar 只正确配置 DeepSeek 官方 provider。其他提供方必须走
   // 内置适配器；env=dsh 也不能绕过能力约束，否则会拿 DeepSeek 路由调用错误 Key。
   if (opts.provider !== 'deepseek') return { engine: 'legacy', reason: 'provider not supported by dsh' };
   if (opts.mode !== 'agent') return { engine: 'legacy', reason: 'non-agent mode' };
   if (opts.requestedEngine === 'native') return { engine: 'legacy', reason: 'user selected native' };
+  // 结构化计划需要原生引擎的审批与恢复协议。
+  if (opts.needsStructuredPlan) return { engine: 'legacy', reason: 'structured plan review' };
   if (opts.requestedEngine === 'dsh') return { engine: 'dsh', reason: 'user selected dsh' };
   if (opts.envEngine === 'dsh') return { engine: 'dsh', reason: 'env override' };
   return { engine: 'legacy', reason: 'default (native engine since v0.4.57)' };
+}
+
+export interface AgentRouteInput extends SelectDshEngineOptions {
+  connected: boolean;
+  nativeOnly: boolean;
+  resumePlan?: unknown;
+  planReview?: string;
+  planningPolicy?: string;
+}
+
+function hasOpenPlan(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false;
+  const plan = value as { status?: string; steps?: Array<{ status?: string }> };
+  return plan.status !== 'cancelled' && Array.isArray(plan.steps)
+    && plan.steps.some(step => step && step.status !== 'done' && step.status !== 'skipped');
+}
+
+/** Resolve capabilities once before dispatch. An active plan stays with the executor that can
+ * restore its review, evidence and checkpoint, including when the user changes engine mid-task. */
+export function selectAgentEngine(input: AgentRouteInput): {
+  engine: 'native' | 'dsh' | 'langgraph';
+  reason: string;
+} {
+  if (!input.connected) return { engine: 'native', reason: 'local' };
+  if (input.nativeOnly || input.envEngine === 'legacy') return { engine: 'native', reason: 'native only' };
+  if (input.hasWorkflowRunContext) return { engine: 'native', reason: 'workflow' };
+  if (hasOpenPlan(input.resumePlan) || input.needsStructuredPlan || input.planReview === 'always'
+    || input.planningPolicy === 'always') return { engine: 'native', reason: 'structured plan review' };
+  if (input.requestedEngine === 'langgraph') {
+    const supported = input.provider !== 'kimi-oauth' && input.provider !== 'gemini';
+    return supported ? { engine: 'langgraph', reason: 'user selected langgraph' }
+      : { engine: 'native', reason: 'provider' };
+  }
+  const selection = selectDshEngine(input);
+  return selection.engine === 'dsh' ? { engine: 'dsh', reason: selection.reason }
+    : { engine: 'native', reason: selection.reason };
 }

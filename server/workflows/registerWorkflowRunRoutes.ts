@@ -16,6 +16,7 @@ import type { WorkflowRunPatch } from '../../shared/workflowRun';
 import type { WorkflowRun } from '../../shared/workflowRun';
 import { qcPauseReason, unresolvedQcFailures } from '../../shared/workflowQc';
 import type { SchedulerKind } from '../cluster/schedulerProfile';
+import type { ClusterJobConfig } from '../../shared/clusterJobConfig';
 
 export interface WorkflowRunSession {
   sessionId: string;
@@ -24,6 +25,8 @@ export interface WorkflowRunSession {
   sftp?: { fastPut: (localPath: string, remotePath: string, cb: (err?: Error) => void) => void };
   /** 当前集群调度器：脚本翻译及重跑/取消前的作业状态核实共用。 */
   scheduler?: SchedulerKind;
+  /** 按集群账号持久化的任务优化配置：补齐未指定的队列/账号/QOS/环境初始化。 */
+  clusterJobConfig?: ClusterJobConfig;
 }
 
 export type WorkflowRunChanged = (sessionId: string, run: WorkflowRun) => void;
@@ -75,7 +78,11 @@ export function registerWorkflowRunRoutes(
         }
       }
       const ready = hasRequiredEnvironment ? preflight?.ready === true : true;
-      let run = await createWorkflowRun(session.exec, session.home, workflow, sanitizeRunConfig(req.body), ready, { sftp: session.sftp, scheduler: session.scheduler });
+      let run = await createWorkflowRun(session.exec, session.home, workflow, sanitizeRunConfig(req.body), ready, {
+        sftp: session.sftp,
+        scheduler: session.scheduler,
+        clusterJobConfig: session.clusterJobConfig,
+      });
       if (!ready) {
         const error = preflightError
           ? `自动预检失败：${preflightError}`

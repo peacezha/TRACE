@@ -1,0 +1,1 @@
+{"version":3,"file":"typert.remote-client.d.ts","names":["interruptByUser","prompt","selectModelByUser"],"sources":["../src/index.ts"],"sourcesContent":[null],"mappings":";;;;;;;;;;;IA6hBEA,e;IArDMC,M;IA2EAC,iB;;;IAtBNF,2B;IArDMC,kB;IA2EAC,6B","ignoreList":[]}

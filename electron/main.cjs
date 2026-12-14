@@ -186,14 +186,19 @@ function loadServerEncryptionKey() {
   return hex;
 }
 
-function startBackend(port) {
+const MAX_BACKEND_RESTARTS = 3;
+const BACKEND_RESTART_WINDOW_MS = 60_000;
+let backendRestartTimestamps = [];
+let backendRestartTimer = null;
+
+function startBackend(port, reusedDesktopToken) {
   const appRoot = app.getAppPath();
   const serverCwd = app.isPackaged ? path.dirname(appRoot) : appRoot;
   const dataRoot = path.join(app.getPath('userData'), 'runtime');
   fs.mkdirSync(dataRoot, { recursive: true });
 
-  // Generate desktop token for secure IPC with the backend
-  const desktopToken = crypto.randomBytes(32).toString('hex');
+  // Generate (or reuse on auto-restart) desktop token for secure IPC with the backend
+  const desktopToken = reusedDesktopToken || crypto.randomBytes(32).toString('hex');
 
   const logFile = path.join(dataRoot, 'trace-server.log');
   const env = {
@@ -244,11 +249,30 @@ function startBackend(port) {
   spawnedBackend.on('exit', (code, signal) => {
     appendLog(logFile, `[electron] backend exited code=${code} signal=${signal}\n`);
     if (backendProcess === spawnedBackend) backendProcess = null;
-    if (!appIsQuitting && mainWindow && !mainWindow.isDestroyed()) {
+    if (appIsQuitting) return;
+
+    const now = Date.now();
+    backendRestartTimestamps = backendRestartTimestamps.filter(ts => now - ts < BACKEND_RESTART_WINDOW_MS);
+    if (backendRestartTimestamps.length < MAX_BACKEND_RESTARTS) {
+      backendRestartTimestamps.push(now);
+      const attempt = backendRestartTimestamps.length;
+      const delayMs = 800 * attempt;
+      appendLog(logFile, `[electron] auto-restarting backend (attempt ${attempt}/${MAX_BACKEND_RESTARTS}) in ${delayMs}ms on port ${port}\n`);
+      if (backendRestartTimer) clearTimeout(backendRestartTimer);
+      backendRestartTimer = setTimeout(() => {
+        backendRestartTimer = null;
+        if (!appIsQuitting && !backendProcess) {
+          startBackend(port, desktopToken);
+        }
+      }, delayMs);
+      return;
+    }
+
+    if (mainWindow && !mainWindow.isDestroyed()) {
       void dialog.showMessageBox(mainWindow, {
         type: 'error',
         title: `${APP_DISPLAY_NAME} 后台已停止`,
-        message: '后台服务异常退出，当前 AI 和集群会话已无法继续。',
+        message: '后台服务多次异常退出，当前 AI 和集群会话已无法继续。',
         detail: `请重启 TRACE Lab。诊断日志：${logFile}\nexit=${code} signal=${signal}`,
       });
     }
@@ -296,6 +320,21 @@ function closeSplash() {
   splashWindow = null;
 }
 
+function refocusWindow(win) {
+  if (!win || win.isDestroyed()) return;
+  try {
+    // Windows Electron 已知问题：关闭 alwaysOnTop 启动页、原生系统文件选择框或
+    // 同步 window.confirm/alert 后，Chromium RenderWidgetHostViewAura 焦点可能与
+    // Win32 窗口焦点失步，导致页面所有输入框无法接收键盘输入。通过 blur->focus
+    // 与 webContents.focus 强制重新同步焦点。
+    if (process.platform === 'win32' && win.isFocused()) {
+      win.blur();
+    }
+    win.focus();
+    win.webContents.focus();
+  } catch { /* ignore */ }
+}
+
 function createWindow(url, desktopToken) {
   const win = new BrowserWindow({
     width: 1440,
@@ -338,6 +377,7 @@ function createWindow(url, desktopToken) {
     updateSplash(100, '完成');
     closeSplash();
     win.show();
+    refocusWindow(win);
   });
   // 兜底：ready-to-show 因冷启动渲染慢/GPU 抖动迟迟不触发时，10s 后强制显示，
   // 避免"进程在、后端在、窗口就是不出来"（用户实测踩中）；同时记录渲染端错误便于诊断。
@@ -346,9 +386,13 @@ function createWindow(url, desktopToken) {
       if (currentLogFile) appendLog(currentLogFile, '[electron] ready-to-show timed out after 10s; forcing win.show()\n');
       closeSplash();
       win.show();
+      refocusWindow(win);
     }
   }, 10_000);
   win.once('ready-to-show', () => clearTimeout(showFallback));
+  win.on('focus', () => {
+    if (!win.isDestroyed()) win.webContents.focus();
+  });
   win.webContents.on('console-message', (_event, level, message) => {
     if (level >= 2 && currentLogFile) {
       appendLog(currentLogFile, `[renderer:${level}] ${String(message).slice(0, 500)}\n`);
@@ -502,7 +546,9 @@ async function promptBeforeClose(port, token) {
         ? desktopText(`仍有 ${unsyncedCount} 个远程文件修改未同步。强制关闭不会删除本地恢复副本。`, `${unsyncedCount} remote file edits have not been synced. Closing will preserve local recovery copies.`)
         : desktopText('有活动的文件传输任务正在进行。关闭窗口将取消所有未完成的传输。', 'File transfers are in progress. Closing will cancel unfinished transfers.'),
     });
-    return response === 0;
+    const allowClose = response === 0;
+    if (!allowClose) refocusWindow(mainWindow);
+    return allowClose;
   } catch {
     return true;
   }
@@ -652,7 +698,14 @@ function registerIpcHandlers(port, desktopToken) {
     const result = mainWindow && !mainWindow.isDestroyed()
       ? await dialog.showOpenDialog(mainWindow, options)
       : await dialog.showOpenDialog(options);
+    refocusWindow(mainWindow);
     return result.canceled ? null : (result.filePaths[0] || null);
+  });
+
+  // 主动修复 Windows Electron 原生弹窗关闭后的渲染器焦点失步
+  ipcMain.handle('trace:window:refocus', () => {
+    refocusWindow(mainWindow);
+    return true;
   });
 
   ipcMain.handle('trace:localFiles:stat', (_event, targetPath) => {
@@ -751,7 +804,11 @@ function registerIpcHandlers(port, desktopToken) {
   ipcMain.handle('trace:update:check', () => updateManager.check());
   ipcMain.handle('trace:update:download', () => updateManager.download());
   ipcMain.handle('trace:update:install', () => updateManager.installDownloaded());
-  ipcMain.handle('trace:update:pickAndInstall', () => updateManager.pickAndInstall());
+  ipcMain.handle('trace:update:pickAndInstall', async () => {
+    const result = await updateManager.pickAndInstall();
+    refocusWindow(mainWindow);
+    return result;
+  });
 }
 
 async function boot() {
@@ -843,6 +900,14 @@ async function boot() {
     getWindow: () => mainWindow,
     settingsFile: path.join(userDataPath, 'update-settings.json'),
     edition: APP_EDITION,
+    onLog: (line) => {
+      if (currentLogFile) appendLog(currentLogFile, `${line}\n`);
+    },
+    beforeInstall: () => {
+      appIsQuitting = true;
+      remoteEditSessionManager?.dispose();
+      stopBackend('update-install');
+    },
   });
 
   // Register IPC handlers
@@ -859,7 +924,8 @@ async function boot() {
       confirmClose: () => promptBeforeClose(port, desktopToken),
       getWindow: () => mainWindow,
     }));
-    // Independent product: no legacy release channel.
+    // 启动安装版在线更新自动检查（启动后 15 秒静默检查，后续每 6 小时检查一次）
+    updateManager.startAutoCheck();
   } catch (err) {
     closeSplash();
     stopBackend('boot-failed');

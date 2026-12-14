@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DshSdkClient } from './dshSdkClient';
 
 const FAKE_SERVER = path.join(__dirname, 'test-fixtures', 'fakeSdkServer.cjs');
@@ -57,6 +57,18 @@ describe('DshSdkClient', () => {
     // 这里用 resume 的 unknown 错误覆盖 not-found 分支。
     expect(await client.probeSession('unknown-x', 500)).toBe('idle'); // fake 的 wait 不报错 → idle
     await expect(client.resume('unknown-s')).rejects.toThrow('unknown SDK session');
+  });
+
+  it('probeSession maps disposed and shutting-down wait errors to unknown instead of idle', async () => {
+    const client = spawnFake();
+    await client.initialize({ cwd: process.cwd(), provider: 'deepseek-official', model: 'deepseek-flash' });
+    const waitSpy = vi.spyOn(client, 'wait');
+    waitSpy.mockRejectedValueOnce(new Error('session agent was disposed outside the server: trace_lab-123'));
+    expect(await client.probeSession('trace_lab-123', 500)).toBe('unknown');
+
+    waitSpy.mockRejectedValueOnce(new Error('server is shutting down'));
+    expect(await client.probeSession('trace_lab-123', 500)).toBe('unknown');
+    waitSpy.mockRestore();
   });
 
   it('rejects unknown methods with the server error message', async () => {

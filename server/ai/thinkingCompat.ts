@@ -6,6 +6,7 @@ const MAX_CACHED_ENTRIES = 300;
 const THINKING_MODEL_RE = /deepseek|reasoner|v4-pro|r1\b|kimi|k2\.5|k3|qwq|qwen3|glm-4\.[5-9]|glm-5|thinking/i;
 const THINKING_HOST_RE = /deepseek\.com|moonshot\.cn|moonshot\.ai|kimi\.com|siliconflow|volces\.com|dashscope|bigmodel\.cn|openrouter\.ai/i;
 const MISSING_REASONING_ERR_RE = /reasoning_content.*(?:must be passed back|is required|missing|thinking mode)|thinking mode.*reasoning_content/i;
+const UNSUPPORTED_TOOL_CHOICE_ERR_RE = /thinking mode does not support.*tool_choice|tool_choice.*not supported.*thinking/i;
 
 /**
  * 判断该 OpenAI 兼容配置是否属于（或大概率启用）thinking/reasoning 模式、
@@ -26,6 +27,26 @@ export function needsReasoningContentPassback(
 export function isMissingReasoningContentError(status: number, bodyText: string): boolean {
   if (status !== 400 && status !== 422) return false;
   return MISSING_REASONING_ERR_RE.test(bodyText || '');
+}
+
+export function isUnsupportedToolChoiceError(status: number, bodyText: string): boolean {
+  if (status !== 400 && status !== 422) return false;
+  return UNSUPPORTED_TOOL_CHOICE_ERR_RE.test(bodyText || '');
+}
+
+function normalizeThinkingToolChoice(body: Record<string, unknown>): { body: Record<string, unknown>; changed: boolean } {
+  const tc = body.tool_choice;
+  if (tc === undefined || tc === null || tc === 'auto' || tc === 'none') {
+    return { body, changed: false };
+  }
+  const hasTools = Array.isArray(body.tools) && body.tools.length > 0;
+  const next = { ...body };
+  if (hasTools) {
+    next.tool_choice = 'auto';
+  } else {
+    delete next.tool_choice;
+  }
+  return { body: next, changed: true };
 }
 
 function lruSet(map: Map<string, string>, key: string, value: string): void {
@@ -275,17 +296,27 @@ export function createReasoningAwareFetch(
         const parsed = JSON.parse(init.body);
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray(parsed.messages)) {
           parsedBody = parsed as Record<string, unknown>;
-          const { messages, changed } = ensureReasoningContentInMessages(parsed.messages, {
+          const { messages, changed: messagesChanged } = ensureReasoningContentInMessages(parsed.messages, {
             fallbackReasoningByToolCallId: reasoningByToolCallId,
             fallbackReasoningByContent: reasoningByContent,
             ensureAllAssistants: ensureAllAssistants || observedReasoning,
             ensureToolCallAssistants: observedReasoning || reasoningByToolCallId.size > 0,
           });
+          let nextBody: Record<string, unknown> = messagesChanged ? { ...parsedBody, messages } : parsedBody;
+          let changed = messagesChanged;
+          // DeepSeek 等 thinking 模式拒绝 tool_choice: 'required' 或指定函数；预先降级为 'auto' 避免 400 中断
+          if (ensureAllAssistants || observedReasoning) {
+            const normalizedTc = normalizeThinkingToolChoice(nextBody);
+            if (normalizedTc.changed) {
+              nextBody = normalizedTc.body;
+              changed = true;
+            }
+          }
           if (changed) {
             effectiveInit = {
               ...init,
               headers: cloneHeadersWithoutContentLength(init.headers),
-              body: JSON.stringify({ ...parsedBody, messages }),
+              body: JSON.stringify(nextBody),
             };
           }
         }
@@ -296,11 +327,13 @@ export function createReasoningAwareFetch(
 
     let res = await baseFetch(input, effectiveInit);
 
-    // 兜底自愈：若未知代理或模型意外开启 thinking 模式并报 400 缺少 reasoning_content，
-    // 自动补全所有 assistant 消息的 reasoning_content 并透明重试一次。
+    // 兜底自愈：若未知代理或模型意外开启 thinking 模式并报 400（缺少 reasoning_content 或不支持该 tool_choice），
+    // 自动补全所有 assistant 消息的 reasoning_content、规范化 tool_choice 并透明重试一次。
     if (!res.ok && parsedBody && Array.isArray(parsedBody.messages) && (res.status === 400 || res.status === 422)) {
       const errText = await res.clone().text().catch(() => '');
-      if (isMissingReasoningContentError(res.status, errText)) {
+      const missingReasoning = isMissingReasoningContentError(res.status, errText);
+      const badToolChoice = isUnsupportedToolChoiceError(res.status, errText);
+      if (missingReasoning || badToolChoice) {
         ensureAllAssistants = true;
         const { messages } = ensureReasoningContentInMessages(parsedBody.messages, {
           fallbackReasoningByToolCallId: reasoningByToolCallId,
@@ -308,10 +341,14 @@ export function createReasoningAwareFetch(
           ensureAllAssistants: true,
           ensureToolCallAssistants: true,
         });
+        let retryBody: Record<string, unknown> = { ...parsedBody, messages };
+        if (badToolChoice) {
+          retryBody = normalizeThinkingToolChoice(retryBody).body;
+        }
         const retryInit: RequestInit = {
           ...init,
           headers: cloneHeadersWithoutContentLength(init?.headers),
-          body: JSON.stringify({ ...parsedBody, messages }),
+          body: JSON.stringify(retryBody),
         };
         res = await baseFetch(input, retryInit);
       }

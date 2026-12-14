@@ -74,7 +74,7 @@ function buildOpenAIBody(request: GatewayRequest, stream: boolean) {
   if (request.isFastMode && request.profile.provider === 'deepseek' && (body.model === 'deepseek-reasoner' || body.model === 'deepseek-v4-pro')) {
     body.model = 'deepseek-flash';
   }
-  if (request.profile.provider === 'kimi-oauth' || body.model === 'deepseek-reasoner' || body.model === 'deepseek-v4-pro') delete body.temperature;
+  if (request.profile.provider === 'kimi-oauth' || /reasoner|v4-pro|deepseek-flash|r1\b|thinking/i.test(body.model || '')) delete body.temperature;
   if (!stream) delete body.stream;
   return body;
 }

@@ -104,4 +104,15 @@ describe('isDangerousCommand', () => {
     expect(isCatastrophicCommand('rm -rf old_results')).toBe(false);
     expect(isCatastrophicCommand('bkill 12345')).toBe(false);
   });
+
+  it('keeps read-only commands with 2>&1, quoted arrows, or awk comparisons classified as read while blocking real writes', () => {
+    expect(classifyCommandRisk('find . -type f -size +1M 2>&1 | sort -nr | head -20')).toBe('read');
+    expect(classifyCommandRisk("find . -type f -printf '%s\\t%p\\n' | awk '$1 > 1048576 {print}'")).toBe('read');
+    expect(classifyCommandRisk("echo 'step 1 -> done' && ls -lh 2>&1")).toBe('read');
+    expect(classifyCommandRisk('cat <<< "hello world"')).toBe('read');
+    // Real writes and awk file redirections remain write
+    expect(classifyCommandRisk("awk '{print $1 > \"out.txt\"}' input.tsv")).toBe('write');
+    expect(classifyCommandRisk("cat <<'EOF' > run.sh\necho hi\nEOF")).toBe('write');
+    expect(classifyCommandRisk('echo ok >> log.txt')).toBe('write');
+  });
 });

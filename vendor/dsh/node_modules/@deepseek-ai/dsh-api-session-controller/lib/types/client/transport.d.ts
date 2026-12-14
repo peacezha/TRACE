@@ -1,5 +1,5 @@
 /** Session-specific adapters for Gateway-owned Remote stream lifecycles. */
-import { RemoteJournalStream, RemoteSnapshotStream, RemoteStreamCarrierError, type ClientRemote, type RemoteJournalFrame } from '@deepseek-ai/dsh-api-gateway/client';
+import { RemoteJournalStream, RemoteSnapshotStream, type ClientRemote, type RemoteStreamCarrierFailure, type RemoteJournalFrame } from '@deepseek-ai/dsh-api-gateway/client';
 import type { SessionAddress, SessionAssistantStreamBaseline, SessionAssistantStreamFrame, SessionControlFrame, SessionHistoryRecord, SessionPage, SessionPageRequest, SessionProjectionBaseline } from '../types.ts';
 import type { SessionEventLikeEntry, SessionLiveEventEntry } from './contract/events.ts';
 import type { SessionRemotes } from './sessions/remotes.ts';
@@ -37,7 +37,7 @@ export interface SessionControlStreamOptions {
     /** Apply a complete baseline or one later update. */
     readonly accept: (frame: SessionControlFrame) => void;
     /** Observe a retryable carrier loss before reconnection. */
-    readonly carrierFailed?: (error: RemoteStreamCarrierError) => void;
+    readonly carrierFailed?: (error: RemoteStreamCarrierFailure) => void;
     /** Publish a terminal business or protocol failure. */
     readonly failed: (error: unknown) => void;
 }
@@ -46,7 +46,7 @@ export interface SessionEventStreamOptions {
     /** Apply one complete event-window change. */
     readonly publish: (change: SessionJournalChange) => void;
     /** Observe a retryable carrier loss before reconnection. */
-    readonly carrierFailed?: (error: RemoteStreamCarrierError) => void;
+    readonly carrierFailed?: (error: RemoteStreamCarrierFailure) => void;
     /** Publish a terminal stream, page, or protocol failure after opening. */
     readonly failed: (error: unknown) => void;
 }
@@ -57,7 +57,10 @@ export interface SessionEventStreamOptions {
  * @returns an unstarted stream owned by the Client Session runtime.
  */
 export declare function createSessionControlStream(remote: SessionRemotes, options: SessionControlStreamOptions): SessionControlStream;
-/** Gateway-owned event journal bound to one ordinary or direct-subagent Session address. */
+/**
+ * Gateway-owned event journal bound to one ordinary or direct-subagent Session address. Pages before the published
+ * window come from buffered records first and from the Host after they run out; a replaced window drops the buffer.
+ */
 export declare class SessionEventStream extends RemoteJournalStream<SessionJournalPage, SessionHistoryRecord, number, ClientSessionPageRequest, SessionAssistantStreamFrame> {
     private readonly remote;
     private readonly address;
@@ -67,6 +70,15 @@ export declare class SessionEventStream extends RemoteJournalStream<SessionJourn
      * @param options - Session event-window destinations.
      */
     constructor(remote: SessionRemotes, address: SessionAddress, options: SessionEventStreamOptions);
+    private readonly buffered;
+    /**
+     * Release the start of the published window into memory; later pages before the window return it without a
+     * request.
+     * @param entries - durable entries at the window's start, oldest first, that the window no longer shows.
+     * @param firstSeq - seq of the first entry the window still shows.
+     * @param hostHasMore - whether the Host has history before `entries`; ignored while older entries are buffered.
+     */
+    bufferOlder(entries: readonly SessionLiveEventEntry[], firstSeq: number, hostHasMore: boolean): void;
     /** @inheritdoc */
     protected follow(request: ClientSessionPageRequest, signal: AbortSignal): AsyncIterable<RemoteJournalFrame<SessionHistoryRecord, number, SessionJournalPage, SessionAssistantStreamFrame>>;
     /** @inheritdoc */

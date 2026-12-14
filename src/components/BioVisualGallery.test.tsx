@@ -104,6 +104,11 @@ describe('BioVisualGallery scientific imagery, lightbox & analytics dashboard', 
     // Analytics charts rendered (timeline, MW vs LogP scatter, protein lengths)
     const dashboard = screen.getByTestId('bio-analytics-dashboard');
     expect(dashboard.textContent).toContain('文献产出趋势与高被引排行');
+    // Count the papers in the displayed years, independently of the ranking cap.
+    expect(dashboard.textContent).toContain('图中 9 篇 · 3 个年份');
+    expect(dashboard.textContent).toContain('被引排行 · 前 1 篇');
+    expect(dashboard.textContent).toContain('Europe PMC · 2023 年');
+    expect(dashboard.textContent).toContain('每篇取各库报告的最高被引数');
     expect(dashboard.textContent).toContain('化合物化学空间分布');
     expect(dashboard.textContent).toContain('蛋白序列长度与 PDB 晶体结构覆盖');
     expect(dashboard.textContent).toContain('48 PDB');

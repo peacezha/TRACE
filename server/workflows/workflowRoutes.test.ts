@@ -1,6 +1,4 @@
 import http from 'node:http';
-import fs from 'node:fs';
-import path from 'node:path';
 import express from 'express';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolveRunLogDir } from './registerPreflightRoutes';
@@ -322,16 +320,11 @@ describe('DELETE /api/workflows/:id', () => {
 });
 
 describe('ENCODE 内置流程经 sanitize 字段不丢（抽查 encode-chipseq-tf）', () => {
-  it('params/manifest/steps 清洗后与 dev 库定义一致', () => {
-    const exported = JSON.parse(
-      fs.readFileSync(path.resolve('workflows/workflows.json'), 'utf8'),
-    ) as Array<{
-      id: string;
-      params: unknown;
-      manifest: unknown;
-      steps: Array<{ title: string; command: string; notes?: string; params?: unknown[] }>;
-    }>;
-    const workflow = exported.find(item => item.id === 'encode-chipseq-tf-dag');
+  it('params/manifest/steps 清洗后与内置定义一致', async () => {
+    // Exercise the route sanitizers on the shipped definition. Store persistence
+    // is covered separately by the first-launch workflow test.
+    const { builtinWorkflows } = await vi.importActual<typeof import('./workflowStore')>('./workflowStore');
+    const workflow = builtinWorkflows().find(item => item.id === 'encode-chipseq-tf-dag');
     expect(workflow).toBeDefined();
     // sanitizeParams 全字段透传（type/options/placeholder/required/min/max/step/pattern/help）
     expect(sanitizeParams(workflow!.params)).toEqual(workflow!.params);

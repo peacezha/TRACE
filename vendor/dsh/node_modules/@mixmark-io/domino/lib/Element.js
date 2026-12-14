@@ -9,7 +9,6 @@ var Node = require('./Node');
 var NodeList = require('./NodeList');
 var NodeUtils = require('./NodeUtils');
 var FilteredElementList = require('./FilteredElementList');
-var DOMException = require('./DOMException');
 var DOMTokenList = require('./DOMTokenList');
 var select = require('./select');
 var ContainerNode = require('./ContainerNode');
@@ -23,13 +22,14 @@ function Element(doc, localName, namespaceURI, prefix) {
   ContainerNode.call(this);
   this.nodeType = Node.ELEMENT_NODE;
   this.ownerDocument = doc;
-  this.localName = localName;
+  this._localName = localName;
   this.namespaceURI = namespaceURI;
-  this.prefix = prefix;
+  this._prefix = prefix;
   this._tagName = undefined;
 
   // These properties maintain the set of attributes
-  this._attrsByQName = Object.create(null); // The qname->Attr map
+  // Map keeps numeric attribute names out of sparse object-index storage.
+  this._attrsByQName = new Map();           // The qname->Attr map
   this._attrsByLName = Object.create(null); // The ns|lname->Attr map
   this._attrKeys = [];     // attr index -> ns|lname
 }
@@ -45,6 +45,14 @@ function recursiveGetText(node, a) {
 }
 
 Element.prototype = Object.create(ContainerNode.prototype, {
+  localName: {
+    get: function () { return this._localName; },
+    set: function () { /* no-op per spec */ }
+  },
+  prefix: {
+    get: function () { return this._prefix; },
+    set: function () { /* no-op per spec */ }
+  },
   isHTML: { get: function isHTML() {
     return this.namespaceURI === NAMESPACE.HTML && this.ownerDocument.isHTML;
   }},
@@ -67,7 +75,9 @@ Element.prototype = Object.create(ContainerNode.prototype, {
       this._tagName = tn;
     }
     return this._tagName;
-  }},
+    },
+    set: function () { /* no-op per spec */ }
+  },
   nodeName: { get: function() { return this.tagName; }},
   nodeValue: {
     get: function() {
@@ -525,7 +535,7 @@ Element.prototype = Object.create(ContainerNode.prototype, {
     qname = String(qname);
     if (/[A-Z]/.test(qname) && this.isHTML)
       qname = utils.toASCIILowerCase(qname);
-    var attr = this._attrsByQName[qname];
+    var attr = this._attrsByQName.get(qname);
     if (!attr) return null;
 
     if (Array.isArray(attr))  // If there is more than one
@@ -545,7 +555,7 @@ Element.prototype = Object.create(ContainerNode.prototype, {
     qname = String(qname);
     if (/[A-Z]/.test(qname) && this.isHTML)
       qname = utils.toASCIILowerCase(qname);
-    return this._attrsByQName[qname] !== undefined;
+    return this._attrsByQName.has(qname);
   }},
 
   hasAttributeNS: { value: function hasAttributeNS(ns, lname) {
@@ -564,7 +574,7 @@ Element.prototype = Object.create(ContainerNode.prototype, {
     if (!xml.isValidName(qname)) utils.InvalidCharacterError();
     if (/[A-Z]/.test(qname) && this.isHTML)
       qname = utils.toASCIILowerCase(qname);
-    var a = this._attrsByQName[qname];
+    var a = this._attrsByQName.get(qname);
     if (a === undefined) {
       if (force === undefined || force === true) {
         this._setAttribute(qname, '');
@@ -585,7 +595,7 @@ Element.prototype = Object.create(ContainerNode.prototype, {
     // XXX: the spec says that this next search should be done
     // on the local name, but I think that is an error.
     // email pending on www-dom about it.
-    var attr = this._attrsByQName[qname];
+    var attr = this._attrsByQName.get(qname);
     var isnew;
     if (!attr) {
       attr = this._newattr(qname);
@@ -598,7 +608,7 @@ Element.prototype = Object.create(ContainerNode.prototype, {
     // Now set the attribute value on the new or existing Attr object.
     // The Attr.value setter method handles mutation events, etc.
     attr.value = value;
-    if (this._attributes) this._attributes[qname] = attr;
+    setNamedProperty(this._attributes, qname, attr);
     if (isnew && this._newattrhook) this._newattrhook(qname, value);
   }},
 
@@ -683,16 +693,16 @@ Element.prototype = Object.create(ContainerNode.prototype, {
 
   setAttributeNode: { value: function setAttributeNode(attr) {
     if (attr.ownerElement !== null && attr.ownerElement !== this) {
-      throw new DOMException(DOMException.INUSE_ATTRIBUTE_ERR);
+      utils.InUseAttributeError();
     }
     var result = null;
-    var oldAttrs = this._attrsByQName[attr.name];
+    var oldAttrs = this._attrsByQName.get(attr.name);
     if (oldAttrs) {
       if (!Array.isArray(oldAttrs)) { oldAttrs = [ oldAttrs ]; }
       if (oldAttrs.some(function(a) { return a===attr; })) {
         return attr;
       } else if (attr.ownerElement !== null) {
-        throw new DOMException(DOMException.INUSE_ATTRIBUTE_ERR);
+        utils.InUseAttributeError();
       }
       oldAttrs.forEach(function(a) { this.removeAttributeNode(a); }, this);
       result = oldAttrs[0];
@@ -703,7 +713,7 @@ Element.prototype = Object.create(ContainerNode.prototype, {
 
   setAttributeNodeNS: { value: function setAttributeNodeNS(attr) {
     if (attr.ownerElement !== null) {
-      throw new DOMException(DOMException.INUSE_ATTRIBUTE_ERR);
+      utils.InUseAttributeError();
     }
     var ns = attr.namespaceURI;
     var key = (ns === null ? '' : ns) + '|' + attr.localName;
@@ -725,7 +735,7 @@ Element.prototype = Object.create(ContainerNode.prototype, {
     if (/[A-Z]/.test(qname) && this.isHTML)
       qname = utils.toASCIILowerCase(qname);
 
-    var attr = this._attrsByQName[qname];
+    var attr = this._attrsByQName.get(qname);
     if (!attr) return;
 
     // If there is more than one match for this qname
@@ -736,13 +746,13 @@ Element.prototype = Object.create(ContainerNode.prototype, {
         attr = attr.shift();  // remove it from the array
       }
       else {
-        this._attrsByQName[qname] = attr[1];
+        this._attrsByQName.set(qname, attr[1]);
         attr = attr[0];
       }
     }
     else {
       // only a single match, so remove the qname mapping
-      this._attrsByQName[qname] = undefined;
+      this._attrsByQName.delete(qname);
     }
 
     var ns = attr.namespaceURI;
@@ -754,7 +764,7 @@ Element.prototype = Object.create(ContainerNode.prototype, {
     var i = this._attrKeys.indexOf(key);
     if (this._attributes) {
       Array.prototype.splice.call(this._attributes, i, 1);
-      this._attributes[qname] = undefined;
+      setNamedProperty(this._attributes, qname, undefined);
     }
     this._attrKeys.splice(i, 1);
 
@@ -823,20 +833,20 @@ Element.prototype = Object.create(ContainerNode.prototype, {
     // prefix will never have two matching Attr objects (because
     // setAttributeNS doesn't allow a non-null namespace with a
     // null prefix.
-    var attr = this._attrsByQName[qname];
+    var attr = this._attrsByQName.get(qname);
     return attr ? attr.value : null;
   }},
 
   // The raw version of setAttribute for reflected idl attributes.
   _setattr: { value: function _setattr(qname, value) {
-    var attr = this._attrsByQName[qname];
+    var attr = this._attrsByQName.get(qname);
     var isnew;
     if (!attr) {
       attr = this._newattr(qname);
       isnew = true;
     }
     attr.value = String(value);
-    if (this._attributes) this._attributes[qname] = attr;
+    setNamedProperty(this._attributes, qname, attr);
     if (isnew && this._newattrhook) this._newattrhook(qname, value);
   }},
 
@@ -845,7 +855,7 @@ Element.prototype = Object.create(ContainerNode.prototype, {
   _newattr: { value: function _newattr(qname) {
     var attr = new Attr(this, qname, null, null);
     var key = '|' + qname;
-    this._attrsByQName[qname] = attr;
+    this._attrsByQName.set(qname, attr);
     this._attrsByLName[key] = attr;
     if (this._attributes) {
       this._attributes[this._attrKeys.length] = attr;
@@ -854,52 +864,48 @@ Element.prototype = Object.create(ContainerNode.prototype, {
     return attr;
   }},
 
-  // Add a qname->Attr mapping to the _attrsByQName object, taking into
+  // Add a qname->Attr mapping to the _attrsByQName map, taking into
   // account that there may be more than one attr object with the
   // same qname
   _addQName: { value: function(attr) {
     var qname = attr.name;
-    var existing = this._attrsByQName[qname];
+    var existing = this._attrsByQName.get(qname);
     if (!existing) {
-      this._attrsByQName[qname] = attr;
+      this._attrsByQName.set(qname, attr);
     }
     else if (Array.isArray(existing)) {
       existing.push(attr);
     }
     else {
-      this._attrsByQName[qname] = [existing, attr];
+      this._attrsByQName.set(qname, [existing, attr]);
     }
-    if (this._attributes) this._attributes[qname] = attr;
+    setNamedProperty(this._attributes, qname, attr);
   }},
 
-  // Remove a qname->Attr mapping to the _attrsByQName object, taking into
+  // Remove a qname->Attr mapping from the _attrsByQName map, taking into
   // account that there may be more than one attr object with the
   // same qname
   _removeQName: { value: function(attr) {
     var qname = attr.name;
-    var target = this._attrsByQName[qname];
+    var target = this._attrsByQName.get(qname);
 
     if (Array.isArray(target)) {
       var idx = target.indexOf(attr);
       utils.assert(idx !== -1); // It must be here somewhere
       if (target.length === 2) {
-        this._attrsByQName[qname] = target[1-idx];
-        if (this._attributes) {
-          this._attributes[qname] = this._attrsByQName[qname];
-        }
+        this._attrsByQName.set(qname, target[1-idx]);
+        setNamedProperty(this._attributes, qname, this._attrsByQName.get(qname));
       } else {
         target.splice(idx, 1);
         if (this._attributes && this._attributes[qname] === attr) {
-          this._attributes[qname] = target[0];
+          setNamedProperty(this._attributes, qname, target[0]);
         }
       }
     }
     else {
       utils.assert(target === attr);  // If only one, it must match
-      this._attrsByQName[qname] = undefined;
-      if (this._attributes) {
-        this._attributes[qname] = undefined;
-      }
+      this._attrsByQName.delete(qname);
+      setNamedProperty(this._attributes, qname, undefined);
     }
   }},
 
@@ -949,7 +955,7 @@ Element.prototype = Object.create(ContainerNode.prototype, {
   }},
 
   querySelector: { value: function(selector) {
-    return select(selector, this)[0];
+    return select(selector, this)[0] ?? null;
   }},
 
   querySelectorAll: { value: function(selector) {
@@ -986,8 +992,8 @@ attributes.registerChangeHandler(Element, 'class',
 function Attr(elt, lname, prefix, namespace, value) {
   // localName and namespace are constant for any attr object.
   // But value may change.  And so can prefix, and so, therefore can name.
-  this.localName = lname;
-  this.prefix = (prefix===null || prefix==='') ? null : ('' + prefix);
+  this._localName = lname;
+  this._prefix = (prefix===null || prefix==='') ? null : ('' + prefix);
   this.namespaceURI = (namespace===null || namespace==='') ? null : ('' + namespace);
   this.data = value;
   // Set ownerElement last to ensure it is hooked up to onchange handler
@@ -996,6 +1002,14 @@ function Attr(elt, lname, prefix, namespace, value) {
 
 // In DOM 3 Attr was supposed to extend Node; in DOM 4 that was abandoned.
 Attr.prototype = Object.create(Object.prototype, {
+  localName: {
+    get: function () { return this._localName; },
+    set: function () { /* no-op per spec */ }
+  },
+  prefix: {
+    get: function () { return this._prefix; },
+    set: function () { /* no-op per spec */ }
+  },
   ownerElement: {
     get: function() { return this._ownerElement; },
   },
@@ -1073,15 +1087,30 @@ Attr.prototype = Object.create(Object.prototype, {
 // Sneakily export this class for use by Document.createAttribute()
 Element._Attr = Attr;
 
+// WebIDL reserves array indices for indexed access, even outside the list.
+// Mirroring numeric names would also create sparse object-index storage.
+function isArrayIndex(qname) {
+  if (qname.length > 10) { return false; }
+  var index = qname >>> 0;
+  // Reject noncanonical spellings and 2^32-1, which is not an array index.
+  return index !== 0xFFFFFFFF && String(index) === qname;
+}
+
+// Mirror a qname->Attr mapping onto an already-created NamedNodeMap.
+function setNamedProperty(attributes, qname, attr) {
+  if (attributes && !isArrayIndex(qname)) { attributes[qname] = attr; }
+}
+
 // The attributes property of an Element will be an instance of this class.
 // This class is really just a dummy, though. It only defines a length
 // property and an item() method. The AttrArrayProxy that
 // defines the public API just uses the Element object itself.
 function AttributesArray(elt) {
   NamedNodeMap.call(this, elt);
-  for (var name in elt._attrsByQName) {
-    this[name] = elt._attrsByQName[name];
-  }
+  var self = this;
+  elt._attrsByQName.forEach(function(attr, qname) {
+    setNamedProperty(self, qname, attr);
+  });
   for (var i = 0; i < elt._attrKeys.length; i++) {
     this[i] = elt._attrsByLName[elt._attrKeys[i]];
   }

@@ -51,6 +51,10 @@ export class WorkspaceEntity {
     get sessionIds() {
         return this.record.sessionIds.filter(id => this.host.candidateMatches(id, this.record.path));
     }
+    /** Reads the registry's startup and attach-time header index without persistence I/O. */
+    getSessionHeaders() {
+        return this.sessionIds.map(id => this.host.sessionHeader(id));
+    }
     async setTitle(title) {
         await this.mutate(record => ({ ...record, title }));
     }

@@ -16,4 +16,18 @@ describe('desktop renderer stability guards', () => {
     expect(mainSource).toContain('reloadIgnoringCache()');
     expect(mainSource).toContain('MAX_RENDERER_RECOVERIES');
   });
+
+  it('resyncs Windows renderer focus after splash/native dialogs and avoids native confirm/alert in App.tsx', () => {
+    expect(mainSource).toContain('function refocusWindow(win)');
+    expect(mainSource).toContain("ipcMain.handle('trace:window:refocus'");
+    expect(mainSource).toContain('win.webContents.focus()');
+    const appSource = fs.readFileSync(path.join(process.cwd(), 'src', 'App.tsx'), 'utf8');
+    expect(appSource).not.toMatch(/\bwindow\.(confirm|alert)\(/);
+  });
+
+  it('auto-restarts an unexpectedly exited backend on the same port and desktop token', () => {
+    expect(mainSource).toContain('MAX_BACKEND_RESTARTS');
+    expect(mainSource).toContain('function startBackend(port, reusedDesktopToken)');
+    expect(mainSource).toContain('startBackend(port, desktopToken)');
+  });
 });

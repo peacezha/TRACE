@@ -34,7 +34,7 @@ import ConversationList from './ConversationList';
 import ClusterFileTree from './ClusterFileTree';
 import { LanguageToggle, useWorkflowText } from '../i18n';
 
-export type WorkbenchSidebarTab = 'conversations' | 'compute' | 'files' | 'workflows' | 'webapis';
+export type WorkbenchSidebarTab = 'conversations' | 'compute' | 'files' | 'workflows' | 'webapis' | 'figures';
 
 /** 主导航：四个主项横排在侧栏上部（图标在上、小字在下，像移动底栏） */
 const NAV_ITEMS: Array<{ id: WorkbenchSidebarTab; label: string; icon: typeof MessageSquare }> = [
@@ -51,6 +51,7 @@ const SECTION_TITLES: Record<WorkbenchSidebarTab, string> = {
   files: '文件',
   workflows: '流程',
   webapis: '数据资源',
+  figures: '科研绘图',
 };
 
 /** 未设置 category 的流程归入“其他”组（与 WorkflowPanel 一致） */

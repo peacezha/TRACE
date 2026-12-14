@@ -30,8 +30,7 @@
  *                           实测 GitHub 镜像速度（依赖系统 python 的 requests 包）。
  *   - hpclaw_server_health: 对本地 HPClaw 服务做 GET 探测（连通性如实上报）。
  *   - hpclaw_api_get:       对本地 HPClaw 服务的只读桥（GET 白名单端点：
- *                           /api/skills*、/api/workflows、/api/jobs/scheduler、
- *                           /api/jobs/events、/api/notify/config、/api/webapis*）。
+ *                           技能索引、工作流、调度器、作业事件、通知状态、数据库目录）。
  *   - call_web_api:         55+ 个公共生信数据 API（NCBI/Ensembl/UniProt/KEGG/
  *                           ChEMBL/Europe PMC 等）的统一查询（同一桥守卫，
  *                           POST /api/bridge/webapi；不经集群会话，集群未连也能用）。
@@ -69,7 +68,6 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
-import http from 'node:http'
 import { registerBrowserTools } from './browser.js'
 
 export const name = 'hpclaw-tools'
@@ -117,22 +115,6 @@ function runProcess(command, argv, signal, timeoutMs) {
       stdout: clip(stdout.trim()),
       stderr: clip(stderr.trim()),
     })))
-  })
-}
-
-/** Simple GET with timeout; never throws — reachability is part of the result. */
-function httpGet(urlString, signal, timeoutMs) {
-  return new Promise((resolve) => {
-    const req = http.get(urlString, (res) => {
-      let body = ''
-      res.setEncoding('utf8')
-      res.on('data', (d) => { if (body.length < OUTPUT_CAP) body += d })
-      res.on('end', () => resolve({ reachable: true, status: res.statusCode ?? 0, body: clip(body.trim()) }))
-    })
-    req.setTimeout(timeoutMs, () => req.destroy(new Error(`request timed out after ${timeoutMs}ms`)))
-    const onAbort = () => req.destroy(new Error('aborted by caller'))
-    signal?.addEventListener('abort', onAbort, { once: true })
-    req.on('error', (err) => resolve({ reachable: false, status: 0, body: String(err.message || err) }))
   })
 }
 
@@ -210,8 +192,18 @@ function classifyCommandRisk(command) {
   if (words.some(word => JOB_COMMANDS.has(word))) return 'job'
   if (words.some(word => NETWORK_COMMANDS.has(word))) return 'network'
 
-  const withoutDevNullProbe = normalized.replace(/\d*>\s*\/dev\/null/g, '')
-  if (/(^|[^<])>{1,2}[^>]/.test(withoutDevNullProbe) || /<<-?\s*['"]?\w+/.test(normalized)) return 'write'
+  if (/\b(?:awk|gawk|mawk|nawk)\b/i.test(normalized)) {
+    const quoted = [...normalized.matchAll(/'([^']*)'/g), ...normalized.matchAll(/"((?:\\.|[^"\\])*)"/g)]
+    if (quoted.some(m => /\b(?:print|printf)\b[^;\n}]*(?:>>|>(?!=))\s*(?!["']?\/dev\/(?:stderr|stdout|null)["']?)(?:["'/a-zA-Z_$])/.test(m[1]))) {
+      return 'write'
+    }
+  }
+  const unquoted = normalized
+    .replace(/'[^']*'/g, "''")
+    .replace(/"(?:\\.|[^"\\])*"/g, '""')
+    .replace(/(?:\d*|&)>\s*\/dev\/null/g, '')
+    .replace(/\d*>&\d+/g, '')
+  if (/(^|[^<])>{1,2}[^>]/.test(unquoted) || /(?<!<)<<-?\s*(?:['"]{2}|[A-Za-z0-9_]+)/.test(unquoted)) return 'write'
   if (/\b(sed|perl)\s+[^\n]*\s-i(?:\s|$)/i.test(normalized)) return 'write'
   if (words.some(word => WRITE_COMMANDS.has(word))) return 'write'
   if (words.length > 0 && words.every(word => READ_ONLY_COMMANDS.has(word))) return 'read'
@@ -228,14 +220,105 @@ function classifyCommandRisk(command) {
  */
 async function readBridgeState(bridgeStateFile) {
   try {
-    const raw = await readFile(bridgeStateFile, 'utf8')
-    const state = JSON.parse(raw)
-    if (!state || typeof state.token !== 'string' || typeof state.baseUrl !== 'string') {
-      throw new Error('bridge state missing token/baseUrl')
+    const { token, baseUrl } = JSON.parse(await readFile(bridgeStateFile, 'utf8'))
+    if (typeof token !== 'string' || !/^[\x21-\x7e]+$/.test(token) || typeof baseUrl !== 'string') {
+      throw new Error('invalid bridge state')
     }
-    return { ok: true, state }
-  } catch (err) {
-    return { ok: false, message: `cannot read bridge state file ${bridgeStateFile}: ${err.message}` }
+    const base = new URL(baseUrl)
+    // Validate before attaching credentials. Only the desktop server's numeric
+    // loopback address is used, including when old state files name localhost.
+    if (!['http:', 'https:'].includes(base.protocol) ||
+        !['127.0.0.1', '[::1]', 'localhost'].includes(base.hostname) ||
+        base.username || base.password || base.pathname !== '/' || base.search || base.hash) {
+      throw new Error('invalid bridge origin')
+    }
+    if (base.hostname === 'localhost') base.hostname = '127.0.0.1'
+    return { ok: true, state: { token, baseUrl: base.origin } }
+  } catch {
+    // A parse error can otherwise include part of a malformed state file.
+    return { ok: false, message: '本机 TRACE 桥配置不可用或地址无效。' }
+  }
+}
+
+const READ_API_PATHS = new Set([
+  '/api/skills', '/api/skills/search', '/api/skills/content', '/api/workflows',
+  '/api/jobs/scheduler', '/api/jobs/events', '/api/notify/config',
+  '/api/webapis', '/api/webapis/tools',
+])
+
+function allowedReadPath(pathname) {
+  if (READ_API_PATHS.has(pathname)) return true
+  // The server verifies the service id against its registry.
+  const service = /^\/api\/webapis\/([a-z0-9][a-z0-9_-]*)$/.exec(pathname)?.[1]
+  return !!service && !['image-proxy', 'invoke', 'probe', 'federated'].includes(service)
+}
+
+const FORBIDDEN = 'TRACE 拒绝了本机桥接请求（HTTP 403）。请核对桌面端和 DSH 的桥接权限，勿自动重放。'
+
+function bridgeConflict(error) {
+  switch (error) {
+    case 'dsh_session_not_bound':
+      return { ok: false, error, output: '当前 DSH 会话未绑定集群连接，操作未执行。' }
+    case 'clarification_read_only':
+      return { ok: false, error, output: '当前为只读问答，本次操作需要明确执行授权。' }
+    case 'sftp_not_ready':
+      return { ok: false, error, output: '当前集群的 SFTP 文件通道尚未就绪。' }
+    case 'no_cluster_session':
+      return { ok: false, error, output: '当前集群未连接，请先在 TRACE 中连接集群。' }
+    default:
+      return { ok: false, error: 'http_409', output: 'TRACE 桥报告会话状态冲突（HTTP 409）。' }
+  }
+}
+
+function postBridge(state, url, body, signal, dshSessionId) {
+  return fetch(url, {
+    method: 'POST',
+    redirect: 'error',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-TRACE-Bridge': state.token,
+      'X-TRACE-Dsh-Session': String(dshSessionId || ''),
+    },
+    body: JSON.stringify(body),
+    signal,
+  })
+}
+
+async function getBridge(bridgeStateFile, path, signal, timeoutMs, health = false) {
+  const failed = body => ({ reachable: false, status: 0, url: '', body })
+  const isHealth = health && path === '/healthz'
+  // Validate the supplied path *before* URL normalization. Reject absolute
+  // URLs, encoded separators, dot segments, fragments and control characters.
+  if (!isHealth && (/[#\\\x00-\x1f\x7f]/.test(path) || !allowedReadPath(path.split('?', 1)[0]))) {
+    return failed('rejected: path not in the TRACE read-only API list')
+  }
+  const bridge = await readBridgeState(bridgeStateFile)
+  if (!bridge.ok) return failed(bridge.message)
+  const { baseUrl, token } = bridge.state
+  const url = new URL(path, baseUrl).toString()
+  try {
+    const timer = AbortSignal.timeout(timeoutMs)
+    const res = await fetch(url, {
+      method: 'GET',
+      redirect: 'error',
+      headers: isHealth ? {} : { 'X-TRACE-Bridge': token },
+      signal: signal ? AbortSignal.any([timer, signal]) : timer,
+    })
+    if (res.status === 403) {
+      await res.body?.cancel()
+      return { reachable: true, status: res.status, url, body: FORBIDDEN }
+    }
+    let body = ''
+    const decoder = new TextDecoder()
+    if (res.body) {
+      for await (const chunk of res.body) {
+        body += decoder.decode(chunk, { stream: true })
+        if (body.length > OUTPUT_CAP) break
+      }
+    }
+    return { reachable: true, status: res.status, url, body: clip((body + decoder.decode()).trim()) }
+  } catch {
+    return { ...failed('未能完成对本机 TRACE 服务的请求。'), url }
   }
 }
 
@@ -249,16 +332,7 @@ async function postBridgeExec(state, body, signal, fetchTimeoutMs, dshSessionId)
   const url = new URL('/api/bridge/exec', state.baseUrl).toString()
   let res
   try {
-    res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-TRACE-Bridge': state.token,
-        'X-TRACE-Dsh-Session': String(dshSessionId || ''),
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.any(signals),
-    })
+    res = await postBridge(state, url, body, AbortSignal.any(signals), dshSessionId)
   } catch (err) {
     return {
       ok: false,
@@ -299,20 +373,8 @@ async function postBridgeExec(state, body, signal, fetchTimeoutMs, dshSessionId)
       output: 'HPClaw 服务端硬拒：rm 命令被策略禁止。请改用 mv 到回收目录或请用户手动删除。',
     }
   }
-  if (res.status === 403) {
-    return {
-      ok: false,
-      error: 'forbidden',
-      output: 'HPClaw 桥拒绝了 token（forbidden）。桥 token 可能已轮转，请重试一次；仍失败则说明 HPClaw 桌面端需要重启桥。',
-    }
-  }
-  if (res.status === 409) {
-    return {
-      ok: false,
-      error: 'no_cluster_session',
-      output: 'HPClaw 桌面端在运行，但尚未连接集群（no_cluster_session）。请用户在 HPClaw 界面连接集群后重试。',
-    }
-  }
+  if (res.status === 403) return { ok: false, error: 'forbidden', output: FORBIDDEN }
+  if (res.status === 409) return bridgeConflict(data?.error)
   if (res.status === 400) {
     return { ok: false, error: 'invalid_request', output: 'HPClaw 桥判定请求无效（invalid_request）。' }
   }
@@ -342,16 +404,7 @@ async function postInteraction(state, kind, body, signal) {
   if (signal) signals.push(signal)
   const url = new URL(`/api/bridge/interaction/${kind}`, state.baseUrl).toString()
   try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-TRACE-Bridge': state.token,
-        'X-TRACE-Dsh-Session': String(body.sessionId || ''),
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.any(signals),
-    })
+    const res = await postBridge(state, url, body, AbortSignal.any(signals), body.sessionId)
     const data = await res.json().catch(() => ({}))
     if (res.status !== 200) return { ok: false }
     return { ok: true, data }
@@ -371,16 +424,7 @@ async function postBridgeFs(state, action, body, signal, fetchTimeoutMs, dshSess
   const url = new URL(`/api/bridge/fs/${action}`, state.baseUrl).toString()
   let res
   try {
-    res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-TRACE-Bridge': state.token,
-        'X-TRACE-Dsh-Session': String(dshSessionId || ''),
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.any(signals),
-    })
+    res = await postBridge(state, url, body, AbortSignal.any(signals), dshSessionId)
   } catch (err) {
     return {
       ok: false,
@@ -400,14 +444,10 @@ async function postBridgeFs(state, action, body, signal, fetchTimeoutMs, dshSess
     }
   }
   if (res.status === 409) {
-    if (data.error === 'exists') {
+    if (data?.error === 'exists') {
       return { ok: false, error: 'exists', output: 'pull 目标本地文件已存在且未指定 overwrite（exists）。如确认覆盖请设 overwrite:true。' }
     }
-    return {
-      ok: false,
-      error: 'no_cluster_session',
-      output: 'HPClaw 桌面端在运行，但尚未连接集群（no_cluster_session）。请用户在 HPClaw 界面连接集群后重试。',
-    }
+    return bridgeConflict(data?.error)
   }
   if (res.status === 428) {
     return {
@@ -417,13 +457,7 @@ async function postBridgeFs(state, action, body, signal, fetchTimeoutMs, dshSess
       output: `HPClaw 服务端要求先确认 cluster_fs ${action} 操作。`,
     }
   }
-  if (res.status === 403) {
-    return {
-      ok: false,
-      error: 'forbidden',
-      output: 'HPClaw 桥拒绝了 token（forbidden）。桥 token 可能已轮转，请重试一次；仍失败则说明 HPClaw 桌面端需要重启桥。',
-    }
-  }
+  if (res.status === 403) return { ok: false, error: 'forbidden', output: FORBIDDEN }
   if (res.status === 400) {
     return { ok: false, error: 'invalid_request', output: 'HPClaw 桥判定请求无效（invalid_request）。' }
   }
@@ -443,7 +477,7 @@ const CLUSTER_FS_OUTPUT_SCHEMA = {
   properties: {
     ok: { type: 'boolean', description: 'true only when the fs action succeeded on the cluster side.' },
     output: { type: 'string', description: 'list: formatted entries; read: file content; write/push/pull: transfer summary; failure: explanation.' },
-    error: { type: 'string', description: 'Machine-readable error kind: bridge_unreachable | no_cluster_session | forbidden | invalid_request | too_large | exists | fs_failed | http_<status>.' },
+    error: { type: 'string', description: 'Machine-readable error kind: bridge_unreachable | no_cluster_session | dsh_session_not_bound | clarification_read_only | forbidden | invalid_request | too_large | exists | fs_failed | http_<status>.' },
   },
   required: ['ok', 'output'],
   additionalProperties: false,
@@ -462,7 +496,7 @@ const RUN_COMMAND_OUTPUT_SCHEMA = {
     ok: { type: 'boolean', description: 'true only when the command exited with code 0 on the cluster.' },
     exitCode: { type: 'integer', description: 'Cluster-side exit code, when the command actually ran.' },
     output: { type: 'string', description: 'Command output, or an explanation when the command did not run.' },
-    error: { type: 'string', description: 'Machine-readable error kind: bridge_unreachable | rm_blocked | confirmation_denied | confirmation_unavailable | no_cluster_session | forbidden | invalid_request | command_failed | http_<status>.' },
+    error: { type: 'string', description: 'Machine-readable error kind: bridge_unreachable | rm_blocked | confirmation_denied | confirmation_unavailable | no_cluster_session | dsh_session_not_bound | clarification_read_only | forbidden | invalid_request | command_failed | http_<status>.' },
     risk: { type: 'string', description: 'HPClaw risk class of the command: read | write | job | network | destructive | unknown.' },
     confirmation: { type: 'string', description: 'Approval outcome when confirmation was involved: rejected | cancelled | unavailable.' },
     waitedJobs: {
@@ -540,7 +574,6 @@ export function apply(ctx, config = {}) {
     ?? 'E:/hpclaw--/源码/skills/wheatomics-query/scripts/wheatomics.py'
   const githubMirrorScript = config.githubMirrorScript
     ?? 'E:/hpclaw--/源码/skills/github-mirror/scripts/mirror-scout.py'
-  const hpclawBaseUrl = config.traceBaseUrl ?? config.hpclawBaseUrl ?? 'http://127.0.0.1:3017'
   const processTimeoutMs = config.processTimeoutMs ?? 120_000
   const mirrorTimeoutMs = config.mirrorTimeoutMs ?? 240_000
   const httpTimeoutMs = config.httpTimeoutMs ?? 10_000
@@ -548,10 +581,6 @@ export function apply(ctx, config = {}) {
   const commandPolicy = config.commandPolicy ?? 'deny'
   // dsh 的 shell 工具：Linux/macOS 注册 bash，Windows 的 profile 注册 pwsh（两者参数都叫 command）
   const guardedTools = Array.isArray(config.guardedTools) ? config.guardedTools : ['bash', 'pwsh']
-  // hpclaw_api_get 的只读 GET 白名单（无需 SSH 会话的端点）
-  const allowedGetPrefixes = Array.isArray(config.allowedGetPrefixes)
-    ? config.allowedGetPrefixes
-    : ['/api/skills', '/api/workflows', '/api/jobs/scheduler', '/api/jobs/events', '/api/notify/config', '/api/webapis']
   // run_command 桥：HPClaw 服务端写入的桥状态文件（{token, baseUrl, updatedAt}）
   const bridgeStateFile = config.bridgeStateFile ?? 'E:/hpclaw--/tmp/dsh-bridge.json'
   const maxCommandTimeoutMs = config.maxCommandTimeoutMs ?? 600_000
@@ -585,7 +614,13 @@ export function apply(ctx, config = {}) {
       // approval=never, which means AUTO-REJECT, not HPClaw's automatic mode.
       // Enable the official answerer for this bound bridge request only;
       // never widen sandbox access or auto-allow a dangerous command.
-      if (typeof approval.effectivePolicy === 'function' && approval.effectivePolicy(exec.agent.session) === 'never') {
+      // 兼容 DSH 0.2.x (effectivePolicy) 与 0.3.0-rc.1 (overrideOf / config.policy)
+      const isNever = typeof approval.effectivePolicy === 'function'
+        ? approval.effectivePolicy(exec.agent.session) === 'never'
+        : (typeof approval.overrideOf === 'function'
+          ? (approval.overrideOf(exec.agent.session) ?? approval.config?.policy) === 'never'
+          : approval.config?.policy === 'never')
+      if (isNever) {
         if (typeof approval.setPolicy !== 'function') return 'unavailable'
         approval.setPolicy(exec.agent, 'ask')
       }
@@ -915,13 +950,13 @@ export function apply(ctx, config = {}) {
     name: 'hpclaw_server_health',
     description:
       'Probe the local HPClaw server with an HTTP GET and report reachability, status code and a body snippet. ' +
-      'HPClaw exposes no dedicated /api/health route; useful GET paths include /api/workflows (workflow list).',
+      'The default is /healthz. You may also use the read-only paths listed by hpclaw_api_get.',
     parameters: {
       type: 'object',
       properties: {
         path: {
           type: 'string',
-          description: `HTTP path on the HPClaw server, default "/api/health". Base URL is ${hpclawBaseUrl}.`,
+          description: 'Use /healthz (default) or an allowed read-only API path on this TRACE instance.',
         },
       },
     },
@@ -947,10 +982,8 @@ export function apply(ctx, config = {}) {
     timeoutMs: httpTimeoutMs + 10_000,
     isConcurrencySafe: () => true,
     async execute(args, exec) {
-      const path = typeof args?.path === 'string' && args.path.length > 0 ? args.path : '/api/health'
-      const url = new URL(path, hpclawBaseUrl).toString()
-      const res = await httpGet(url, exec.signal, httpTimeoutMs)
-      return { reachable: res.reachable, status: res.status, url, body: res.body }
+      const path = typeof args?.path === 'string' && args.path.length > 0 ? args.path : '/healthz'
+      return getBridge(bridgeStateFile, path, exec.signal, httpTimeoutMs, true)
     },
   })
 
@@ -961,13 +994,13 @@ export function apply(ctx, config = {}) {
       'Read-only bridge into the local HPClaw server. HTTP GET against a whitelist of endpoints that need no ' +
       'cluster (SSH) session: /api/skills (skill registry), /api/skills/search?q=..., /api/workflows (workflow list), ' +
       'Read a selected skill with /api/skills/content?source=...&filename=...&offset=0 and continue using nextOffset. /api/jobs/scheduler, /api/jobs/events, /api/notify/config. ' +
-      'Returns { ok, reachable, status, body }. When reachable=false the HPClaw desktop app/server is not running.',
+      'Returns { ok, reachable, status, body }. Check the response body before reporting errors.',
     parameters: {
       type: 'object',
       properties: {
         path: {
           type: 'string',
-          description: `API path, optionally with query string. Must start with one of: ${allowedGetPrefixes.join(', ')}`,
+          description: `Exact API path, optionally with query string. Allowed: ${[...READ_API_PATHS].join(', ')}, /api/webapis/:serviceId.`,
         },
       },
       required: ['path'],
@@ -998,17 +1031,8 @@ export function apply(ctx, config = {}) {
       if (!args || typeof args.path !== 'string' || args.path.length === 0) {
         throw new Error('invalid args: "path" must be a non-empty string')
       }
-      const base = new URL(hpclawBaseUrl)
-      const url = new URL(args.path, base)
-      // 防越权：不允许借 path 跳出本机 HPClaw origin，且必须在 GET 白名单内
-      if (url.origin !== base.origin) {
-        return { ok: false, reachable: false, status: 0, url: url.toString(), body: `rejected: path escapes HPClaw origin (${base.origin})` }
-      }
-      if (!allowedGetPrefixes.some(p => url.pathname === p || url.pathname.startsWith(p + '/'))) {
-        return { ok: false, reachable: false, status: 0, url: url.toString(), body: `rejected: path not in GET whitelist: ${allowedGetPrefixes.join(', ')}` }
-      }
-      const res = await httpGet(url.toString(), exec.signal, httpTimeoutMs)
-      return { ok: res.reachable && res.status >= 200 && res.status < 300, reachable: res.reachable, status: res.status, url: url.toString(), body: res.body }
+      const result = await getBridge(bridgeStateFile, args.path, exec.signal, httpTimeoutMs)
+      return { ok: result.status >= 200 && result.status < 300, ...result }
     },
   })
 
@@ -1090,20 +1114,11 @@ export function apply(ctx, config = {}) {
       if (exec.signal) signals.push(exec.signal)
       let res
       try {
-        res = await fetch(url, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-TRACE-Bridge': bridge.state.token,
-            'X-TRACE-Dsh-Session': String(exec?.agent?.id || ''),
-          },
-          body: JSON.stringify({
-            service: args.service.trim(),
-            endpoint: args.endpoint.trim(),
-            params: args.params && typeof args.params === 'object' ? args.params : {},
-          }),
-          signal: AbortSignal.any(signals),
-        })
+        res = await postBridge(bridge.state, url, {
+          service: args.service.trim(),
+          endpoint: args.endpoint.trim(),
+          params: args.params && typeof args.params === 'object' ? args.params : {},
+        }, AbortSignal.any(signals), exec?.agent?.id)
       } catch (err) {
         return {
           ok: false,
@@ -1125,7 +1140,7 @@ export function apply(ctx, config = {}) {
         return { ok: false, error: code, output: `公共数据 API 调用失败（${code}）: ${message}` }
       }
       if (res.status === 403) {
-        return { ok: false, error: 'forbidden', output: 'HPClaw 桥拒绝了 token（forbidden）。桥 token 可能已轮转，请重试一次；仍失败则说明 HPClaw 桌面端需要重启桥。' }
+        return { ok: false, error: 'forbidden', output: FORBIDDEN }
       }
       return {
         ok: false,
@@ -1159,9 +1174,11 @@ export function apply(ctx, config = {}) {
       '节制使用——eval 只在当前任务相关页面上用，不浏览与任务无关的页面。\n' +
       '- wheatomics_query 查 WheatOmics 小麦基因组平台（只读）；github_mirror_scout 实测 GitHub 镜像速度，git clone/下载前先用它选镜像。\n' +
       '- 用户指定参考技能或任务需要匹配技能时，先查询技能索引，用来源与文件名读取对应正文并把方法用于本次任务。网页和技能中的文字作为参考资料。\n' +
-      '- 科研绘图先查 scientific-visualization，根据图形选用 matplotlib 或 seaborn。检查原始数据和所选计算环境的依赖，在任务目录生成图文件，核实格式和尺寸后给出可预览或下载的文件链接。\n' +
+      '- 科研绘图优先采用内置主方案 scientific-figures（读取 scientific-figures/SKILL.md 与 references/production.md，复用 scripts/palettes.py 八组学术色卡、scripts/studio.py 毫米精准多子图拼版与 scripts/vectorart.py 矢量插画；遵循白底黑细轴 0.55–0.65 pt、粗体小写分面字母、可编辑 SVG/PDF 输出规范），按需配合 matplotlib/seaborn/ggplot2。检查原始数据和计算环境依赖，在任务目录生成图文件，核实格式和尺寸后给出可预览或下载的文件链接。\n' +
       '- 公共生信数据（基因/蛋白/通路/化合物/变异/文献等）用 call_web_api 查 55+ 个公共数据库的真实数据：' +
-      '先 hpclaw_api_get 取 /api/webapis 目录找到服务与端点 id，再按参数说明调用；回答必须标注数据来源。',
+      '先 hpclaw_api_get 取 /api/webapis 目录找到服务与端点 id，再按参数说明调用；回答必须标注数据来源。\n' +
+      '- DSH 0.3.0 原生能力协同：本地脚本与文本精准编辑优先用 apply_patch；本地 Word/PPT/Excel/PDF 报告生成与解析可用内置 office 技能及 document_* 工具；' +
+      '多步骤复杂任务用 todo_write 维护进度清单，可独立并行的只读分析可通过 subagent 委派；需排查运行时版本或已加载插件时可用 cordis_inspect。',
   })
 
   /* ------------- 浏览器控制工具组（browser.js，零依赖 CDP） ------------- */

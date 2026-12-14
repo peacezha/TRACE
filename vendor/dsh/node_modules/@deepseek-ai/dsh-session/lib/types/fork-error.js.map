@@ -1,0 +1,1 @@
+{"version":3,"file":"fork-error.js","sourceRoot":"","sources":["../../src/fork-error.ts"],"names":[],"mappings":"AAAA,kDAAkD;AAelD,+CAA+C;AAC/C,MAAM,OAAO,gBAAiB,SAAQ,KAAK;IACI;IAA7C,YAAY,OAAe,EAAkB,IAA0B;QACrE,KAAK,CAAC,OAAO,CAAC,CAAA;QAD6B,SAAI,GAAJ,IAAI,CAAsB;QAErE,IAAI,CAAC,IAAI,GAAG,kBAAkB,CAAA;IAChC,CAAC;CACF"}

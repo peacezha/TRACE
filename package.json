@@ -1,7 +1,7 @@
 {
   "name": "trace-lab",
   "private": true,
-  "version": "1.9.7",
+  "version": "2.4.1",
   "productName": "TRACE Lab",
   "type": "module",
   "main": "electron/main.cjs",
@@ -15,21 +15,30 @@
     "web:private": "node scripts/start-web.mjs",
     "web:build": "npm run build && node scripts/build-electron-server.mjs --public-web",
     "prepare:platform": "node scripts/prepare-platform-runtime.mjs",
+    "prepare:python": "node scripts/prepare-python-runtime.mjs",
+    "prepare:r": "node scripts/prepare-r-runtime.mjs",
     "electron:mac": "npm run build && npm run build:electron-server && node scripts/build-macos-installer.mjs",
     "electron:dev": "electron .",
-    "electron:dist": "npm run build && npm run build:electron-server && node scripts/build-lab-installer.mjs",
+    "electron:dist": "npm run prepare:python && npm run prepare:r && npm run build && npm run build:electron-server && node scripts/build-lab-installer.mjs",
+    "release:github": "node scripts/publish-github-release.mjs",
     "electron:competition": "node scripts/build-competition-installer.mjs",
     "electron:portable": "npm run build && npm run build:electron-server && electron-builder --win portable",
     "preview": "vite preview",
     "clean": "rm -rf dist dist-electron release",
     "lint": "tsc --noEmit",
-    "test": "vitest run --pool threads --maxWorkers 1 --minWorkers 1"
+    "test": "node --test electron/lab-identity.test.cjs && vitest run --pool threads --maxWorkers 1 --minWorkers 1"
   },
   "build": {
     "appId": "bio.trace.lab.desktop",
     "productName": "TRACE Lab",
     "directories": {
-      "output": "release-lab-1.9.7"
+      "output": "release-lab-2.4.1"
+    },
+    "publish": {
+      "provider": "github",
+      "owner": "peacezha",
+      "repo": "TRACE",
+      "releaseType": "release"
     },
     "npmRebuild": false,
     "files": [
@@ -66,7 +75,7 @@
           ]
         }
       ],
-      "artifactName": "${productName}-Setup-${version}-${arch}.${ext}"
+      "artifactName": "TRACE-Lab-Setup-${version}-${arch}.${ext}"
     },
     "nsis": {
       "guid": "c02c5fb7-5e55-46e8-a59a-e01bb62755f9",

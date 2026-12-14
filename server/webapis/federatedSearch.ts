@@ -1,226 +1,57 @@
-// Federated multi-database search & normalization layer across TRACE Lab's 55+ public
-// bioinformatics WebAPIs (and askWheat MCP for wheat/crop queries), modeled after
-// askWheat's unified search + faceted filtering + structured visualization workflow.
+// Federated multi-database search & normalization layer across TRACE Lab's 95+ public
+// multi-species bioinformatics WebAPIs with species-scoped routing, faceted filtering,
+// organic cross-database dossier synthesis, and scientific visualization aggregation.
 
 import { invokeWebApi, type WebApiInvokeSuccess } from './invoke';
-import { invokeMcpTool } from '../mcp/mcpRegistry';
 import { buildBioImageProxyUrl } from './imageProxy';
+import { mapWithConcurrency, waitForRequest } from './requestControl';
+import { WEB_API_SPECIES_META, type WebApiSpeciesId } from './registry';
+import {
+  synthesizeBioDossier,
+  publicationYear,
+  type DossierCrossLink,
+  type DossierCrossSpeciesJump,
+  type DossierGraphEdge,
+  type DossierGraphNode,
+  type FederatedBioDossier,
+} from '../../shared/bioDossier';
 
-export type FederatedBioToolId =
-  | 'all'
-  | 'gene'
-  | 'protein'
-  | 'pathway'
-  | 'compound'
-  | 'variant'
-  | 'literature'
-  | 'plant_microbe';
+export type {
+  DossierCrossLink,
+  DossierCrossSpeciesJump,
+  DossierGraphEdge,
+  DossierGraphNode,
+  FederatedBioDossier,
+};
 
-export interface FederatedBioToolMeta {
-  id: FederatedBioToolId;
-  label: string;
-  subtitle: string;
-  placeholder: string;
-  examples: string[];
-  sources: string[];
-}
+import {
+  FEDERATED_BIO_TOOLS,
+  type FederatedBioToolId,
+  type FederatedDataType,
+  type FederatedVisualAsset,
+  type FederatedPortalWindow,
+  type FederatedAnalytics,
+  type FederatedHit,
+  type FederatedSourceStatus,
+  type FederatedFacetBucket,
+  type FederatedSearchResponse,
+} from '../../shared/federatedSearch';
+export * from '../../shared/federatedSearch';
 
-export const FEDERATED_BIO_TOOLS: FederatedBioToolMeta[] = [
-  {
-    id: 'all',
-    label: '全库联邦检索',
-    subtitle: '同时检索基因、蛋白、通路、化合物、文献与植物库',
-    placeholder: '输入基因、蛋白、化合物、通路或关键词（如 TP53、P69905、Lr34、aspirin）',
-    examples: ['TP53', 'Lr34', 'insulin', 'aspirin', 'CRISPR'],
-    sources: ['MyGene', 'UniProt', 'KEGG', 'Reactome', 'ChEMBL', 'Europe PMC', 'askWheat'],
-  },
-  {
-    id: 'gene',
-    label: '基因全景与注释',
-    subtitle: '跨 MyGene、HGNC、Ensembl、GO 与小麦库聚合基因信息',
-    placeholder: '输入基因符号或 ID（如 BRCA1、TP53、ENSG00000157764、TraesCS7D02G080300）',
-    examples: ['BRCA1', 'TP53', 'ENSG00000157764', 'Lr34'],
-    sources: ['MyGene', 'HGNC', 'Ensembl', 'Gene Ontology', 'askWheat'],
-  },
-  {
-    id: 'protein',
-    label: '蛋白与 3D 结构',
-    subtitle: '聚合 UniProt 注释、InterPro 结构域、AlphaFold 与 RCSB PDB',
-    placeholder: '输入蛋白名、UniProt 登录号或 PDB ID（如 P69905、insulin、4HHB、kinase）',
-    examples: ['P69905', 'insulin', '4HHB', 'hemoglobin'],
-    sources: ['UniProtKB', 'InterPro', 'AlphaFold DB', 'RCSB PDB', 'PRIDE'],
-  },
-  {
-    id: 'pathway',
-    label: '通路与蛋白互作',
-    subtitle: '检索 KEGG 代谢/信号通路、Reactome、Plant Reactome 与复合物',
-    placeholder: '输入通路或生物学过程（如 apoptosis、photosynthesis、MAPK、glycolysis）',
-    examples: ['apoptosis', 'photosynthesis', 'MAPK', 'glycolysis'],
-    sources: ['KEGG', 'Reactome', 'Plant Reactome', 'Complex Portal', 'Rhea'],
-  },
-  {
-    id: 'compound',
-    label: '化合物与药物靶点',
-    subtitle: '联动 PubChem、ChEMBL、MyChem 与 ChEBI 查询分子与活性',
-    placeholder: '输入化合物/药物名或化学式（如 aspirin、imatinib、caffeine、paclitaxel）',
-    examples: ['aspirin', 'imatinib', 'caffeine', 'glucose'],
-    sources: ['PubChem', 'ChEMBL', 'MyChem', 'ChEBI'],
-  },
-  {
-    id: 'variant',
-    label: '变异与临床表型',
-    subtitle: '检索 MyVariant 变异注释与 ClinicalTables 疾病/表型词表',
-    placeholder: '输入 rsID、基因变异或疾病名（如 BRAF、rs121913529、breast cancer）',
-    examples: ['BRAF', 'rs121913529', 'BRCA1', 'diabetes'],
-    sources: ['MyVariant', 'ClinicalTables', 'Europe PMC'],
-  },
-  {
-    id: 'literature',
-    label: '跨库文献检索',
-    subtitle: '同步检索 Europe PMC、OpenAlex、Crossref 与 DOAJ（含引用统计）',
-    placeholder: '输入研究主题、基因+性状或 DOI（如 wheat rust resistance、AlphaFold 3）',
-    examples: ['wheat rust resistance', 'single cell RNA-seq', 'CRISPR plant breeding'],
-    sources: ['Europe PMC', 'OpenAlex', 'Crossref', 'DOAJ'],
-  },
-  {
-    id: 'plant_microbe',
-    label: '植物与微生物专题',
-    subtitle: '融合 askWheat、Gramene、Plant Reactome、TAIR、GTDB 与 BV-BRC',
-    placeholder: '输入作物基因/性状或微生物分类名（如 Lr34、phytochrome、AT1G01010、Escherichia）',
-    examples: ['Lr34', 'phytochrome', 'Rht-B1', 'Escherichia'],
-    sources: ['askWheat MCP', 'Gramene', 'Plant Reactome', 'TAIR', 'GTDB', 'BV-BRC'],
-  },
-];
-
-export type FederatedDataType =
-  | '基因'
-  | '蛋白'
-  | '通路'
-  | '化合物'
-  | '变异'
-  | '文献'
-  | '结构域'
-  | '结构模型'
-  | '植物/作物'
-  | '微生物';
-
-export type FederatedVisualKind =
-  | 'structure_3d'
-  | 'ppi_network'
-  | 'pathway_map'
-  | 'compound_2d'
-  | 'go_dag'
-  | 'alphafold_pae';
-
-export interface FederatedVisualAsset {
-  id: string;
-  kind: FederatedVisualKind;
-  title: string;
-  subtitle: string;
-  sourceName: string;
-  /** 经本地白名单代理后的安全图像地址（规避 CORS/Referer 拦截） */
-  imageUrl: string;
-  /** 上游权威站点原始图像地址 */
-  directImageUrl: string;
-  /** 交互式可视化门户窗口链接（如 RCSB 3D Mol*、AlphaFold 3D、STRING 互作网、Reactome 通路浏览器） */
-  interactiveUrl?: string;
-  interactiveLabel?: string;
-  tags?: string[];
-}
-
-export interface FederatedPortalWindow {
-  id: string;
-  label: string;
-  category: string;
-  description: string;
-  url: string;
-}
-
-export interface FederatedAnalytics {
-  publicationTimeline: Array<{ year: string; count: number; citations: number }>;
-  topCitedPapers: Array<{ title: string; year: string; citations: number; source: string; url?: string }>;
-  compoundProperties: Array<{
-    id: string;
-    name: string;
-    mw?: number;
-    logP?: number;
-    maxPhase?: number;
-    formula?: string;
-    imageUrl?: string;
-    url?: string;
-  }>;
-  proteinLengths: Array<{
-    accession: string;
-    name: string;
-    length: number;
-    reviewed: boolean;
-    pdbCount: number;
-    url?: string;
-  }>;
-}
-
-export interface FederatedHit {
-  id: string;
-  title: string;
-  subtitle?: string;
-  description: string;
-  url?: string;
-  sourceId: string;
-  sourceName: string;
-  dataType: FederatedDataType;
-  species?: string;
-  tags: string[];
-  score?: number;
-  scoreLabel?: string;
-  /** 条目关联的科学缩略图（如 3D 结构渲染图、分子式 2D 图、KEGG/Reactome 通路图、GO 本体 DAG 图） */
-  thumbnailUrl?: string;
-  /** 交互式可视化窗口直链（用于卡片一键在侧边栏打开 3D/通路浏览器） */
-  interactiveUrl?: string;
-  interactiveLabel?: string;
-  raw?: unknown;
-}
-
-export interface FederatedSourceStatus {
-  sourceId: string;
-  sourceName: string;
-  ok: boolean;
-  hitCount: number;
-  durationMs: number;
-  error?: string;
-  url?: string;
-}
-
-export interface FederatedFacetBucket {
-  key: string;
-  count: number;
-}
-
-export interface FederatedSearchResponse {
-  query: string;
-  tool: FederatedBioToolId;
-  durationMs: number;
-  totalHits: number;
-  sources: FederatedSourceStatus[];
-  facets: {
-    databases: FederatedFacetBucket[];
-    dataTypes: FederatedFacetBucket[];
-    species: FederatedFacetBucket[];
-  };
-  hits: FederatedHit[];
-  /** 聚合来自外部权威数据库生成的科学图像（3D 结构、互作网络、通路图、分子图、GO 图等） */
-  visualGallery: FederatedVisualAsset[];
-  /** 基于本次命中实体的交互式可视化门户快捷窗口 */
-  portalLinks: FederatedPortalWindow[];
-  /** 面向多维科学图表（文献趋势、高引排行、化学空间散点、蛋白长度）的聚合指标 */
-  analytics: FederatedAnalytics;
-}
+const FEDERATED_CONCURRENCY = 6;
+const FEDERATED_TIMEOUT_MS = 12_000;
 
 export interface FederatedSearchDeps {
+  signal?: AbortSignal;
+  /** One elapsed-time budget for all sources, including queued calls and fallbacks. */
+  timeoutMs?: number;
   invokeApi?: typeof invokeWebApi;
-  invokeMcp?: typeof invokeMcpTool;
+  species?: WebApiSpeciesId | 'all';
 }
 
-const WHEAT_QUERY_RE = /wheat|小麦|traes[a-z0-9_]*|iwgsc|watkins|\b(?:lr|yr|sr|pm|rht|vrn|ppd|fhb)\d*[a-z0-9-]*\b/i;
+const PLANT_GENE_ID_RE = /^(?:Traes[A-Za-z0-9_.]+|Os\d+g\d+|LOC_Os\d+g\d+|Zm\d+[a-z]+\d+|AT[1-5MC]G\d+|HORVU[A-Za-z0-9_.]+|Glyma\.[A-Za-z0-9_.]+)$/i;
+const WHEAT_QUERY_RE = /wheat|小麦|traes[a-z0-9_]*|iwgsc|triticum|\b(?:lr|yr|sr|pm|rht|vrn|ppd|fhb)\d+[a-z0-9-]*\b/i;
+const RICE_QUERY_RE = /rice|水稻|oryza|os\d+g\d+|loc_os\d+g\d+|\b(?:gs3|hd1|dep1|gn1a|sd1|gw2|ipa1)\b/i;
 const UNIPROT_ACC_RE = /^(?:[OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9](?:[A-Z][A-Z0-9]{2}[0-9]){1,2})$/;
 const PDB_ID_RE = /^[0-9][A-Za-z0-9]{3}$/;
 const ENSEMBL_ID_RE = /^ENS[A-Z]*[GTPE]\d{6,}$/i;
@@ -236,6 +67,72 @@ function asObj(v: unknown): Record<string, unknown> | null {
   return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 }
 
+const TAXID_TO_SPECIES: Record<string, string> = {
+  '9606': 'Homo sapiens',
+  '10090': 'Mus musculus',
+  '10116': 'Rattus norvegicus',
+  '7955': 'Danio rerio',
+  '7227': 'Drosophila melanogaster',
+  '3702': 'Arabidopsis thaliana',
+  '4565': 'Triticum aestivum',
+  '4530': 'Oryza sativa',
+  '39947': 'Oryza sativa',
+  '4577': 'Zea mays',
+  '3847': 'Glycine max',
+  '9823': 'Sus scrofa',
+  '9913': 'Bos taurus',
+  '9031': 'Gallus gallus',
+};
+
+type SpeciesScope = Exclude<WebApiSpeciesId, 'universal'>;
+
+// Scoped tasks may use different endpoints on the same service. For example,
+// the rice KEGG lookup is a gene search, not the general pathway search.
+const SCOPED_TOPIC_SOURCES: Record<Exclude<FederatedBioToolId, 'all'>, readonly string[]> = {
+  gene: [
+    'mygene', 'ensembl-plants', 'ensembl-livestock', 'kegg', 'maizemine', 'thalemine', 'tair',
+    'hgnc', 'gtex', 'humanmine', 'mousemine', 'flymine', 'zfin', 'rgd',
+  ],
+  protein: ['uniprot'],
+  pathway: ['plantreactome', 'reactome'],
+  compound: [], // Neither molecule lookup accepts an organism constraint.
+  variant: ['gtex', 'monarch', 'myvariant', 'hpo-jax'],
+  literature: ['europepmc'],
+  plant_microbe: ['ensembl-plants', 'plantreactome', 'faidare', 'maizemine', 'thalemine', 'tair', 'ols4', 'gtdb', 'bvbrc'],
+};
+
+const SCOPE_SPECIES: Partial<Record<SpeciesScope, string[]>> = {
+  wheat: [TAXID_TO_SPECIES['4565'], 'Hordeum vulgare'],
+  rice: [TAXID_TO_SPECIES['4530']],
+  'maize-crops': [TAXID_TO_SPECIES['4577'], TAXID_TO_SPECIES['3847']],
+  'arabidopsis-plants': [TAXID_TO_SPECIES['3702']],
+  human: [TAXID_TO_SPECIES['9606']],
+  'model-animals': ['10090', '10116', '7955', '7227'].map(id => TAXID_TO_SPECIES[id]),
+  livestock: ['9823', '9913', '9031'].map(id => TAXID_TO_SPECIES[id]),
+};
+
+function matchesScope(name: string, scope: SpeciesScope): boolean {
+  const normalized = name.trim().replace(/_/g, ' ').toLowerCase();
+  return SCOPE_SPECIES[scope]?.some(value =>
+    normalized === value.toLowerCase() || normalized.startsWith(value.toLowerCase() + ' '),
+  ) ?? false;
+}
+
+// Verify multi-species sources before computing counts, analytics or links.
+// Other endpoints use a native species constraint or a species-specific index.
+function acceptsHit(hit: FederatedHit, scope: SpeciesScope): boolean {
+  if (hit.sourceId === 'monarch' || (hit.sourceId === 'ensembl-plants' && asObj(hit.raw)?.id)) {
+    return !!hit.species && matchesScope(hit.species, scope);
+  }
+  if (['mygene', 'uniprot', 'encode'].includes(hit.sourceId)) {
+    const raw = asObj(hit.raw);
+    const taxon = TAXID_TO_SPECIES[String(raw?.taxid ?? raw?.taxonId)];
+    if (scope === 'microbes') return !taxon && !Object.values(TAXID_TO_SPECIES).includes(hit.species ?? '');
+    return (!taxon || matchesScope(taxon, scope)) && (!hit.species || matchesScope(hit.species, scope));
+  }
+  return true;
+}
+
 function normalizeMyGene(data: unknown): FederatedHit[] {
   const obj = asObj(data);
   const hits = Array.isArray(obj?.hits) ? obj.hits : [];
@@ -243,8 +140,8 @@ function normalizeMyGene(data: unknown): FederatedHit[] {
     const r = asObj(item) || {};
     const symbol = String(r.symbol || r.name || r._id || `Gene-${idx + 1}`);
     const entrez = r.entrezgene ? String(r.entrezgene) : String(r._id || '');
-    const taxid = r.taxid ? `taxid:${r.taxid}` : undefined;
-    const species = taxid === 'taxid:9606' ? 'Homo sapiens' : taxid === 'taxid:10090' ? 'Mus musculus' : taxid === 'taxid:3702' ? 'Arabidopsis thaliana' : taxid;
+    const rawTax = r.taxid ? String(r.taxid) : '';
+    const species = rawTax ? (TAXID_TO_SPECIES[rawTax] || `taxid:${rawTax}`) : undefined;
     return {
       id: `mygene:${entrez || idx}`,
       title: symbol,
@@ -512,7 +409,9 @@ function normalizeKeggFind(text?: string, dbLabel = 'KEGG Pathway', dataType: Fe
   });
 }
 
-function normalizeReactome(data: unknown, sourceId: 'reactome' | 'plantreactome', sourceName: string): FederatedHit[] {
+function normalizeReactome(
+  data: unknown, sourceId: 'reactome' | 'plantreactome', sourceName: string, scope?: SpeciesScope,
+): FederatedHit[] {
   const obj = asObj(data);
   const groups = Array.isArray(obj?.results) ? obj.results : [];
   const out: FederatedHit[] = [];
@@ -524,7 +423,9 @@ function normalizeReactome(data: unknown, sourceId: 'reactome' | 'plantreactome'
       const r = asObj(item) || {};
       const stId = String(r.stId || r.dbId || out.length);
       const name = stripHtml(r.name || stId);
-      const species = Array.isArray(r.species) ? String(r.species[0] || '') : (r.species ? String(r.species) : undefined);
+      const names = Array.isArray(r.species) ? r.species.map(String) : [String(r.species || '')];
+      const species = scope ? names.find(name => matchesScope(name, scope)) : names[0];
+      if (scope && !species) continue;
       const baseHost = sourceId === 'plantreactome' ? 'https://plantreactome.gramene.org' : 'https://reactome.org';
       const hasDiagram = /^R-[A-Z]{3}-\d+$/i.test(stId);
       const diagramDirect = hasDiagram
@@ -814,38 +715,389 @@ function normalizeBvbrc(data: unknown): FederatedHit[] {
   });
 }
 
-function normalizeAskWheat(parsed: unknown): FederatedHit[] {
-  const obj = asObj(parsed);
-  const rows = Array.isArray(obj?.results)
-    ? obj.results
-    : Array.isArray(obj?.hits)
-      ? obj.hits
-      : Array.isArray(parsed)
-        ? parsed
-        : [];
-  return rows.slice(0, 10).map((item, idx) => {
+function normalizeInterMine(
+  data: unknown,
+  sourceId: string,
+  sourceName: string,
+  basePortal: string,
+  dataType: FederatedDataType,
+  defaultSpecies: string,
+): FederatedHit[] {
+  const obj = asObj(data);
+  const results = Array.isArray(obj?.results) ? obj.results : [];
+  return results.slice(0, 8).map((item, idx) => {
     const r = asObj(item) || {};
-    const name = String(r.name || r.gene || r.gene_id || r.title || `askWheat-${idx + 1}`);
-    const db = String(r.databaseName || r.database || 'askWheat');
-    const entryType = String(r.entryType || r.type || 'Wheat Data');
+    const fields = asObj(r.fields) || {};
+    const primaryId = String(fields.primaryIdentifier || fields.secondaryIdentifier || fields.symbol || r.id || `${sourceId}-${idx + 1}`);
+    const symbol = fields.symbol ? String(fields.symbol) : '';
+    const title = symbol && symbol !== primaryId ? `${symbol} (${primaryId})` : primaryId;
+    const itemType = String(r.type || 'Entity');
+    const org = String(fields['organism.shortName'] || fields['organism.name'] || defaultSpecies);
+    const desc = stripHtml(fields.name || fields.description || fields.briefDescription || `${sourceName} ${itemType} 记录`);
     return {
-      id: `askwheat:${name}:${idx}`,
+      id: `${sourceId}:${primaryId}:${idx}`,
+      title,
+      subtitle: `${sourceName} · ${itemType}`,
+      description: desc,
+      url: `${basePortal.replace(/\/$/, '')}/portal.do?externalids=${encodeURIComponent(primaryId)}`,
+      sourceId,
+      sourceName,
+      dataType,
+      species: org,
+      tags: [itemType, org].filter(Boolean),
+      score: typeof r.relevance === 'number' ? Number(r.relevance.toFixed(2)) : undefined,
+      scoreLabel: typeof r.relevance === 'number' ? '相关性' : undefined,
+      raw: r,
+    };
+  });
+}
+
+function normalizeEnsemblPlantsLookup(data: unknown, sourceId = 'ensembl-plants', sourceName = 'Ensembl Plants'): FederatedHit[] {
+  const obj = asObj(data);
+  if (!obj) return [];
+  // Single gene lookup response
+  if (obj.id) {
+    const id = String(obj.id);
+    const species = String(obj.species || 'plants');
+    const display = obj.display_name ? String(obj.display_name) : id;
+    const biotype = obj.biotype ? String(obj.biotype) : 'gene';
+    const region = obj.seq_region_name ? `${obj.seq_region_name}:${obj.start ?? ''}-${obj.end ?? ''}` : '';
+    const isPlant = sourceId === 'ensembl-plants';
+    const urlBase = isPlant ? 'https://plants.ensembl.org' : 'https://www.ensembl.org';
+    return [{
+      id: `${sourceId}:${id}`,
+      title: display !== id ? `${display} (${id})` : id,
+      subtitle: `${species} · ${biotype}${region ? ` · ${region}` : ''}`,
+      description: stripHtml(obj.description || `${sourceName} 基因注释（assembly: ${obj.assembly_name || 'Ref'}）`),
+      url: `${urlBase}/${encodeURIComponent(species)}/Gene/Summary?g=${encodeURIComponent(id)}`,
+      sourceId,
+      sourceName,
+      dataType: isPlant ? '植物/作物' : '基因',
+      species: species.replace(/_/g, ' '),
+      tags: [biotype, String(obj.assembly_name || ''), String(obj.source || '')].filter(Boolean),
+      raw: obj,
+    }];
+  }
+  // Assembly summary response
+  if (obj.assembly_name || obj.default_coord_system_version) {
+    const asm = String(obj.assembly_name || obj.default_coord_system_version);
+    const acc = String(obj.assembly_accession || '');
+    const karyo = Array.isArray(obj.karyotype) ? obj.karyotype.slice(0, 8).join(', ') : '';
+    return [{
+      id: `${sourceId}:asm:${asm}`,
+      title: `参考基因组 ${asm}`,
+      subtitle: `${acc || sourceName} · ${obj.assembly_date || ''}`,
+      description: `基因组总长 ${obj.golden_path ? `${Math.round(Number(obj.golden_path) / 1e6)} Mb` : 'N/A'}${karyo ? ` · 染色体: ${karyo}` : ''}`,
+      url: sourceId === 'ensembl-plants' ? 'https://plants.ensembl.org/' : 'https://www.ensembl.org/',
+      sourceId,
+      sourceName,
+      dataType: sourceId === 'ensembl-plants' ? '植物/作物' : '基因',
+      tags: [asm, acc].filter(Boolean),
+      raw: obj,
+    }];
+  }
+  return [];
+}
+
+function normalizeFaidareBrapi(data: unknown): FederatedHit[] {
+  const obj = asObj(data);
+  const res = asObj(obj?.result);
+  const rows = Array.isArray(res?.data) ? res.data : [];
+  return rows.slice(0, 8).map((item, idx) => {
+    const r = asObj(item) || {};
+    const acc = String(r.accessionNumber || r.germplasmDbId || r.germplasmName || `FAIDARE-${idx + 1}`);
+    const name = String(r.germplasmName || acc);
+    const crop = String(r.commonCropName || 'Crop');
+    const species = [r.genus, r.species].filter(Boolean).join(' ') || crop;
+    return {
+      id: `faidare:${acc}:${idx}`,
       title: name,
-      subtitle: `${db} · ${entryType}`,
-      description: stripHtml(r.description || r.summary || `${db} 小麦基因组与育种数据记录`),
-      url: typeof r.url === 'string' && /^https?:\/\//.test(r.url) ? r.url : 'https://askwheat.plantdatabases.org/',
-      sourceId: 'askwheat',
-      sourceName: 'askWheat MCP',
+      subtitle: `FAIDARE BrAPI · ${crop} · ${acc}`,
+      description: stripHtml(
+        [r.instituteName, r.countryOfOriginCode ? `Origin: ${r.countryOfOriginCode}` : '', r.pedigree ? `Pedigree: ${r.pedigree}` : '']
+          .filter(Boolean)
+          .join(' | ') || `${crop} 国际种质资源记录`,
+      ),
+      url: `https://urgi.versailles.inrae.fr/faidare/germplasm?id=${encodeURIComponent(String(r.germplasmDbId || acc))}`,
+      sourceId: 'faidare',
+      sourceName: 'FAIDARE BrAPI',
       dataType: '植物/作物',
-      species: Array.isArray(r.species) ? String(r.species[0] || 'Triticum aestivum') : String(r.species || 'Triticum aestivum'),
-      tags: [db, entryType].filter(Boolean),
+      species,
+      tags: [crop, String(r.biologicalStatusOfAccessionDescription || 'Germplasm')].filter(Boolean),
+      raw: r,
+    };
+  });
+}
+
+function normalizeNcbiDatasets(data: unknown, defaultSpecies: string): FederatedHit[] {
+  const obj = asObj(data);
+  const reports = Array.isArray(obj?.reports) ? obj.reports : [];
+  return reports.slice(0, 6).map((item, idx) => {
+    const r = asObj(item) || {};
+    const gene = asObj(r.gene);
+    if (gene) {
+      const sym = String(gene.symbol || gene.gene_id || `Gene-${idx + 1}`);
+      const gid = String(gene.gene_id || '');
+      const org = String(gene.taxname || defaultSpecies);
+      return {
+        id: `ncbi-datasets:gene:${gid || sym}:${idx}`,
+        title: sym,
+        subtitle: `NCBI Gene ${gid} · ${org}`,
+        description: stripHtml(gene.description || `${org} NCBI 注释基因`),
+        url: gid ? `https://www.ncbi.nlm.nih.gov/gene/${encodeURIComponent(gid)}` : 'https://www.ncbi.nlm.nih.gov/datasets/',
+        sourceId: 'ncbi-datasets',
+        sourceName: 'NCBI Datasets v2',
+        dataType: '基因',
+        species: org,
+        tags: [String(gene.type || 'GENE'), org].filter(Boolean),
+        raw: r,
+      };
+    }
+    const acc = String(r.accession || r.current_accession || `ASM-${idx + 1}`);
+    const orgObj = asObj(r.organism);
+    const asmInfo = asObj(r.assembly_info);
+    const orgName = String(orgObj?.organism_name || defaultSpecies);
+    const asmName = String(asmInfo?.assembly_name || acc);
+    return {
+      id: `ncbi-datasets:asm:${acc}:${idx}`,
+      title: `${asmName} (${acc})`,
+      subtitle: `NCBI Genome · ${orgName} · ${asmInfo?.assembly_level || 'Assembly'}`,
+      description: stripHtml(`物种 ${orgName} 参考组装 ${asmName}，发布时间 ${asmInfo?.release_date || 'N/A'}`),
+      url: `https://www.ncbi.nlm.nih.gov/datasets/genome/${encodeURIComponent(acc)}/`,
+      sourceId: 'ncbi-datasets',
+      sourceName: 'NCBI Datasets v2',
+      dataType: '基因',
+      species: orgName,
+      tags: [String(asmInfo?.assembly_level || 'Genome'), acc].filter(Boolean),
+      raw: r,
+    };
+  });
+}
+
+function normalizeGtex(data: unknown): FederatedHit[] {
+  const obj = asObj(data);
+  const rows = Array.isArray(obj?.data) ? obj.data : [];
+  return rows.slice(0, 6).map((item, idx) => {
+    const r = asObj(item) || {};
+    const sym = String(r.geneSymbol || r.gencodeId || `GTEx-${idx + 1}`);
+    const gencode = String(r.gencodeId || '');
+    return {
+      id: `gtex:${gencode || sym}:${idx}`,
+      title: sym,
+      subtitle: `GTEx v10 · ${gencode} · ${r.chromosome || ''}`,
+      description: stripHtml(r.description || `${sym} 人体 54 组织表达与 eQTL 参考基因`),
+      url: `https://gtexportal.org/home/gene/${encodeURIComponent(sym)}`,
+      sourceId: 'gtex',
+      sourceName: 'GTEx Portal v2',
+      dataType: '基因',
+      species: 'Homo sapiens',
+      tags: ['GTEx', String(r.geneType || 'gene')].filter(Boolean),
+      raw: r,
+    };
+  });
+}
+
+function normalizeOls4(data: unknown): FederatedHit[] {
+  const obj = asObj(data);
+  const resp = asObj(obj?.response);
+  const docs = Array.isArray(resp?.docs) ? resp.docs : [];
+  return docs.slice(0, 6).map((item, idx) => {
+    const r = asObj(item) || {};
+    const oboId = String(r.obo_id || r.short_form || `OLS-${idx + 1}`);
+    const label = String(r.label || oboId);
+    const onto = String(r.ontology_name || '').toUpperCase();
+    const descArr = Array.isArray(r.description) ? r.description : [];
+    return {
+      id: `ols4:${oboId}:${idx}`,
+      title: `${label} (${oboId})`,
+      subtitle: `EBI OLS4 · ${onto || 'Ontology'}`,
+      description: stripHtml(descArr[0] || `${onto} 标准生物性状/组织本体术语`),
+      url: typeof r.iri === 'string' && /^https?:\/\//.test(r.iri)
+        ? r.iri
+        : `https://www.ebi.ac.uk/ols4/search?q=${encodeURIComponent(label)}`,
+      sourceId: 'ols4',
+      sourceName: 'EBI OLS4 本体',
+      dataType: '植物/作物',
+      tags: [onto, oboId].filter(Boolean),
+      raw: r,
+    };
+  });
+}
+
+function normalizeAgrSearch(data: unknown, sourceId: string, sourceName: string, defaultSpecies: string): FederatedHit[] {
+  const obj = asObj(data);
+  const results = Array.isArray(obj?.results) ? obj.results : [];
+  return results.slice(0, 6).map((item, idx) => {
+    const r = asObj(item) || {};
+    const id = String(r.id || r.primaryKey || `${sourceId}-${idx + 1}`);
+    const name = String(r.symbol || r.name || id);
+    const sp = String(r.species || defaultSpecies);
+    return {
+      id: `${sourceId}:${id}:${idx}`,
+      title: name,
+      subtitle: `${sourceName} · ${id}`,
+      description: stripHtml(r.name_key || r.description || `${sp} 模式动物基因记录`),
+      url: `https://www.alliancegenome.org/gene/${encodeURIComponent(id)}`,
+      sourceId,
+      sourceName,
+      dataType: '基因',
+      species: sp,
+      tags: [sourceName, sp].filter(Boolean),
+      raw: r,
+    };
+  });
+}
+
+function normalizeEnaPortal(data: unknown, defaultSpecies?: string): FederatedHit[] {
+  const rows = Array.isArray(data) ? data : [];
+  return rows.slice(0, 6).map((item, idx) => {
+    const r = asObj(item) || {};
+    const acc = String(r.accession || r.run_accession || r.study_accession || `ENA-${idx + 1}`);
+    return {
+      id: `ena:${acc}:${idx}`,
+      title: acc,
+      subtitle: `EBI ENA · TaxID ${r.tax_id || 'N/A'}`,
+      description: stripHtml(r.description || r.scientific_name || `ENA 测序/组装档案 ${acc}`),
+      url: `https://www.ebi.ac.uk/ena/browser/view/${encodeURIComponent(acc)}`,
+      sourceId: 'ena-portal',
+      sourceName: 'EBI ENA Portal',
+      dataType: '基因',
+      species: String(r.scientific_name || defaultSpecies || ''),
+      tags: ['ENA', acc].filter(Boolean),
+      raw: r,
+    };
+  });
+}
+
+function normalizeBioStudies(data: unknown, defaultSpecies?: string): FederatedHit[] {
+  const obj = asObj(data);
+  const rows = Array.isArray(obj?.hits) ? obj.hits : [];
+  return rows.slice(0, 5).map((item, idx) => {
+    const r = asObj(item) || {};
+    const acc = String(r.accession || `BS-${idx + 1}`);
+    const title = stripHtml(r.title || acc);
+    const author = stripHtml(r.author || '');
+    const release = r.release_date ? String(r.release_date) : '';
+    const files = typeof r.files === 'number' ? r.files : undefined;
+    return {
+      id: `biostudies:${acc}:${idx}`,
+      title,
+      subtitle: [`EBI BioStudies ${acc}`, release, files !== undefined ? `${files} 文件` : ''].filter(Boolean).join(' · '),
+      description: stripHtml(r.content || author || `EBI BioStudies / ArrayExpress 公开多组学研究 ${acc}`).slice(0, 220),
+      url: `https://www.ebi.ac.uk/biostudies/studies/${encodeURIComponent(acc)}`,
+      sourceId: 'ebi-biostudies',
+      sourceName: 'EBI BioStudies',
+      dataType: '表型/组学',
+      species: defaultSpecies,
+      tags: ['Omics Study', acc, ...(release ? [release.slice(0, 4)] : [])].filter(Boolean),
+      score: files,
+      scoreLabel: files !== undefined ? '文件数' : undefined,
+      raw: r,
+    };
+  });
+}
+
+function normalizeMonarch(data: unknown): FederatedHit[] {
+  const obj = asObj(data);
+  const items = Array.isArray(obj?.items) ? obj.items : [];
+  return items.slice(0, 5).map((item, idx) => {
+    const r = asObj(item) || {};
+    const id = String(r.id || `MONARCH-${idx + 1}`);
+    const name = String(r.name || id);
+    const cat = String(r.category || 'Entity').replace(/^biolink:/, '');
+    const species = r.in_taxon_label ? String(r.in_taxon_label) : undefined;
+    const syns = Array.isArray(r.synonym) ? r.synonym.slice(0, 3).map(String) : [];
+    const xrefs = Array.isArray(r.xref) ? r.xref.slice(0, 3).map(String) : [];
+    return {
+      id: `monarch:${id}:${idx}`,
+      title: name !== id ? `${name} (${id})` : id,
+      subtitle: [`Monarch ${cat}`, ...xrefs].filter(Boolean).join(' · '),
+      description: stripHtml(r.description || (syns.length > 0 ? `别名：${syns.join(' / ')}` : `Monarch 跨物种基因-表型-疾病图谱节点 (${cat})`)),
+      url: `https://monarchinitiative.org/${encodeURIComponent(id)}`,
+      sourceId: 'monarch',
+      sourceName: 'Monarch 图谱',
+      dataType: cat === 'Gene' ? '基因' : '表型/组学',
+      species,
+      tags: ['Monarch', cat, id].filter(Boolean),
+      raw: r,
+    };
+  });
+}
+
+function normalizeHpoJax(data: unknown): FederatedHit[] {
+  const obj = asObj(data);
+  const terms = Array.isArray(obj?.terms) ? obj.terms : [];
+  return terms.slice(0, 5).map((item, idx) => {
+    const r = asObj(item) || {};
+    const id = String(r.id || `HP-${idx + 1}`);
+    const name = String(r.name || id);
+    return {
+      id: `hpo:${id}:${idx}`,
+      title: `${name} (${id})`,
+      subtitle: 'HPO 人类表型本体',
+      description: stripHtml(r.definition || `人类临床表型标准本体术语 ${id}`).slice(0, 220),
+      url: `https://hpo.jax.org/browse/term/${encodeURIComponent(id)}`,
+      sourceId: 'hpo-jax',
+      sourceName: 'HPO 表型本体',
+      dataType: '表型/组学',
+      species: 'Homo sapiens',
+      tags: ['HPO', id].filter(Boolean),
+      raw: r,
+    };
+  });
+}
+
+function normalizeEncode(data: unknown): FederatedHit[] {
+  const obj = asObj(data);
+  const rows = Array.isArray(obj?.['@graph']) ? (obj!['@graph'] as unknown[]) : [];
+  return rows.slice(0, 4).map((item, idx) => {
+    const r = asObj(item) || {};
+    const acc = String(r.accession || `ENCODE-${idx + 1}`);
+    const assay = String(r.assay_title || r.assay_term_name || 'Epigenomics');
+    const targetObj = asObj(r.target);
+    const targetLabel = targetObj?.label ? String(targetObj.label) : '';
+    const biosample = r.biosample_summary ? String(r.biosample_summary) : '';
+    return {
+      id: `encode:${acc}:${idx}`,
+      title: targetLabel ? `${assay} · ${targetLabel} (${acc})` : `${assay} (${acc})`,
+      subtitle: `ENCODE · ${acc}`,
+      description: stripHtml(biosample || r.description || `ENCODE 功能基因组实验 ${acc}`).slice(0, 220),
+      url: `https://www.encodeproject.org/experiments/${encodeURIComponent(acc)}/`,
+      sourceId: 'encode',
+      sourceName: 'ENCODE 表观组',
+      dataType: '表型/组学',
+      species: /Mus musculus/i.test(biosample) ? 'Mus musculus' : 'Homo sapiens',
+      tags: ['ENCODE', assay, acc].filter(Boolean),
+      raw: r,
+    };
+  });
+}
+
+function normalizePubTator3(data: unknown): FederatedHit[] {
+  const rows = Array.isArray(data) ? data : [];
+  return rows.slice(0, 4).map((item, idx) => {
+    const r = asObj(item) || {};
+    const id = String(r._id || `PT3-${idx + 1}`);
+    const name = String(r.name || id);
+    const biotype = String(r.biotype || 'entity');
+    const db = r.db ? String(r.db) : '';
+    const dbId = r.db_id ? String(r.db_id) : '';
+    return {
+      id: `pubtator3:${id}:${idx}`,
+      title: `${name} (${id})`,
+      subtitle: [`PubTator 3.0 · ${biotype}`, db && dbId ? `${db}:${dbId}` : ''].filter(Boolean).join(' · '),
+      description: stripHtml(`NCBI PubTator 3.0 语义文献实体标准节点：${name}（${r.description || '跨物种文献关系图谱'}）`),
+      url: `https://www.ncbi.nlm.nih.gov/research/pubtator3/publications?text=${encodeURIComponent(id)}`,
+      sourceId: 'pubtator3',
+      sourceName: 'PubTator 3.0',
+      dataType: '表型/组学',
+      tags: ['PubTator3', biotype, ...(dbId ? [dbId] : [])].filter(Boolean),
       raw: r,
     };
   });
 }
 
 function buildVisualGalleryAndPortals(
-  query: string,
   tool: FederatedBioToolId,
   hits: FederatedHit[],
 ): { visualGallery: FederatedVisualAsset[]; portalLinks: FederatedPortalWindow[] } {
@@ -866,7 +1118,7 @@ function buildVisualGalleryAndPortals(
   };
 
   let primaryGeneSymbol = '';
-  let primaryTaxonId = 9606;
+  let primaryTaxonId: number | undefined;
   let primaryEntrez = '';
   let primaryUniprot = '';
   let primaryPdb = '';
@@ -879,8 +1131,10 @@ function buildVisualGalleryAndPortals(
     const raw = asObj(hit.raw);
 
     if (hit.sourceId === 'mygene' && raw) {
-      if (!primaryGeneSymbol && typeof raw.symbol === 'string') primaryGeneSymbol = raw.symbol;
-      if (typeof raw.taxid === 'number' && primaryTaxonId === 9606) primaryTaxonId = raw.taxid;
+      if (!primaryGeneSymbol && typeof raw.symbol === 'string' && raw.symbol) {
+        primaryGeneSymbol = raw.symbol;
+        if (typeof raw.taxid === 'number') primaryTaxonId = raw.taxid;
+      }
       if (!primaryEntrez && (typeof raw.entrezgene === 'number' || typeof raw.entrezgene === 'string')) {
         primaryEntrez = String(raw.entrezgene);
       }
@@ -890,8 +1144,10 @@ function buildVisualGalleryAndPortals(
       const acc = String(raw.primaryAccession || raw.accession || '');
       const geneSym = typeof raw.gene === 'string' ? raw.gene : '';
       if (!primaryUniprot && acc) primaryUniprot = acc;
-      if (!primaryGeneSymbol && geneSym) primaryGeneSymbol = geneSym;
-      if (typeof raw.taxonId === 'number' && primaryTaxonId === 9606) primaryTaxonId = raw.taxonId;
+      if (!primaryGeneSymbol && geneSym) {
+        primaryGeneSymbol = geneSym;
+        if (typeof raw.taxonId === 'number') primaryTaxonId = raw.taxonId;
+      }
       const pdbIds = Array.isArray(raw.pdbIds) ? raw.pdbIds.map(String) : [];
       for (const pdbId of pdbIds.slice(0, 2)) {
         if (!primaryPdb) primaryPdb = pdbId;
@@ -1049,9 +1305,9 @@ function buildVisualGalleryAndPortals(
   }
 
   // 2. 自动为基因/蛋白检索合成 STRING-db 高清蛋白互作网络图（真实外部 API 实时生成 PNG）
-  const ppiCandidate = primaryGeneSymbol
-    || ((tool === 'all' || tool === 'gene' || tool === 'protein' || tool === 'pathway') && /^[A-Za-z][A-Za-z0-9_-]{1,18}$/.test(query) && !PDB_ID_RE.test(query) ? query : '');
-  if (ppiCandidate && (tool === 'all' || tool === 'gene' || tool === 'protein' || tool === 'pathway')) {
+  // Only use a symbol and taxon observed together in the same result.
+  const ppiCandidate = primaryGeneSymbol;
+  if (primaryTaxonId && ppiCandidate && (tool === 'all' || tool === 'gene' || tool === 'protein' || tool === 'pathway')) {
     const stringDirect = `https://string-db.org/api/highres_image/network?identifiers=${encodeURIComponent(ppiCandidate)}&species=${primaryTaxonId}&network_flavor=confidence&add_white_nodes=8`;
     pushVisual({
       id: `string-ppi:${ppiCandidate}:${primaryTaxonId}`,
@@ -1103,7 +1359,7 @@ function buildVisualGalleryAndPortals(
       url: `https://alphafold.ebi.ac.uk/entry/${encodeURIComponent(primaryUniprot)}`,
     });
   }
-  if (ppiCandidate) {
+  if (primaryTaxonId && ppiCandidate) {
     pushPortal({
       id: `portal-string-${ppiCandidate}`,
       label: `STRING 互作网 (${ppiCandidate})`,
@@ -1161,7 +1417,7 @@ function buildVisualGalleryAndPortals(
   return { visualGallery: gallery, portalLinks: portals };
 }
 
-function buildAnalytics(hits: FederatedHit[]): FederatedAnalytics {
+function buildAnalytics(hits: FederatedHit[], dossier: FederatedBioDossier<FederatedHit>): FederatedAnalytics {
   const yearMap = new Map<string, { count: number; citations: number }>();
   const papers: FederatedAnalytics['topCitedPapers'] = [];
   const compounds: FederatedAnalytics['compoundProperties'] = [];
@@ -1169,26 +1425,25 @@ function buildAnalytics(hits: FederatedHit[]): FederatedAnalytics {
   const seenCompounds = new Set<string>();
   const seenProteins = new Set<string>();
 
+  // The dossier already contains one representative per paper, ordered by
+  // citations. Another source may have supplied its publication year.
+  for (const [index, hit] of dossier.sections.literature.entries()) {
+    const year = dossier.literatureSources?.[index]?.year ?? publicationYear(hit);
+    const cites = typeof hit.score === 'number' && Number.isFinite(hit.score) && hit.score >= 0 ? hit.score : undefined;
+    if (year) {
+      const cur = yearMap.get(year) || { count: 0, citations: 0 };
+      cur.count += 1;
+      cur.citations += cites ?? 0;
+      yearMap.set(year, cur);
+    }
+    if (cites !== undefined) {
+      papers.push({ title: hit.title, year: year || '—', citations: cites, source: hit.sourceName, url: hit.url });
+    }
+  }
+
   for (const hit of hits) {
     const raw = asObj(hit.raw);
-    if (hit.dataType === '文献') {
-      const yearMatch = String(raw?.pubYear || raw?.publication_year || hit.tags.find(t => /^(?:19|20)\d{2}$/.test(t)) || '').match(/(?:19|20)\d{2}/);
-      const year = yearMatch ? yearMatch[0] : '';
-      const cites = typeof hit.score === 'number' && Number.isFinite(hit.score) ? hit.score : 0;
-      if (year) {
-        const cur = yearMap.get(year) || { count: 0, citations: 0 };
-        cur.count += 1;
-        cur.citations += cites;
-        yearMap.set(year, cur);
-      }
-      papers.push({
-        title: hit.title,
-        year: year || '—',
-        citations: cites,
-        source: hit.sourceName,
-        url: hit.url,
-      });
-    } else if (hit.dataType === '化合物' && raw) {
+    if (hit.dataType === '化合物' && raw) {
       const id = String(raw.molecule_chembl_id || raw.chembl_id || (raw.CID ? `CID:${raw.CID}` : hit.id));
       if (!seenCompounds.has(id)) {
         seenCompounds.add(id);
@@ -1229,13 +1484,9 @@ function buildAnalytics(hits: FederatedHit[]): FederatedAnalytics {
     .slice(-12)
     .map(([year, stats]) => ({ year, count: stats.count, citations: stats.citations }));
 
-  const topCitedPapers = papers
-    .sort((a, b) => b.citations - a.citations)
-    .slice(0, 8);
-
   return {
     publicationTimeline,
-    topCitedPapers,
+    topCitedPapers: papers.slice(0, 8),
     compoundProperties: compounds.slice(0, 10),
     proteinLengths: proteins.sort((a, b) => b.length - a.length).slice(0, 8),
   };
@@ -1275,7 +1526,12 @@ export async function runFederatedBioSearch(
   const query = rawQuery.trim();
   const startedAt = Date.now();
   const callApi = deps.invokeApi ?? invokeWebApi;
-  const callMcp = deps.invokeMcp ?? invokeMcpTool;
+  const timeoutMs = deps.timeoutMs ?? FEDERATED_TIMEOUT_MS;
+  const deadline = AbortSignal.timeout(timeoutMs);
+  const signal = deps.signal ? AbortSignal.any([deadline, deps.signal]) : deadline;
+  const interrupted = () => deadline.aborted ? `联邦检索超时（${timeoutMs / 1000}s）` : '已取消联邦检索';
+  const species: WebApiSpeciesId | 'all' = deps.species || 'all';
+  const scope = species !== 'all' && species !== 'universal' ? species : undefined;
 
   const wrapApi = (
     sourceId: string,
@@ -1289,12 +1545,10 @@ export async function runFederatedBioSearch(
     sourceName,
     run: async () => {
       const t0 = Date.now();
-      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        const timeoutPromise = new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error('联邦查询子源超时（12s）')), 12_000);
-        });
-        const res = await Promise.race([callApi(service, endpoint, params), timeoutPromise]);
+        signal.throwIfAborted();
+        const res = await waitForRequest(callApi(service, endpoint, params, { signal, timeoutMs }), signal);
+        signal.throwIfAborted();
         if (res.ok === false) {
           return {
             hits: [],
@@ -1303,8 +1557,20 @@ export async function runFederatedBioSearch(
             error: res.error.message,
           };
         }
+        // When the raw endpoint returns incomplete or malformed JSON, an empty
+        // normalized list would incorrectly count the database as a successful search.
+        if (res.contentType?.includes('text/html')) {
+          return { hits: [], durationMs: res.durationMs, ok: false, url: res.url, error: '上游返回网页，未获得结构化数据' };
+        }
+        if (res.contentType?.includes('json') && res.data === undefined) {
+          return {
+            hits: [], durationMs: res.durationMs, ok: false, url: res.url,
+            error: res.truncated ? '上游返回数据过大，JSON 已截断' : '上游返回的 JSON 无法解析',
+          };
+        }
+        const hits = normalize(res);
         return {
-          hits: normalize(res),
+          hits: scope ? hits.filter(hit => acceptsHit(hit, scope)) : hits,
           durationMs: res.durationMs,
           ok: true,
           url: res.url,
@@ -1314,35 +1580,11 @@ export async function runFederatedBioSearch(
           hits: [],
           durationMs: Date.now() - t0,
           ok: false,
-          error: err instanceof Error ? err.message : String(err),
+          error: signal.aborted ? interrupted() : err instanceof Error ? err.message : String(err),
         };
-      } finally {
-        if (timer) clearTimeout(timer);
       }
     },
   });
-
-  const askWheatTask: SourceTask = {
-    sourceId: 'askwheat',
-    sourceName: 'askWheat MCP',
-    run: async () => {
-      const t0 = Date.now();
-      try {
-        const res = await callMcp('askwheat', 'search_data', { query, limit: 10 }, { timeoutMs: 14_000 });
-        if (!res.ok) {
-          return { hits: [], durationMs: res.durationMs || (Date.now() - t0), ok: false, error: res.error };
-        }
-        return {
-          hits: normalizeAskWheat(res.parsed),
-          durationMs: res.durationMs,
-          ok: true,
-          url: 'https://askwheat.plantdatabases.org/',
-        };
-      } catch (err) {
-        return { hits: [], durationMs: Date.now() - t0, ok: false, error: err instanceof Error ? err.message : String(err) };
-      }
-    },
-  };
 
   const UNIPROT_COMPACT_FIELDS = 'accession,id,protein_name,gene_names,organism_name,length,reviewed,xref_pdb,ft_domain';
 
@@ -1352,40 +1594,176 @@ export async function runFederatedBioSearch(
     run: async () => {
       const t0 = Date.now();
       const first = await wrapApi('kegg', 'KEGG', 'kegg', 'find', { database: 'pathway', query }, r => normalizeKeggFind(r.text, 'KEGG Pathway', '通路')).run();
-      if (first.ok && first.hits.length > 0) return first;
-      const fallback = await wrapApi('kegg', 'KEGG', 'kegg', 'find', { database: 'hsa', query }, r => normalizeKeggFind(r.text, 'KEGG Gene (hsa)', '基因')).run();
-      if (fallback.ok && fallback.hits.length > 0) {
-        return { ...fallback, durationMs: Date.now() - t0 };
-      }
-      return first.ok ? first : fallback;
+      if (signal.aborted || (first.ok && first.hits.length > 0)) return first;
+      const orgDb = species === 'rice' ? 'osa' : species === 'arabidopsis-plants' ? 'ath' : species === 'model-animals' ? 'mmu' : 'hsa';
+      const fallback = await wrapApi('kegg', 'KEGG', 'kegg', 'find', { database: orgDb, query }, r => normalizeKeggFind(r.text, `KEGG Gene (${orgDb})`, '基因')).run();
+      return { ...fallback, durationMs: Date.now() - t0 };
     },
   };
 
   const tasks: SourceTask[] = [];
-  const isWheat = WHEAT_QUERY_RE.test(query);
+  const plantPathways = () => wrapApi('plantreactome', 'Plant Reactome', 'plantreactome', 'search', {
+    query,
+    ...(tool === 'pathway' ? { types: 'Pathway' } : {}),
+    // Multi-species groups must filter locally to preserve all members.
+    ...(scope && SCOPE_SPECIES[scope]?.length === 1 ? { species: SCOPE_SPECIES[scope][0] } : {}),
+  }, r => normalizeReactome(r.data, 'plantreactome', 'Plant Reactome', scope));
+  const isPlantGeneId = PLANT_GENE_ID_RE.test(query);
+  const isWheatQuery = WHEAT_QUERY_RE.test(query);
+  const isRiceQuery = RICE_QUERY_RE.test(query);
 
-  if (tool === 'all') {
+  // 分物种定向联邦路由：按目标物种自动调度最匹配的权威开放公共数据库
+  if (species === 'wheat') {
+    if (isPlantGeneId) {
+      tasks.push(
+        wrapApi('ensembl-plants', 'Ensembl Plants (小麦)', 'ensembl-plants', 'lookup-id', { id: query, 'content-type': 'application/json' }, r => normalizeEnsemblPlantsLookup(r.data, 'ensembl-plants', 'Ensembl Plants')),
+      );
+    } else {
+      tasks.push(
+        wrapApi('ensembl-plants', 'Ensembl Plants (小麦)', 'ensembl-plants', 'assembly', { species: 'triticum_aestivum', 'content-type': 'application/json' }, r => normalizeEnsemblPlantsLookup(r.data, 'ensembl-plants', 'Ensembl Plants')),
+      );
+    }
+    tasks.push(
+      wrapApi('mygene', 'MyGene.info (小麦)', 'mygene', 'query', { q: query, species: '4565', size: '6' }, r => normalizeMyGene(r.data)),
+      wrapApi('faidare', 'FAIDARE 小麦种质 BrAPI', 'faidare', 'germplasm', { commonCropName: 'Wheat', pageSize: '6' }, r => normalizeFaidareBrapi(r.data)),
+      wrapApi('uniprot', 'UniProtKB (小麦)', 'uniprot', 'search', { query: `organism_id:4565 AND (${query})`, size: '6', format: 'json', fields: UNIPROT_COMPACT_FIELDS }, r => normalizeUniProt(r.data)),
+      plantPathways(),
+      wrapApi('ols4', 'EBI OLS4 性状本体', 'ols4', 'search', { q: query, ontology: 'to', rows: '5' }, r => normalizeOls4(r.data)),
+      wrapApi('ebi-biostudies', 'EBI BioStudies (小麦组学)', 'ebi-biostudies', 'search', { query: `${query} wheat`, pageSize: '4' }, r => normalizeBioStudies(r.data, 'Triticum aestivum')),
+      wrapApi('ncbi-datasets', 'NCBI Datasets (小麦)', 'ncbi-datasets', 'genome-by-taxon', { taxon: '4565', page_size: '3' }, r => normalizeNcbiDatasets(r.data, 'Triticum aestivum')),
+      wrapApi('europepmc', 'Europe PMC (小麦文献)', 'europepmc', 'search', { query: `(${query}) AND (wheat OR Triticum)`, format: 'json', pageSize: '6' }, r => normalizeEuropePmc(r.data)),
+    );
+  } else if (species === 'rice') {
+    if (isPlantGeneId) {
+      tasks.push(
+        wrapApi('ensembl-plants', 'Ensembl Plants (水稻)', 'ensembl-plants', 'lookup-id', { id: query, 'content-type': 'application/json' }, r => normalizeEnsemblPlantsLookup(r.data, 'ensembl-plants', 'Ensembl Plants')),
+      );
+    } else {
+      tasks.push(
+        wrapApi('ensembl-plants', 'Ensembl Plants (水稻)', 'ensembl-plants', 'assembly', { species: 'oryza_sativa', 'content-type': 'application/json' }, r => normalizeEnsemblPlantsLookup(r.data, 'ensembl-plants', 'Ensembl Plants')),
+      );
+    }
+    tasks.push(
+      wrapApi('mygene', 'MyGene.info (水稻)', 'mygene', 'query', { q: query, species: '39947', size: '6' }, r => normalizeMyGene(r.data)),
+      wrapApi('kegg', 'KEGG 水稻 (osa)', 'kegg', 'find', { database: 'osa', query }, r => normalizeKeggFind(r.text, 'KEGG Rice (osa)', '基因')),
+      wrapApi('uniprot', 'UniProtKB (水稻)', 'uniprot', 'search', { query: `organism_id:39947 AND (${query})`, size: '6', format: 'json', fields: UNIPROT_COMPACT_FIELDS }, r => normalizeUniProt(r.data)),
+      plantPathways(),
+      wrapApi('ebi-biostudies', 'EBI BioStudies (水稻组学)', 'ebi-biostudies', 'search', { query: `${query} rice`, pageSize: '4' }, r => normalizeBioStudies(r.data, 'Oryza sativa')),
+      wrapApi('ncbi-datasets', 'NCBI Datasets (水稻)', 'ncbi-datasets', 'genome-by-taxon', { taxon: '4530', page_size: '3' }, r => normalizeNcbiDatasets(r.data, 'Oryza sativa')),
+      wrapApi('europepmc', 'Europe PMC (水稻文献)', 'europepmc', 'search', { query: `(${query}) AND (rice OR Oryza)`, format: 'json', pageSize: '6' }, r => normalizeEuropePmc(r.data)),
+    );
+  } else if (species === 'maize-crops') {
+    tasks.push(
+      wrapApi('mygene', 'MyGene.info (玉米/大豆)', 'mygene', 'query', { q: query, species: '4577,3847', size: '6' }, r => normalizeMyGene(r.data)),
+      wrapApi('maizemine', 'MaizeMine (玉米)', 'maizemine', 'search', { q: query, size: '8' }, r => normalizeInterMine(r.data, 'maizemine', 'MaizeMine', 'https://maizemine.rnet.missouri.edu/maizemine', '植物/作物', 'Zea mays')),
+      wrapApi('faidare', 'FAIDARE 作物种质 BrAPI', 'faidare', 'germplasm', { commonCropName: 'Maize', pageSize: '5' }, r => normalizeFaidareBrapi(r.data)),
+      wrapApi('uniprot', 'UniProtKB (玉米/大豆)', 'uniprot', 'search', { query: `(organism_id:4577 OR organism_id:3847) AND (${query})`, size: '6', format: 'json', fields: UNIPROT_COMPACT_FIELDS }, r => normalizeUniProt(r.data)),
+      plantPathways(),
+      wrapApi('ols4', 'EBI OLS4 性状本体', 'ols4', 'search', { q: query, ontology: 'to', rows: '5' }, r => normalizeOls4(r.data)),
+      wrapApi('ebi-biostudies', 'EBI BioStudies (作物组学)', 'ebi-biostudies', 'search', { query: `${query} maize`, pageSize: '4' }, r => normalizeBioStudies(r.data, 'Zea mays')),
+      wrapApi('europepmc', 'Europe PMC (大田作物文献)', 'europepmc', 'search', { query: `(${query}) AND (maize OR soybean OR Zea OR Glycine)`, format: 'json', pageSize: '6' }, r => normalizeEuropePmc(r.data)),
+    );
+  } else if (species === 'arabidopsis-plants') {
+    tasks.push(
+      wrapApi('mygene', 'MyGene.info (拟南芥)', 'mygene', 'query', { q: query, species: '3702', size: '6' }, r => normalizeMyGene(r.data)),
+      wrapApi('thalemine', 'BAR ThaleMine (拟南芥)', 'thalemine', 'search', { q: query, size: '8' }, r => normalizeInterMine(r.data, 'thalemine', 'BAR ThaleMine', 'https://bar.utoronto.ca/thalemine', '植物/作物', 'Arabidopsis thaliana')),
+      wrapApi('tair', 'TAIR (拟南芥)', 'tair', 'search-arabidopsis', { q: query, rows: '6' }, r => normalizeGrameneOrTair(r.data, 'tair', 'TAIR')),
+      wrapApi('uniprot', 'UniProtKB (拟南芥)', 'uniprot', 'search', { query: `organism_id:3702 AND (${query})`, size: '6', format: 'json', fields: UNIPROT_COMPACT_FIELDS }, r => normalizeUniProt(r.data)),
+      plantPathways(),
+      wrapApi('ebi-biostudies', 'EBI BioStudies (拟南芥组学)', 'ebi-biostudies', 'search', { query: `${query} Arabidopsis`, pageSize: '4' }, r => normalizeBioStudies(r.data, 'Arabidopsis thaliana')),
+      wrapApi('europepmc', 'Europe PMC (拟南芥文献)', 'europepmc', 'search', { query: `(${query}) AND Arabidopsis`, format: 'json', pageSize: '6' }, r => normalizeEuropePmc(r.data)),
+    );
+  } else if (species === 'human') {
+    tasks.push(
+      wrapApi('mygene', 'MyGene.info (人类)', 'mygene', 'query', { q: query, species: 'human', size: '6' }, r => normalizeMyGene(r.data)),
+      wrapApi('hgnc', 'HGNC', 'hgnc', 'search', { query }, r => normalizeHgnc(r.data)),
+      wrapApi('gtex', 'GTEx Portal v2', 'gtex', 'gene-search', { geneId: query }, r => normalizeGtex(r.data)),
+      wrapApi('humanmine', 'HumanMine', 'humanmine', 'search', { q: query, size: '6' }, r => normalizeInterMine(r.data, 'humanmine', 'HumanMine', 'https://www.humanmine.org/humanmine', '基因', 'Homo sapiens')),
+      wrapApi('uniprot', 'UniProtKB (人类)', 'uniprot', 'search', { query: `organism_id:9606 AND (${query})`, size: '6', format: 'json', fields: UNIPROT_COMPACT_FIELDS }, r => normalizeUniProt(r.data)),
+      wrapApi('reactome', 'Reactome', 'reactome', 'search', { query, types: 'Pathway', species: 'Homo sapiens' }, r => normalizeReactome(r.data, 'reactome', 'Reactome', scope)),
+      wrapApi('monarch', 'Monarch 图谱', 'monarch', 'search', { q: query, limit: '5' }, r => normalizeMonarch(r.data)),
+      wrapApi('encode', 'ENCODE 表观组', 'encode', 'search', { type: 'Experiment', searchTerm: query, limit: '4', format: 'json' }, r => normalizeEncode(r.data)),
+      wrapApi('pubtator3', 'PubTator 3.0', 'pubtator3', 'entity-autocomplete', { query }, r => normalizePubTator3(r.data)),
+      wrapApi('europepmc', 'Europe PMC', 'europepmc', 'search', { query: `(${query}) AND human`, format: 'json', pageSize: '5' }, r => normalizeEuropePmc(r.data)),
+    );
+    if (tool === 'variant') {
+      tasks.push(
+        wrapApi('myvariant', 'MyVariant.info', 'myvariant', 'query', { q: query, size: '8' }, r => normalizeMyVariant(r.data)),
+        wrapApi('hpo-jax', 'HPO 表型本体', 'hpo-jax', 'search', { q: query, max: '4' }, r => normalizeHpoJax(r.data)),
+      );
+    }
+  } else if (species === 'model-animals') {
+    tasks.push(
+      wrapApi('mousemine', 'MouseMine (小鼠)', 'mousemine', 'search', { q: query, size: '6' }, r => normalizeInterMine(r.data, 'mousemine', 'MouseMine', 'https://www.mousemine.org/mousemine', '基因', 'Mus musculus')),
+      wrapApi('flymine', 'FlyMine (果蝇)', 'flymine', 'search', { q: query, size: '6' }, r => normalizeInterMine(r.data, 'flymine', 'FlyMine', 'https://www.flymine.org/flymine', '基因', 'Drosophila melanogaster')),
+      wrapApi('zfin', 'ZFIN (斑马鱼)', 'zfin', 'search', { q: query, category: 'gene', species: 'Danio rerio', limit: '5' }, r => normalizeAgrSearch(r.data, 'zfin', 'ZFIN', 'Danio rerio')),
+      wrapApi('rgd', 'RGD (大鼠)', 'rgd', 'search', { q: query, category: 'gene', species: 'Rattus norvegicus', limit: '5' }, r => normalizeAgrSearch(r.data, 'rgd', 'RGD', 'Rattus norvegicus')),
+      wrapApi('monarch', 'Monarch 图谱', 'monarch', 'search', { q: query, limit: '5' }, r => normalizeMonarch(r.data)),
+      wrapApi('mygene', 'MyGene.info', 'mygene', 'query', { q: query, species: '10090,10116,7955,7227', size: '6' }, r => normalizeMyGene(r.data)),
+      wrapApi('ebi-biostudies', 'EBI BioStudies', 'ebi-biostudies', 'search', { query, pageSize: '4' }, r => normalizeBioStudies(r.data)),
+      wrapApi('europepmc', 'Europe PMC', 'europepmc', 'search', { query: `(${query}) AND (mouse OR rat OR zebrafish OR Drosophila)`, format: 'json', pageSize: '5' }, r => normalizeEuropePmc(r.data)),
+    );
+  } else if (species === 'livestock') {
+    tasks.push(
+      wrapApi('mygene', 'MyGene.info (畜禽)', 'mygene', 'query', { q: query, species: '9823,9913,9031', size: '6' }, r => normalizeMyGene(r.data)),
+      wrapApi('ensembl-livestock', 'Ensembl 畜禽 (家猪)', 'ensembl-livestock', 'lookup-symbol', { species: 'sus_scrofa', symbol: query, 'content-type': 'application/json' }, r => normalizeEnsemblPlantsLookup(r.data, 'ensembl-livestock', 'Ensembl 畜禽基因组')),
+      wrapApi('ncbi-datasets', 'NCBI Datasets (家猪)', 'ncbi-datasets', 'genome-by-taxon', { taxon: '9823', page_size: '3' }, r => normalizeNcbiDatasets(r.data, 'Sus scrofa')),
+      wrapApi('ena-portal', 'EBI ENA (畜禽组装)', 'ena-portal', 'search', { result: 'assembly', query: 'tax_eq(9823) OR tax_eq(9913)', limit: '5', format: 'json' }, r => normalizeEnaPortal(r.data, 'Livestock')),
+      wrapApi('uniprot', 'UniProtKB (畜禽)', 'uniprot', 'search', { query: `(organism_id:9823 OR organism_id:9913 OR organism_id:9031) AND (${query})`, size: '6', format: 'json', fields: UNIPROT_COMPACT_FIELDS }, r => normalizeUniProt(r.data)),
+      wrapApi('ebi-biostudies', 'EBI BioStudies (畜禽组学)', 'ebi-biostudies', 'search', { query: `${query} pig OR cattle`, pageSize: '4' }, r => normalizeBioStudies(r.data, 'Livestock')),
+      wrapApi('europepmc', 'Europe PMC (畜禽文献)', 'europepmc', 'search', { query: `(${query}) AND (pig OR cattle OR chicken OR Sus scrofa OR Bos taurus)`, format: 'json', pageSize: '6' }, r => normalizeEuropePmc(r.data)),
+    );
+  } else if (species === 'microbes') {
+    tasks.push(
+      wrapApi('gtdb', 'GTDB', 'gtdb', 'taxon-search', { query, limit: '6' }, r => normalizeGtdb(r.data)),
+      wrapApi('bvbrc', 'BV-BRC', 'bvbrc', 'genome-search', { keyword: query, limit: '6' }, r => normalizeBvbrc(r.data)),
+      wrapApi('uniprot', 'UniProtKB (细菌/原核)', 'uniprot', 'search', { query: `taxonomy_id:2 AND (${query})`, size: '6', format: 'json', fields: UNIPROT_COMPACT_FIELDS }, r => normalizeUniProt(r.data)),
+      wrapApi('ebi-biostudies', 'EBI BioStudies (微生物组学)', 'ebi-biostudies', 'search', { query: `${query} bacteria OR microbiome`, pageSize: '4' }, r => normalizeBioStudies(r.data, 'Microbes')),
+      wrapApi('europepmc', 'Europe PMC (微生物文献)', 'europepmc', 'search', { query: `(${query}) AND (bacteria OR microbiome OR metagenome)`, format: 'json', pageSize: '6' }, r => normalizeEuropePmc(r.data)),
+    );
+  } else if (tool === 'all') {
     tasks.push(
       wrapApi('mygene', 'MyGene.info', 'mygene', 'query', { q: query, size: '6' }, r => normalizeMyGene(r.data)),
       wrapApi('uniprot', 'UniProtKB', 'uniprot', 'search', { query, size: '6', format: 'json', fields: UNIPROT_COMPACT_FIELDS }, r => normalizeUniProt(r.data)),
       keggSmartTask,
       wrapApi('reactome', 'Reactome', 'reactome', 'search', { query, types: 'Pathway' }, r => normalizeReactome(r.data, 'reactome', 'Reactome')),
       wrapApi('chembl', 'ChEMBL', 'chembl', 'molecule-search', { q: query, format: 'json' }, r => normalizeChembl(r.data)),
+      wrapApi('monarch', 'Monarch 图谱', 'monarch', 'search', { q: query, limit: '4' }, r => normalizeMonarch(r.data)),
+      wrapApi('ebi-biostudies', 'EBI BioStudies', 'ebi-biostudies', 'search', { query, pageSize: '4' }, r => normalizeBioStudies(r.data)),
+      wrapApi('pubtator3', 'PubTator 3.0', 'pubtator3', 'entity-autocomplete', { query }, r => normalizePubTator3(r.data)),
       wrapApi('europepmc', 'Europe PMC', 'europepmc', 'search', { query, format: 'json', pageSize: '6' }, r => normalizeEuropePmc(r.data)),
     );
-    if (isWheat) tasks.unshift(askWheatTask);
+    if (isPlantGeneId) {
+      tasks.unshift(
+        wrapApi('ensembl-plants', 'Ensembl Plants', 'ensembl-plants', 'lookup-id', { id: query, 'content-type': 'application/json' }, r => normalizeEnsemblPlantsLookup(r.data, 'ensembl-plants', 'Ensembl Plants')),
+      );
+    } else if (isWheatQuery) {
+      tasks.unshift(
+        wrapApi('faidare', 'FAIDARE 小麦种质 BrAPI', 'faidare', 'germplasm', { commonCropName: 'Wheat', pageSize: '5' }, r => normalizeFaidareBrapi(r.data)),
+      );
+    } else if (isRiceQuery) {
+      tasks.unshift(
+        wrapApi('kegg', 'KEGG 水稻 (osa)', 'kegg', 'find', { database: 'osa', query }, r => normalizeKeggFind(r.text, 'KEGG Rice (osa)', '基因')),
+      );
+    }
   } else if (tool === 'gene') {
     if (ENSEMBL_ID_RE.test(query)) {
       tasks.push(
         wrapApi('ensembl', 'Ensembl REST', 'ensembl', 'lookup-id', { id: query, 'content-type': 'application/json' }, r => normalizeEnsemblLookup(r.data)),
       );
     }
+    if (isPlantGeneId) {
+      tasks.unshift(
+        wrapApi('ensembl-plants', 'Ensembl Plants', 'ensembl-plants', 'lookup-id', { id: query, 'content-type': 'application/json' }, r => normalizeEnsemblPlantsLookup(r.data, 'ensembl-plants', 'Ensembl Plants')),
+      );
+    }
     tasks.push(
       wrapApi('mygene', 'MyGene.info', 'mygene', 'query', { q: query, size: '8' }, r => normalizeMyGene(r.data)),
       wrapApi('hgnc', 'HGNC', 'hgnc', 'search', { query }, r => normalizeHgnc(r.data)),
+      wrapApi('monarch', 'Monarch 图谱', 'monarch', 'search', { q: query, limit: '4' }, r => normalizeMonarch(r.data)),
       wrapApi('geneontology', 'Gene Ontology', 'geneontology', 'autocomplete', { term: query }, r => normalizeGeneOntology(r.data)),
+      wrapApi('ebi-biostudies', 'EBI BioStudies', 'ebi-biostudies', 'search', { query, pageSize: '4' }, r => normalizeBioStudies(r.data)),
     );
-    if (isWheat) tasks.unshift(askWheatTask);
   } else if (tool === 'protein') {
     if (UNIPROT_ACC_RE.test(query)) {
       tasks.push(
@@ -1415,6 +1793,9 @@ export async function runFederatedBioSearch(
   } else if (tool === 'variant') {
     tasks.push(
       wrapApi('myvariant', 'MyVariant.info', 'myvariant', 'query', { q: query, size: '8' }, r => normalizeMyVariant(r.data)),
+      wrapApi('gtex', 'GTEx Portal v2', 'gtex', 'gene-search', { geneId: query }, r => normalizeGtex(r.data)),
+      wrapApi('monarch', 'Monarch 图谱', 'monarch', 'search', { q: query, limit: '5' }, r => normalizeMonarch(r.data)),
+      wrapApi('hpo-jax', 'HPO 表型本体', 'hpo-jax', 'search', { q: query, max: '4' }, r => normalizeHpoJax(r.data)),
       wrapApi('europepmc', 'Europe PMC', 'europepmc', 'search', { query: `${query} variant OR mutation`, format: 'json', pageSize: '6' }, r => normalizeEuropePmc(r.data)),
     );
   } else if (tool === 'literature') {
@@ -1422,22 +1803,43 @@ export async function runFederatedBioSearch(
       wrapApi('europepmc', 'Europe PMC', 'europepmc', 'search', { query, format: 'json', pageSize: '8' }, r => normalizeEuropePmc(r.data)),
       wrapApi('openalex', 'OpenAlex', 'openalex', 'works', { search: query, 'per-page': '8' }, r => normalizeOpenAlex(r.data)),
       wrapApi('crossref', 'Crossref', 'crossref', 'works', { query, rows: '6' }, r => normalizeCrossref(r.data)),
+      wrapApi('pubtator3', 'PubTator 3.0', 'pubtator3', 'entity-autocomplete', { query }, r => normalizePubTator3(r.data)),
     );
   } else if (tool === 'plant_microbe') {
+    if (isPlantGeneId) {
+      tasks.push(
+        wrapApi('ensembl-plants', 'Ensembl Plants', 'ensembl-plants', 'lookup-id', { id: query, 'content-type': 'application/json' }, r => normalizeEnsemblPlantsLookup(r.data, 'ensembl-plants', 'Ensembl Plants')),
+      );
+    }
     tasks.push(
-      askWheatTask,
       wrapApi('plantreactome', 'Plant Reactome', 'plantreactome', 'search', { query }, r => normalizeReactome(r.data, 'plantreactome', 'Plant Reactome')),
+      wrapApi('maizemine', 'MaizeMine (玉米)', 'maizemine', 'search', { q: query, size: '5' }, r => normalizeInterMine(r.data, 'maizemine', 'MaizeMine', 'https://maizemine.rnet.missouri.edu/maizemine', '植物/作物', 'Zea mays')),
+      wrapApi('thalemine', 'BAR ThaleMine (拟南芥)', 'thalemine', 'search', { q: query, size: '5' }, r => normalizeInterMine(r.data, 'thalemine', 'BAR ThaleMine', 'https://bar.utoronto.ca/thalemine', '植物/作物', 'Arabidopsis thaliana')),
       wrapApi('gramene', 'Gramene', 'gramene', 'search', { q: query }, r => normalizeGrameneOrTair(r.data, 'gramene', 'Gramene')),
-      wrapApi('tair', 'TAIR (拟南芥)', 'tair', 'search-arabidopsis', { q: query, rows: '6' }, r => normalizeGrameneOrTair(r.data, 'tair', 'TAIR')),
+      wrapApi('ols4', 'EBI OLS4 性状本体', 'ols4', 'search', { q: query, ontology: 'to', rows: '4' }, r => normalizeOls4(r.data)),
+      wrapApi('ebi-biostudies', 'EBI BioStudies', 'ebi-biostudies', 'search', { query, pageSize: '4' }, r => normalizeBioStudies(r.data)),
       wrapApi('gtdb', 'GTDB', 'gtdb', 'taxon-search', { query, limit: '6' }, r => normalizeGtdb(r.data)),
       wrapApi('bvbrc', 'BV-BRC', 'bvbrc', 'genome-search', { keyword: query, limit: '6' }, r => normalizeBvbrc(r.data)),
     );
   }
 
-  const settled = await Promise.all(tasks.map(async task => {
-    const res = await task.run();
+  // Apply the intersection before dispatch. Never widen an unsupported
+  // combination to another species, or return assembly metadata as gene hits.
+  const selectedTasks = scope && tool !== 'all'
+    ? tasks.filter(task => SCOPED_TOPIC_SOURCES[tool].includes(task.sourceId)
+      && !(tool === 'gene' && task.sourceId === 'ensembl-plants' && !isPlantGeneId))
+    : tasks;
+  const notice = scope && !selectedTasks.length
+    ? `“${WEB_API_SPECIES_META[scope].shortZh}”和“${FEDERATED_BIO_TOOLS.find(t => t.id === tool)?.label}”暂无共同支持的数据源。请改选“全库联邦检索”或“全部物种”。`
+    : undefined;
+
+  // Keep registry order for stable facets even when fast sources finish first.
+  const settled = await mapWithConcurrency(selectedTasks, FEDERATED_CONCURRENCY, async task => {
+    const res = signal.aborted
+      ? { hits: [], ok: false, durationMs: 0, error: interrupted(), url: undefined }
+      : await task.run();
     return { task, res };
-  }));
+  });
 
   const sources: FederatedSourceStatus[] = [];
   const allHits: FederatedHit[] = [];
@@ -1455,13 +1857,16 @@ export async function runFederatedBioSearch(
     allHits.push(...res.hits);
   }
 
-  const { visualGallery, portalLinks } = buildVisualGalleryAndPortals(query, tool, allHits);
-  const analytics = buildAnalytics(allHits);
+  const { visualGallery, portalLinks } = buildVisualGalleryAndPortals(tool, allHits);
+  const dossier = synthesizeBioDossier(query, species, allHits);
+  const analytics = buildAnalytics(allHits, dossier);
 
   return {
     query,
     tool,
+    species,
     durationMs: Date.now() - startedAt,
+    ...(notice ? { notice } : {}),
     totalHits: allHits.length,
     sources,
     facets: buildFacets(allHits),
@@ -1469,5 +1874,6 @@ export async function runFederatedBioSearch(
     visualGallery,
     portalLinks,
     analytics,
+    dossier,
   };
 }

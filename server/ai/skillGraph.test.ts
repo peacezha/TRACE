@@ -81,3 +81,16 @@ describe('SkillGraphBuilder', () => {
     expect(expanded.length).toBeLessThanOrEqual(3);
   });
 });
+
+it('keeps dependency edges local when two sources share the same skill and helper paths', () => {
+  const entries = (['system', 'user'] as const).flatMap(source => [
+    makeSkill({ filename: 'chart', source, dependsOn: ['format'] }),
+    makeSkill({ filename: 'charts/format', source }),
+  ]);
+  const graph = SkillGraphBuilder.build(entries);
+  for (const entry of entries.filter(skill => skill.filename === 'chart')) {
+    const expanded = graph.expandFromSkill(graph.keyOf(entry), { maxHops: 1, maxSkills: 3 });
+    expect(expanded.map(skill => skill.filename)).toEqual(['chart', 'charts/format']);
+    expect(expanded.every(skill => skill.source === entry.source)).toBe(true);
+  }
+});

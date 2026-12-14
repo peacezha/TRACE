@@ -68,30 +68,39 @@ export class SkillGraphBuilder {
     const edges: SkillEdge[] = [];
 
     for (const skill of skills) {
-      nodes.set(skill.filename, skill);
+      // A user or remote package can reuse a bundled skill's relative path.
+      // Preserve the first key for legacy callers and isolate subsequent sources.
+      const key = nodes.has(skill.filename) ? `${skill.source}:${skill.filename}` : skill.filename;
+      nodes.set(key, skill);
     }
 
     const aliases = new Map<string, string>();
-    for (const [filename, skill] of nodes) {
-      aliases.set(filename.toLowerCase(), filename);
-      const shortFilename = filename.split('/').pop();
-      if (shortFilename && !aliases.has(shortFilename.toLowerCase())) {
-        aliases.set(shortFilename.toLowerCase(), filename);
+    for (const [key, skill] of nodes) {
+      const filename = skill.filename.toLowerCase();
+      const basename = filename.split('/').pop()!;
+      aliases.set(`${skill.source}:${filename}`, key);
+      for (const alias of [basename, skill.name.toLowerCase()]) {
+        const scoped = `${skill.source}:${alias}`;
+        if (!aliases.has(scoped)) aliases.set(scoped, key);
+        if (!aliases.has(alias)) aliases.set(alias, key);
       }
-      aliases.set(skill.name.toLowerCase(), filename);
+      if (!aliases.has(filename)) aliases.set(filename, key);
     }
 
-    const resolveTarget = (target: string): string | null => {
+    const resolveTarget = (target: string, source?: string): string | null => {
+      const name = target.toLowerCase();
+      const local = source && aliases.get(`${source}:${name}`);
+      if (local) return local;
       if (nodes.has(target)) return target;
-      return aliases.get(target.toLowerCase()) ?? null;
+      return aliases.get(name) ?? null;
     };
 
-    for (const skill of skills) {
+    for (const [from, skill] of nodes) {
       const relEdges = extractRelations(skill);
       for (const edge of relEdges) {
-        const resolvedTo = resolveTarget(edge.to);
+        const resolvedTo = resolveTarget(edge.to, skill.source);
         if (resolvedTo) {
-          const resolvedEdge: SkillEdge = { ...edge, to: resolvedTo };
+          const resolvedEdge: SkillEdge = { ...edge, from, to: resolvedTo };
           edges.push(resolvedEdge);
           const existing = adjacency.get(resolvedEdge.from) ?? [];
           existing.push(resolvedEdge);
@@ -128,6 +137,11 @@ export class SkillGraphInstance implements SkillGraph {
     public edges: SkillEdge[],
     public adjacency: Map<string, SkillEdge[]>,
   ) {}
+
+  keyOf(skill: SkillMetadata): string {
+    const sourceKey = `${skill.source}:${skill.filename}`;
+    return this.nodes.has(sourceKey) ? sourceKey : skill.filename;
+  }
 
   expandFromSkill(filename: string, options: ExpandOptions): SkillMetadata[] {
     const visited = new Set<string>();
@@ -172,12 +186,12 @@ export class SkillGraphInstance implements SkillGraph {
     for (const hint of hints) {
       const matching = this.searchByHint(hint);
       for (const skill of matching) {
-        const expanded = this.expandFromSkill(skill.filename, {
+        const expanded = this.expandFromSkill(this.keyOf(skill), {
           ...options,
           maxSkills: Math.ceil(options.maxSkills / hints.length),
         });
         for (const s of expanded) {
-          allResults.set(s.filename, s);
+          allResults.set(this.keyOf(s), s);
         }
       }
     }

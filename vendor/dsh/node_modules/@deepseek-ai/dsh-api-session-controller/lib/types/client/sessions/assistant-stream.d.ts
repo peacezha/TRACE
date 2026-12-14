@@ -1,6 +1,6 @@
 /** Web presentation fold joining transient Assistant frames to one durable v2 settlement. */
 import type { SessionAssistantStreamBaseline, SessionAssistantStreamFrame } from '../../types.ts';
-import type { LlmAttemptId } from '@deepseek-ai/dsh-llm/brand';
+import type { LlmAttemptId } from '@deepseek-ai/dsh-llm/types';
 import type { SessionAssistantSettlementEntry, SessionEventLikeEntry, SessionLiveEventEntry, SessionTransientEventEntry } from '../contract/events.ts';
 /** One Web publication decision from the assistant stream fold. */
 export type ClientAssistantStreamResult = {

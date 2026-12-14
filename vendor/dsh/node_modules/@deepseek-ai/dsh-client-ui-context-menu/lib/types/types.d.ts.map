@@ -1,0 +1,1 @@
+{"version":3,"file":"types.d.ts","sourceRoot":"","sources":["../../src/types.ts"],"names":[],"mappings":"AAAA,yFAAyF;AACzF,OAAO,KAAK,EAAE,QAAQ,EAAE,MAAM,qBAAqB,CAAA;AAEnD,kFAAkF;AAClF,MAAM,WAAW,iBAAiB;IAChC,qGAAqG;IACrG,mBAAmB,EAAE,QAAQ,CAAC,MAAM,CAAC,CAAA;CACtC"}

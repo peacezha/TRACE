@@ -77,6 +77,22 @@ export function windowsPackageConfig(root, config) {
     { from: dsh, to: 'trace-dsh', filter: dshFilter },
     { from: dsh + '/node_modules', to: 'trace-dsh/node_modules', filter: moduleFilter },
   ];
+  const pythonRuntime = path.join(root, 'vendor', 'python-runtime');
+  if (fs.existsSync(path.join(pythonRuntime, 'python.exe'))) {
+    resources.push({
+      from: 'vendor/python-runtime',
+      to: 'python-runtime',
+      filter: ['**/*', '!**/__pycache__/**', '!**/*.pyc', '!**/*.pyo', '!**/*.pdb'],
+    });
+  }
+  const rRuntime = path.join(root, 'vendor', 'r-runtime');
+  if (fs.existsSync(path.join(rRuntime, 'bin', 'x64', 'Rscript.exe')) || fs.existsSync(path.join(rRuntime, 'bin', 'Rscript.exe'))) {
+    resources.push({
+      from: 'vendor/r-runtime',
+      to: 'r-runtime',
+      filter: ['**/*', '!**/doc/**', '!**/tests/**', '!**/help/**', '!**/html/**'],
+    });
+  }
   if (sameZod.length > 1) {
     for (const directory of sameZod) {
       moduleFilter.push('!' + path.relative(dshModules, directory).replaceAll(path.sep, '/') + '{,/**/*}');
@@ -89,7 +105,7 @@ export function windowsPackageConfig(root, config) {
 
   return {
     ...config,
-    files: [...config.files, '!vendor/dsh{,/**/*}', '!dist-electron/public-web.cjs', ...unused],
+    files: [...config.files, '!vendor/dsh{,/**/*}', '!vendor/python-runtime{,/**/*}', '!vendor/r-runtime{,/**/*}', '!dist-electron/public-web.cjs', ...unused],
     extraResources: [...(config.extraResources || []), ...resources],
     win: { ...config.win, electronLanguages: ['en-US', 'zh-CN'] },
   };

@@ -1,0 +1,1 @@
+{"version":3,"file":"viewer-session-row.d.ts","sourceRoot":"","sources":["../../../src/client/viewer-session-row.tsx"],"names":[],"mappings":"AAAA;;;;;;;;;;GAUG;AAEH,OAAO,KAAK,EAAE,OAAO,IAAI,aAAa,EAAE,MAAM,qBAAqB,CAAA;AAQnE,eAAO,MAAM,IAAI,iCAAiC,CAAA;AAElD,sEAAsE;AACtE,eAAO,MAAM,MAAM,EAAE,SAAS,MAAM,EAAwB,CAAA;AAgB5D;;;GAGG;AACH,wBAAgB,KAAK,CAAC,GAAG,EAAE,aAAa,GAAG,IAAI,CAI9C"}

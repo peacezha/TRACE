@@ -1,6 +1,6 @@
 // Persistent MCP Server Registry & Tool Discovery Cache.
-// Pre-integrates askWheat (https://askwheat.plantdatabases.org/mcp) and allows
-// users to add, configure, test, and invoke any HTTP-based MCP server.
+// Allows users to add, configure, test, and invoke any custom HTTP-based MCP server
+// independently from TRACE Lab's built-in multi-species bio-database catalog.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -56,125 +56,8 @@ export interface SearchedMcpTool {
 
 const TOOL_CACHE_TTL_MS = 15 * 60_000;
 
-export const ASKWHEAT_PRESETS: McpQuickPreset[] = [
-  {
-    id: 'gene-view',
-    label: '基因全景视图',
-    description: '查询小麦基因 A/B/D 同源基因、跨物种直系同源、EMS 突变体与 Watkins 单倍型',
-    tool: 'wheat_gene_view',
-    category: 'gene',
-    defaultArgs: { gene: 'Lr34' },
-  },
-  {
-    id: 'resolve-gene',
-    label: '基因 ID 转换',
-    description: '基因符号（如 Rht-B1 / Lr34）与 IWGSC RefSeq v1.0/v1.1/v2.1 互相解析',
-    tool: 'resolve_gene',
-    category: 'gene',
-    defaultArgs: { identifier: 'Rht-B1' },
-  },
-  {
-    id: 'gene-function',
-    label: '基因功能注释',
-    description: '获取 IWGSC RefSeq v2.1 的 GO、InterPro、Pfam 功能注释',
-    tool: 'gene_function',
-    category: 'gene',
-    defaultArgs: { identifier: 'TraesCS7D02G080300' },
-  },
-  {
-    id: 'watkins-pav',
-    label: 'Watkins 泛基因组 PAV',
-    description: '查看基因在 1,038 份 Watkins 地方品种中的存在/缺失频率分布',
-    tool: 'watkins_gene_presence',
-    category: 'pangenome',
-    defaultArgs: { gene: 'TraesCS7D02G080300' },
-  },
-  {
-    id: 'wheat-mutants',
-    label: 'EMS 突变体筛选',
-    description: '检索 Cadenza / Kronos TILLING 突变体库中的功能丧失/错义突变',
-    tool: 'wheat_mutants',
-    category: 'variant',
-    defaultArgs: { gene: 'TraesCS4B02G043100', limit: 20 },
-  },
-  {
-    id: 'wheat-qtl',
-    label: '小麦 QTL 图谱',
-    description: '在 WheatQTLdb（27,021 条 QTL / Meta-QTL）中按性状或区段检索',
-    tool: 'wheat_qtl',
-    category: 'trait',
-    defaultArgs: { trait: 'grain weight', limit: 20 },
-  },
-  {
-    id: 'gwas-hits',
-    label: 'GWAS 关联位点',
-    description: '检索 GWAS Atlas 中已发表的小麦性状显著关联 SNP 位点',
-    tool: 'gwas_associations',
-    category: 'trait',
-    defaultArgs: { trait: 'plant height', limit: 20 },
-  },
-  {
-    id: 'editing-candidates',
-    label: '基因编辑候选靶点',
-    description: '基于水稻克隆基因与小麦表达图谱为目标性状推荐基因编辑靶点',
-    tool: 'editing_candidates',
-    category: 'trait',
-    defaultArgs: { trait: 'grain weight', limit: 15 },
-  },
-  {
-    id: 'gene-sequence',
-    label: 'FASTA 序列获取',
-    description: '获取基因的蛋白、CDS 或 cDNA FASTA 序列',
-    tool: 'gene_sequence',
-    category: 'sequence',
-    defaultArgs: { gene: 'TraesCS7D02G080300', kind: 'protein' },
-  },
-  {
-    id: 'search-data',
-    label: '全库联邦检索',
-    description: '跨 Ensembl Plants、Watkins、CropSNPdb、GBIF 等全部资源联合搜索',
-    tool: 'search_data',
-    category: 'overview',
-    defaultArgs: { query: 'stripe rust resistance', limit: 20 },
-  },
-  {
-    id: 'search-lit',
-    label: '文献深度检索',
-    description: '在 Europe PMC 检索小麦相关期刊论文与预印本',
-    tool: 'search_literature',
-    category: 'literature',
-    defaultArgs: { query: 'Lr34 wheat rust', limit: 15 },
-  },
-  {
-    id: 'data-sources',
-    label: '数据源统计总览',
-    description: '查看 askWheat 当前索引的全部数据库规模、记录数与版本',
-    tool: 'data_sources',
-    category: 'overview',
-    defaultArgs: {},
-  },
-];
-
-export const BUILTIN_MCP_SERVERS: McpServerRecord[] = [
-  {
-    id: 'askwheat',
-    name: 'askWheat (WheatIS MCP)',
-    url: 'https://askwheat.plantdatabases.org/mcp',
-    homepage: 'https://askwheat.plantdatabases.org/',
-    docsUrl: 'https://askwheat.plantdatabases.org/ai.html',
-    category: 'plants',
-    description:
-      '国际小麦信息系统（WheatIS）联邦基因组与育种 MCP 服务：聚合 IWGSC RefSeq v1.0/v1.1/v2.1 基因注释、Watkins 泛基因组 PAV 与表型、EMS TILLING 突变体、表达图谱、WheatQTLdb、GWAS Atlas、Plant Reactome、BLAST 与文献检索（81 个实时工具，免鉴权）。',
-    enabled: true,
-    builtin: true,
-    tags: [
-      'wheat', '小麦', 'triticum', 'iwgsc', 'watkins', 'pangenome', '泛基因组',
-      'qtl', 'gwas', 'ems', 'tilling', 'blast', 'homoeologue', '同源基因',
-      'germplasm', '种质', 'marker', 'kasp', 'plant', '植物', '作物', 'wheatis', 'askwheat',
-    ],
-    presets: ASKWHEAT_PRESETS,
-  },
-];
+// TRACE Lab 不再硬编码任何第三方单物种 MCP 服务；用户可按需自由添加任意自定义 HTTP MCP 服务。
+export const BUILTIN_MCP_SERVERS: McpServerRecord[] = [];
 
 const runtimeStates = new Map<string, McpServerRuntimeState>();
 const inFlightConnects = new Map<string, Promise<McpServerRuntimeState>>();
@@ -545,11 +428,6 @@ export function buildMcpPromptSummary(): string {
     const rt = runtimeStates.get(s.id);
     const countNote = rt?.tools?.length ? `（已发现 ${rt.tools.length} 个工具）` : '';
     lines.push(`- **${s.id}** (${s.name})${countNote}: ${s.description || s.url}`);
-    if (s.id === 'askwheat') {
-      lines.push(
-        '  常用工具速查：resolve_gene(基因ID/符号互转), wheat_gene_view(同源/突变/单倍型全景), gene_function(GO/InterPro/Pfam), wheat_homologues(A/B/D与水稻大麦直系同源), wheat_mutants(EMS突变体), watkins_gene_presence / watkins_gene_haplotypes(Watkins泛基因组), wheat_qtl / gwas_associations(QTL与GWAS), gene_sequence(蛋白/CDS FASTA), blast_sequence(在线BLAST), gene_pathways(Plant Reactome), editing_candidates(基因编辑靶点), search_literature(小麦文献)。',
-      );
-    }
   }
   return lines.join('\n');
 }

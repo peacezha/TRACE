@@ -11,20 +11,22 @@ describe('Windows PowerShell compatibility', () => {
     expect(installerInclude).toContain('customInit');
     expect(installerInclude).toContain('UAC_IsInnerInstance');
     expect(installerInclude).toContain('HKEY_LOCAL_MACHINE');
-    expect(installerInclude).toContain('nsProcess::FindProcess');
+    expect(installerInclude).toContain('!insertmacro traceProcessRunning "${EXE_NAME}" $R0');
+    expect(installerInclude).toContain('tasklist.exe" /FI "IMAGENAME eq ${EXE_NAME}" /FO CSV /NH');
+    expect(installerInclude).toContain('StrCmp $R3');
     expect(installerInclude).toContain('nsProcess::CloseProcess');
-    expect(installerInclude).toContain('nsProcess::KillProcess');
+    expect(installerInclude).toContain('taskkill.exe" /F /T /IM "${EXE_NAME}"');
+    expect(installerInclude.indexOf('nsProcess::CloseProcess')).toBeLessThan(installerInclude.indexOf('taskkill.exe'));
     expect(installerInclude).toContain('WMIC.exe');
     expect(installerInclude).toContain('app.asar.unpacked\\vendor\\%');
     expect(installerInclude).toContain('ExecutablePath like');
     expect(installerInclude).toContain('HKEY_CURRENT_USER');
     expect(installerInclude).toContain('InstallLocation');
-    expect(installerInclude).toContain('traceDisableUpgradeUninstaller');
-    expect(installerInclude).toContain('DeleteRegValue');
-    expect(installerInclude).toContain('QuietUninstallString');
+    expect(installerInclude).toContain('!define TRACE_IN_PLACE_UPGRADE');
+    expect(installerInclude).not.toContain('DeleteRegValue');
+    expect(installerInclude).not.toContain('QuietUninstallString');
     expect(installerInclude).not.toContain('DisplayVersion');
     expect(installerInclude).not.toMatch(/powershell\.exe/i);
-    expect(installerInclude).not.toContain('tasklist');
   });
 
   it('cleans stale NSIS archives and CRC-tests every generated installer', () => {
@@ -36,7 +38,8 @@ describe('Windows PowerShell compatibility', () => {
     expect(buildScript).toContain('fs.rmSync');
     expect(buildScript).toContain("ELECTRON_BUILDER_COMPRESSION_LEVEL: '1'");
     expect(buildScript).toContain('args.push("-mmt=1")');
-    expect(buildScript).toContain('fs.writeFileSync(archiveModule, archiveSource)');
+    expect(buildScript).toContain("patchBuilderFile(path.join(builderRoot, 'out', 'targets', 'archive.js')");
+    expect(buildScript).toContain('for (const [file, source] of patchedFiles) fs.writeFileSync(file, source)');
     expect(buildScript).toContain("spawnSync(sevenZip, ['t', installer]");
     expect(buildScript).toContain('installer CRC verification failed');
   });

@@ -1,0 +1,1 @@
+{"version":3,"file":"TimelineIcon.d.ts","sourceRoot":"","sources":["../../../src/client/TimelineIcon.tsx"],"names":[],"mappings":"AAAA,OAAO,KAAK,EAAE,SAAS,EAAE,MAAM,OAAO,CAAA;AAEtC,gFAAgF;AAChF,wBAAgB,YAAY,CAAC,EAC3B,IAAS,EACT,SAAS,GACV,EAAE;IACD,IAAI,CAAC,EAAE,MAAM,GAAG,SAAS,CAAA;IACzB,SAAS,CAAC,EAAE,MAAM,GAAG,SAAS,CAAA;CAC/B,GAAG,SAAS,CAqBZ"}

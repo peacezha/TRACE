@@ -100,6 +100,31 @@ function classifySubstitutionRisk(command: string): CommandRisk | undefined {
   return risk;
 }
 
+function stripShellQuotes(command: string): string {
+  // Replace single/double quoted literals with spaces so comparison/arrow characters
+  // inside awk expressions or echo labels (e.g., awk '$1 > 1000', echo "a -> b")
+  // are not misclassified as shell file redirections.
+  return command
+    .replace(/'[^']*'/g, "''")
+    .replace(/"(?:\\.|[^"\\])*"/g, '""');
+}
+
+function hasAwkFileRedirection(command: string): boolean {
+  if (!/\b(?:awk|gawk|mawk|nawk)\b/i.test(command)) return false;
+  // Detect awk output redirection like `print $1 > "out.txt"` or `printf ... >> out`
+  // while ignoring numeric comparisons (`$1 > 100`, `$1 >= 100`) and `/dev/stderr`.
+  const quotedBlocks = [
+    ...[...command.matchAll(/'([^']*)'/g)].map(m => m[1]),
+    ...[...command.matchAll(/"((?:\\.|[^"\\])*)"/g)].map(m => m[1]),
+  ];
+  for (const block of quotedBlocks) {
+    if (/\b(?:print|printf)\b[^;\n}]*(?:>>|>(?!=))\s*(?!["']?\/dev\/(?:stderr|stdout|null)["']?)(?:["'/a-zA-Z_$])/.test(block)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function classifyCommandRisk(command: string): CommandRisk {
   const normalized = command.trim();
   if (!normalized) return 'read';
@@ -113,9 +138,14 @@ export function classifyCommandRisk(command: string): CommandRisk {
   if (words.some(word => JOB_COMMANDS.has(word))) return 'job';
   if (words.some(word => NETWORK_COMMANDS.has(word))) return 'network';
 
-  // Shell redirection changes state, except the common stderr-to-/dev/null probe.
-  const withoutDevNullProbe = normalized.replace(/\d*>\s*\/dev\/null/g, '');
-  if (/(^|[^<])>{1,2}[^>]/.test(withoutDevNullProbe) || /<<-?\s*['"]?\w+/.test(normalized)) return 'write';
+  if (hasAwkFileRedirection(normalized)) return 'write';
+
+  // Shell redirection changes state, except fd duplication (2>&1, 1>&2) and /dev/null probes.
+  // Check only unquoted text so `awk '$1 > 1000'` or `echo "a -> b"` stays read-only.
+  const unquoted = stripShellQuotes(normalized)
+    .replace(/(?:\d*|&)>\s*\/dev\/null/g, '')
+    .replace(/\d*>&\d+/g, '');
+  if (/(^|[^<])>{1,2}[^>]/.test(unquoted) || /(?<!<)<<-?\s*(?:['"]{2}|[A-Za-z0-9_]+)/.test(unquoted)) return 'write';
   if (/\b(?:sed|perl)\b[^\n]*\s-i(?:\s|$)/i.test(normalized)) return 'write';
   if (words.some(word => WRITE_COMMANDS.has(word))) return 'write';
   if (words.length > 0 && words.every(word => READ_ONLY_COMMANDS.has(word))) return 'read';

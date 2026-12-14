@@ -77,7 +77,9 @@ export function readLayoutMode(): LabLayoutMode {
   return 'all';
 }
 
-/** Compact oversized tool outputs in inactive tasks only when localStorage hits quota. */
+const SOFT_LOCAL_STORAGE_CHARS = 2_500_000;
+
+/** Tier 1: Compact oversized tool outputs & cached thoughtSteps when localStorage approaches quota. */
 function compactStateForQuota(state: LabState): LabState {
   return {
     ...state,
@@ -85,19 +87,54 @@ function compactStateForQuota(state: LabState): LabState {
       if (!task.snapshot?.messages?.length) return task;
       const isCurrent = task.id === state.taskId;
       const messages = task.snapshot.messages.map(msg => {
-        if (msg.role === 'system' && msg.content.length > 600) {
-          return { ...msg, content: msg.content.slice(0, 600) + '\n…[trimmed for local cache]' };
-        }
-        if (!isCurrent && msg.content.length > 4000) {
-          return { ...msg, content: msg.content.slice(0, 4000) + '\n…[trimmed for local cache]' };
-        }
-        return msg;
+        const trimmedContent = msg.role === 'system' && msg.content.length > 400
+          ? msg.content.slice(0, 400) + '\n…[trimmed for local cache]'
+          : !isCurrent && msg.content.length > 2000
+            ? msg.content.slice(0, 2000) + '\n…[trimmed for local cache]'
+            : msg.content.length > 8000
+              ? msg.content.slice(0, 8000) + '\n…[trimmed for local cache]'
+              : msg.content;
+        // 完整思维链已持久化在服务端对话存档中，localStorage 快照不再重复占用配额
+        const { thoughtSteps: _omit, ...rest } = msg;
+        return { ...rest, content: trimmedContent };
       });
       return {
         ...task,
         snapshot: {
           ...task.snapshot,
-          messages: isCurrent ? messages : messages.slice(-40),
+          messages: isCurrent ? messages.slice(-120) : messages.slice(-30),
+        },
+      };
+    }),
+  };
+}
+
+/**
+ * Tier 2: Aggressive quota fallback so localStorage NEVER gets permanently locked at 5MB.
+ * 已落盘（有 activeConversationId）的任务只留最近摘要指针，切回时会从服务端完整载入；
+ * 未落盘草稿保留最近 40 条压缩消息，确保用户内容不丢且配额恒定在安全水位内。
+ */
+function minimalStateForQuota(state: LabState): LabState {
+  return {
+    ...state,
+    tasks: state.tasks.map(task => {
+      if (!task.snapshot) return task;
+      const isCurrent = task.id === state.taskId;
+      const hasPersistedConversation = Boolean(task.snapshot.activeConversationId);
+      const keepCount = isCurrent ? (hasPersistedConversation ? 24 : 40) : (hasPersistedConversation ? 4 : 12);
+      const maxLen = isCurrent ? 1500 : 400;
+      const messages = (task.snapshot.messages || []).slice(-keepCount).map(msg => {
+        const { thoughtSteps: _omit, ...rest } = msg;
+        return {
+          ...rest,
+          content: msg.content.length > maxLen ? msg.content.slice(0, maxLen) + '…' : msg.content,
+        };
+      });
+      return {
+        ...task,
+        snapshot: {
+          ...task.snapshot,
+          messages,
         },
       };
     }),
@@ -105,12 +142,22 @@ function compactStateForQuota(state: LabState): LabState {
 }
 
 export function persistLabState(state: LabState): void {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-  } catch {
-    // Fallback: compact inactive snapshots before failing so user work is not lost.
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(compactStateForQuota(state)));
+  const fullSerialized = JSON.stringify(state);
+  if (fullSerialized.length <= SOFT_LOCAL_STORAGE_CHARS) {
+    try {
+      localStorage.setItem(STORAGE_KEY, fullSerialized);
+      return;
+    } catch {
+      // fall through to Tier 1 compaction
+    }
   }
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(compactStateForQuota(state)));
+    return;
+  } catch {
+    // fall through to Tier 2 minimal snapshot
+  }
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(minimalStateForQuota(state)));
 }
 
 interface LabContextValue {

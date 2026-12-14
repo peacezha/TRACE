@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { maybeResumeLegacyAgent, type LegacyResumeDeps } from './legacyJobResumer';
+import { cancelLegacyJobResumes, maybeResumeLegacyAgent, type LegacyResumeDeps } from './legacyJobResumer';
 import type { AgentCtx, AgentCB } from './agentRunner';
 import type { AIMessage, AIProfile } from './types';
 import type { JobAgentBinding } from '../dsh/jobAgentBindings';
@@ -274,5 +274,38 @@ describe('maybeResumeLegacyAgent', () => {
     expect(deps.appendConversation).toHaveBeenCalledWith('conv-1', expect.arrayContaining([
       expect.objectContaining({ role: 'system', content: expect.stringContaining('"status":"done"') }),
     ]), 'ssh-1');
+  });
+
+  it('skips starting an automatic resume when the conversation already has a foreground user run', async () => {
+    const deps = makeDeps({
+      isConversationBusy: vi.fn(() => true),
+    });
+    await maybeResumeLegacyAgent({ sessionId: 'ssh-1', jobId: '424242', status: 'DONE' }, deps);
+    expect(deps.runAgent).not.toHaveBeenCalled();
+    expect(deps.appendConversation).not.toHaveBeenCalled();
+  });
+
+  it('yields cleanly without writing a failure note when cancelled by a foreground user follow-up', async () => {
+    let seenSignal: AbortSignal | undefined;
+    const deps = makeDeps({
+      runAgent: vi.fn<RunAgentMock>(async (_ctx, cb) => {
+        seenSignal = cb.sig();
+        await new Promise<void>(resolve => {
+          if (seenSignal?.aborted) { resolve(); return; }
+          seenSignal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+        cb.onErr('aborted');
+      }),
+    });
+    const resumePromise = maybeResumeLegacyAgent({ sessionId: 'ssh-1', jobId: '424242', status: 'DONE' }, deps);
+    await vi.waitFor(() => expect(deps.runAgent).toHaveBeenCalledTimes(1));
+
+    const cancelled = cancelLegacyJobResumes({ conversationId: 'conv-1' });
+    expect(cancelled).toBe(1);
+    await resumePromise;
+
+    expect(seenSignal?.aborted).toBe(true);
+    expect(deps.appendConversation).not.toHaveBeenCalled();
+    expect(deps.markResumed).not.toHaveBeenCalled();
   });
 });

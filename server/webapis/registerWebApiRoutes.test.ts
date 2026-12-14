@@ -23,7 +23,10 @@ async function startApp(): Promise<string> {
 afterEach(async () => {
   while (servers.length > 0) {
     const server = servers.pop()!;
-    await new Promise<void>(resolve => server.close(() => resolve()));
+    await new Promise<void>(resolve => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
   }
 });
 
@@ -62,7 +65,11 @@ describe('webapis routes', () => {
       .reduce((sum, entry) => sum + entry.count, 0);
     expect(categorySum).toBe(body.total);
     expect(body.services.length).toBe(body.total);
-    expect(body.services[0]).toMatchObject({ id: expect.any(String), endpoints: expect.any(Array) });
+    expect(body.services[0]).toMatchObject({ id: expect.any(String), endpoints: expect.any(Array), species: expect.any(Array) });
+    expect(body.speciesGroups).toBeTruthy();
+    expect(body.speciesGroups.wheat.count).toBeGreaterThan(0);
+    expect(body.speciesGroups.rice.count).toBeGreaterThan(0);
+    expect(body.speciesGroups.livestock.count).toBeGreaterThan(0);
     expect(body.probeCache).toBeNull();
   });
 
@@ -107,9 +114,45 @@ describe('webapis routes', () => {
     });
   });
 
+  it('never broadens invalid or unsupported filter combinations into unscoped requests', async () => {
+    const base = await startApp();
+    const post = (filters: object) => fetch(`${base}/api/webapis/federated`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ query: 'sample', ...filters }),
+    });
+    for (const filters of [{ species: 'invalid' }, { tool: 'invalid' }, { species: ['rice'] }]) {
+      const response = await post(filters);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ ok: false, error: { code: 'invalid_request' } });
+    }
+    const unsupported = await post({ species: 'rice', tool: 'compound' });
+    expect(await unsupported.json()).toMatchObject({ ok: true, notice: expect.stringContaining('水稻'), sources: [] });
+    expect(upstreamMock).not.toHaveBeenCalled();
+  });
+
+  it('stops all upstream work when a federated client disconnects', async () => {
+    const base = await startApp();
+    const controller = new AbortController();
+    upstreamMock.mockImplementation(() => new Promise(() => {}));
+    const pending = fetch(`${base}/api/webapis/federated`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ query: 'sample' }),
+      signal: controller.signal,
+    });
+    await vi.waitFor(() => expect(upstreamMock).toHaveBeenCalledTimes(6));
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    await vi.waitFor(() => {
+      expect(upstreamMock.mock.calls.every(([, init]) => init.signal.aborted)).toBe(true);
+    });
+    expect(upstreamMock).toHaveBeenCalledTimes(6);
+  });
+
   it('POST /api/webapis/probe probes one service or all with cache metadata', async () => {
     const base = await startApp();
-    upstreamMock.mockResolvedValue(new Response(JSON.stringify({ esearchresult: {} }), {
+    upstreamMock.mockImplementation(async () => new Response(JSON.stringify({ esearchresult: {} }), {
       status: 200,
       headers: { 'content-type': 'application/json' },
     }));

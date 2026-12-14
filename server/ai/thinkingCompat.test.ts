@@ -192,4 +192,53 @@ describe('thinkingCompat', () => {
     // Restored exact real reasoning captured from the JSON response!
     expect(capturedBodies[2].messages[1].reasoning_content).toBe('thought');
   });
+
+  it('normalizes unsupported tool_choice in thinking mode proactively and retries on HTTP 400 tool_choice rejection', async () => {
+    const capturedBodies: any[] = [];
+    const baseFetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body || '{}'));
+      capturedBodies.push(parsed);
+      if (parsed.tool_choice === 'required') {
+        return new Response(JSON.stringify({
+          error: { message: 'Thinking mode does not support this tool_choice (request_id: test-1)' },
+        }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: 'assistant', content: 'ok' } }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+
+    const proactiveFetch = createReasoningAwareFetch(baseFetch as unknown as typeof fetch, {
+      alwaysEnsureAssistants: true,
+    });
+    const res1 = await proactiveFetch('https://api.deepseek.com/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-flash',
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{ type: 'function', function: { name: 'run_command' } }],
+        tool_choice: 'required',
+      }),
+    });
+    expect(res1.status).toBe(200);
+    expect(capturedBodies[0].tool_choice).toBe('auto');
+
+    const reactiveFetch = createReasoningAwareFetch(baseFetch as unknown as typeof fetch, {
+      alwaysEnsureAssistants: false,
+    });
+    const res2 = await reactiveFetch('https://proxy.example.com/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'custom-thinking',
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{ type: 'function', function: { name: 'run_command' } }],
+        tool_choice: 'required',
+      }),
+    });
+    expect(res2.status).toBe(200);
+    expect(capturedBodies[1].tool_choice).toBe('required');
+    expect(capturedBodies[2].tool_choice).toBe('auto');
+  });
 });

@@ -26,13 +26,46 @@ describe('桌面端加密存储：水合与迁移', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     localStorage.clear();
     delete (window as any).traceDesktop;
   });
 
+  it('only reads and migrates Lab credentials, preserving unrelated browser keys', async () => {
+    const legacy = {
+      ai_api_key: 'unscoped-key',
+      hpclaw_ai_profile: JSON.stringify({ apiKey: 'hpclaw-key' }),
+      trace_ai_profile: JSON.stringify({ apiKey: 'trace-key' }),
+      trace_totp_secret: 'TRACESEED',
+      hpclaw_saved_password: 'old-password',
+    };
+    for (const [key, value] of Object.entries(legacy)) localStorage.setItem(key, value);
+    const get = vi.spyOn(Storage.prototype, 'getItem');
+    const set = vi.spyOn(Storage.prototype, 'setItem');
+    const remove = vi.spyOn(Storage.prototype, 'removeItem');
+    const secrets = createDesktopSecrets();
+    (window as any).traceDesktop = { secrets };
+    const { aiProfile, totpStorage } = await loadModules();
+    await aiProfile.hydrateAIProfile();
+    await totpStorage.hydrateTotpStorage();
+    expect(aiProfile.loadAIProfile().apiKey).toBe('');
+    expect(totpStorage.getStoredSecret()).toBe('');
+    expect(totpStorage.getSavedPassword()).toBe('');
+    expect(secrets.set).not.toHaveBeenCalled();
+    aiProfile.saveAIProfile({ apiKey: 'lab-key' });
+    await Promise.resolve();
+    totpStorage.clearSavedCredentials();
+    for (const key of Object.keys(legacy)) {
+      expect(get).not.toHaveBeenCalledWith(key);
+      expect(remove).not.toHaveBeenCalledWith(key);
+      expect(set).not.toHaveBeenCalledWith(key, expect.anything());
+    }
+    expect({ ...localStorage }).toEqual(legacy);
+  });
+
   it('aiProfile：localStorage 历史明文在水合时迁入加密存储并删除明文', async () => {
     localStorage.setItem('trace_lab_ai_profile', JSON.stringify({ provider: 'deepseek', model: 'deepseek-chat', apiKey: 'sk-plain' }));
-    localStorage.setItem('ai_api_key', 'sk-plain');
+    localStorage.setItem('trace_lab_ai_api_key', 'sk-plain');
     const secrets = createDesktopSecrets();
     (window as any).traceDesktop = { secrets };
     const { aiProfile } = await loadModules();
@@ -41,7 +74,7 @@ describe('桌面端加密存储：水合与迁移', () => {
 
     expect(secrets.set).toHaveBeenCalledWith('aiProfile', expect.stringContaining('sk-plain'));
     expect(localStorage.getItem('trace_lab_ai_profile')).toBeNull();
-    expect(localStorage.getItem('ai_api_key')).toBeNull();
+    expect(localStorage.getItem('trace_lab_ai_api_key')).toBeNull();
     expect(aiProfile.loadAIProfile().apiKey).toBe('sk-plain');
   });
 
@@ -56,7 +89,7 @@ describe('桌面端加密存储：水合与迁移', () => {
 
     aiProfile.saveAIProfile({ provider: 'openai', model: 'gpt-4o-mini', apiKey: 'sk-new' });
     expect(secrets.set).toHaveBeenCalledWith('aiProfile', expect.stringContaining('sk-new'));
-    expect(localStorage.getItem('ai_api_key')).toBeNull();
+    expect(localStorage.getItem('trace_lab_ai_api_key')).toBeNull();
     expect(aiProfile.loadAIProfile().apiKey).toBe('sk-new');
   });
 
@@ -107,7 +140,7 @@ describe('桌面端加密存储：水合与迁移', () => {
   });
 
   it('桌面加密写入失败：仅保留内存值并提示，不回退 localStorage 明文', async () => {
-    localStorage.setItem('ai_api_key', 'sk-old');
+    localStorage.setItem('trace_lab_ai_api_key', 'sk-old');
     localStorage.setItem('trace_lab_totp_secret', 'OLDSECRET');
     localStorage.setItem('trace_lab_saved_password', 'old-pw');
     const secrets = {
@@ -133,7 +166,7 @@ describe('桌面端加密存储：水合与迁移', () => {
     expect(aiProfile.loadAIProfile().apiKey).toBe('sk-memory');
     expect(totpStorage.getStoredSecret()).toBe('MEMORYSECRET');
     expect(totpStorage.getSavedPassword()).toBe('memory-pw');
-    expect(localStorage.getItem('ai_api_key')).toBe('sk-old');
+    expect(localStorage.getItem('trace_lab_ai_api_key')).toBe('sk-old');
     expect(localStorage.getItem('trace_lab_totp_secret')).toBe('OLDSECRET');
     expect(localStorage.getItem('trace_lab_saved_password')).toBe('old-pw');
     window.removeEventListener('trace_lab-persistence-error', persistenceError);
@@ -146,7 +179,7 @@ describe('桌面端加密存储：水合与迁移', () => {
     await totpStorage.hydrateTotpStorage(); // no-op
 
     aiProfile.saveAIProfile({ provider: 'deepseek', model: 'deepseek-chat', apiKey: 'sk-dev' });
-    expect(localStorage.getItem('ai_api_key')).toBe('sk-dev');
+    expect(localStorage.getItem('trace_lab_ai_api_key')).toBe('sk-dev');
 
     totpStorage.storeSecret('DEVSECRET');
     totpStorage.savePassword('dev-pw');

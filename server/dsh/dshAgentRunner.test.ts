@@ -6,19 +6,51 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 const harness = {
   calls: [] as string[],
   eventSubs: new Set<(n: { sessionId: string; event: any }) => void>(),
+  exitSubs: new Set<(code: number | null, signal: NodeJS.Signals | null) => void>(),
+  queryCompletedSubs: new Set<(n: any) => void>(),
+  subagentStartedSubs: new Set<(n: any) => void>(),
+  subagentFinishedSubs: new Set<(n: any) => void>(),
+  activeLeases: 0,
   resumeError: undefined as Error | undefined,
   probe: 'idle' as 'idle' | 'running' | 'unknown',
   promptError: undefined as Error | undefined,
   lastPromptText: undefined as string | undefined,
+  lastPromptOpts: undefined as any,
+  lastQueryOpts: undefined as any,
 };
 
 function emit(sessionId: string, event: any) {
   for (const cb of [...harness.eventSubs]) cb({ sessionId, event });
 }
 
+function emitExit(code: number | null, signal: NodeJS.Signals | null = null) {
+  for (const cb of [...harness.exitSubs]) cb(code, signal);
+}
+
+function emitQueryCompleted(note: any) {
+  for (const cb of [...harness.queryCompletedSubs]) cb(note);
+}
+
+function emitSubagentStarted(note: any) {
+  for (const cb of [...harness.subagentStartedSubs]) cb(note);
+}
+
+function emitSubagentFinished(note: any) {
+  for (const cb of [...harness.subagentFinishedSubs]) cb(note);
+}
+
 vi.mock('./dshSidecar', () => ({
   ensureSidecar: vi.fn(async () => ({ ok: true, baseUrl: 'sdk+stdio://local' })),
   getSidecarClient: vi.fn(() => fakeClient),
+  acquireSidecarLease: vi.fn(() => {
+    harness.activeLeases++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      harness.activeLeases = Math.max(0, harness.activeLeases - 1);
+    };
+  }),
 }));
 
 const fakeClient = {
@@ -31,11 +63,17 @@ const fakeClient = {
     harness.calls.push('set-cwd');
     return dir;
   }),
-  prompt: vi.fn(async (opts: { sessionId: string; text: string }) => {
+  prompt: vi.fn(async (opts: { sessionId: string; text: string; images?: any[]; timeZone?: string }) => {
     harness.calls.push('prompt');
     harness.lastPromptText = opts.text;
+    harness.lastPromptOpts = opts;
     if (harness.promptError) throw harness.promptError;
     return { messageId: 'msg-1' };
+  }),
+  query: vi.fn(async (opts: { sessionId: string; text: string; images?: any[]; timeZone?: string }) => {
+    harness.calls.push('query');
+    harness.lastQueryOpts = opts;
+    return { kind: 'command' as const, execution: { commandId: 'cmd-1', result: { kind: 'success', text: 'Compacted 6 history items (~3200 tokens).' } } };
   }),
   probeSession: vi.fn(async (_sessionId: string, _timeoutMs?: number) => harness.probe),
   sessionStatusOf: vi.fn((_sessionId: string) => undefined as 'idle' | 'running' | undefined),
@@ -43,20 +81,45 @@ const fakeClient = {
     harness.eventSubs.add(cb);
     return () => { harness.eventSubs.delete(cb); };
   }),
+  onQueryCompleted: vi.fn((cb: (n: any) => void) => {
+    harness.queryCompletedSubs.add(cb);
+    return () => { harness.queryCompletedSubs.delete(cb); };
+  }),
+  onSubagentStarted: vi.fn((cb: (n: any) => void) => {
+    harness.subagentStartedSubs.add(cb);
+    return () => { harness.subagentStartedSubs.delete(cb); };
+  }),
+  onSubagentFinished: vi.fn((cb: (n: any) => void) => {
+    harness.subagentFinishedSubs.add(cb);
+    return () => { harness.subagentFinishedSubs.delete(cb); };
+  }),
+  onExit: vi.fn((cb: (code: number | null, signal: NodeJS.Signals | null) => void) => {
+    harness.exitSubs.add(cb);
+    return () => { harness.exitSubs.delete(cb); };
+  }),
 };
 
 import { runDshAgent } from './dshAgentRunner';
+import { ensureSidecar } from './dshSidecar';
 import { getDshSessionBinding, getDshInteractionHandler } from './bridgeState';
+import { initJobAgentBindings } from './jobAgentBindings';
 
 const tempDirs: string[] = [];
 
 afterEach(() => {
   harness.calls.length = 0;
   harness.eventSubs.clear();
+  harness.exitSubs.clear();
+  harness.queryCompletedSubs.clear();
+  harness.subagentStartedSubs.clear();
+  harness.subagentFinishedSubs.clear();
+  harness.activeLeases = 0;
   harness.resumeError = undefined;
   harness.promptError = undefined;
   harness.probe = 'idle';
   harness.lastPromptText = undefined;
+  harness.lastPromptOpts = undefined;
+  harness.lastQueryOpts = undefined;
   vi.clearAllMocks();
   vi.useRealTimers();
   for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
@@ -65,6 +128,7 @@ afterEach(() => {
 function pendingRun(overrides: Record<string, any> = {}) {
   const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'trace_lab-dsh-sdk-'));
   tempDirs.push(dataRoot);
+  initJobAgentBindings(dataRoot);
   const sent: any[] = [];
   const abort = new AbortController();
   const promise = runDshAgent({
@@ -90,11 +154,57 @@ function interaction(sessionId: string) {
 }
 
 describe('runDshAgent (sdk channel)', () => {
+  it.each([
+    [undefined, 'https://api.deepseek.com/anthropic'],
+    ['https://api.deepseek.com', 'https://api.deepseek.com/anthropic'],
+    ['https://api.deepseek.com/v1/', 'https://api.deepseek.com/anthropic'],
+    ['https://api.deepseek.com/anthropic', 'https://api.deepseek.com/anthropic'],
+    ['https://gateway.example/tenant-a/v1/', 'https://gateway.example/tenant-a/v1'],
+  ])('starts SDK turns with the Messages root for %s', async (baseUrl, expected) => {
+    const profile = { provider: 'deepseek', model: 'deepseek-flash', apiKey: 'fake-turn-key', baseUrl };
+    const run = pendingRun({ profile });
+    await waitForPrompt();
+    const sessionId = fakeClient.prompt.mock.calls[0][0].sessionId;
+    emit(sessionId, { type: 'turn/end', data: { reason: { kind: 'aborted' } } });
+    await run.promise;
+
+    expect(ensureSidecar).toHaveBeenCalledTimes(1);
+    expect(ensureSidecar).toHaveBeenCalledWith(expect.objectContaining({
+      provider: 'deepseek-official',
+      model: profile.model,
+      extraEnv: { DEEPSEEK_BASE_URL: expected, DEEPSEEK_API_KEY: profile.apiKey },
+    }));
+    expect(profile.baseUrl).toBe(baseUrl);
+    expect(harness.lastPromptText).not.toContain(profile.apiKey);
+    expect(JSON.stringify(run.sent)).not.toContain(profile.apiKey);
+    expect(getDshSessionBinding(sessionId)?.resume?.profile).not.toHaveProperty('apiKey');
+  });
+
+  it('keeps the official Messages endpoint for a turn using DSH-managed credentials', async () => {
+    const run = pendingRun({
+      profile: { provider: 'deepseek', model: 'deepseek-flash', baseUrl: 'https://api.deepseek.com/v1' },
+    });
+    await waitForPrompt();
+    const sessionId = fakeClient.prompt.mock.calls[0][0].sessionId;
+    emit(sessionId, { type: 'turn/end', data: { reason: { kind: 'aborted' } } });
+    await run.promise;
+    expect(ensureSidecar).toHaveBeenCalledWith(expect.objectContaining({
+      extraEnv: { DEEPSEEK_BASE_URL: 'https://api.deepseek.com/anthropic' },
+    }));
+  });
+
+  it('does not start a custom gateway with an inherited API key', async () => {
+    const run = pendingRun({
+      profile: { provider: 'deepseek', model: 'deepseek-flash', baseUrl: 'https://gateway.example/v1' },
+    });
+    expect(await run.promise).toBe('completed');
+    expect(run.sent.at(-1)).toMatchObject({ type: 'error', error: expect.stringContaining('API Key') });
+    expect(ensureSidecar).not.toHaveBeenCalled();
+  });
+
   it('falls back to legacy without an active SSH session instead of throwing', async () => {
     const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'trace_lab-dsh-nosession-'));
     tempDirs.push(dataRoot);
-    const { ensureSidecar } = await import('./dshSidecar');
-    (ensureSidecar as ReturnType<typeof vi.fn>).mockClear();
     const sent: any[] = [];
     const outcome = await runDshAgent({
       send: event => sent.push(event),
@@ -333,7 +443,11 @@ describe('runDshAgent (sdk channel)', () => {
 
   it('registers submitted job bindings from run_command tool results', async () => {
     const onJobsSubmitted = vi.fn();
-    const run = pendingRun({ onJobsSubmitted, conversationKey: 'job-bind-test' });
+    const baseUrl = 'https://gateway.example/tenant/v1';
+    const run = pendingRun({
+      onJobsSubmitted, conversationKey: 'job-bind-test',
+      profile: { provider: 'deepseek', model: 'deepseek-flash', baseUrl, apiKey: 'fake-binding-key' },
+    });
     await vi.waitFor(() => expect(fakeClient.onSessionEvent).toHaveBeenCalled());
     await waitForPrompt();
     const sessionId = fakeClient.prompt.mock.calls[0][0].sessionId;
@@ -344,5 +458,164 @@ describe('runDshAgent (sdk channel)', () => {
     emit(sessionId, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
     await run.promise;
     expect(run.sent).toContainEqual(expect.objectContaining({ type: 'done', content: '作业已提交并监控。' }));
+    const stored = fs.readFileSync(path.join(run.dataRoot, 'job-agent-bindings.json'), 'utf8');
+    expect(stored).not.toContain('fake-binding-key');
+    expect(JSON.parse(stored)[0].profile).toEqual({ provider: 'deepseek', model: 'deepseek-flash', baseUrl });
+  });
+
+  it('probes actual session state on turn 2 when cached status is still stale running after turn/end', async () => {
+    const first = pendingRun({ conversationKey: 'turn2-stale-running' });
+    const dataRoot = first.dataRoot;
+    await vi.waitFor(() => expect(fakeClient.onSessionEvent).toHaveBeenCalled());
+    await waitForPrompt();
+    const sessionId = fakeClient.prompt.mock.calls[0][0].sessionId;
+    emit(sessionId, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '第一轮完成' }] } } });
+    emit(sessionId, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+    await first.promise;
+
+    // 模拟 dsh-agent-loop 先发 turn/end 后发 session.status=idle 的竞态窗口：
+    // 缓存仍是 'running'，但 probeSession 实际返回 'idle'，第二次追问必须放行且发精简追问提示。
+    fakeClient.sessionStatusOf.mockReturnValue('running');
+    harness.probe = 'idle';
+    const second = pendingRun({ conversationKey: 'turn2-stale-running', dataRoot, userText: '继续查下目录大小' });
+    await vi.waitFor(() => expect(fakeClient.prompt).toHaveBeenCalledTimes(2));
+    expect(fakeClient.probeSession).toHaveBeenCalledWith(sessionId, 2_000);
+    expect(harness.lastPromptText).toContain('继续查下目录大小');
+    expect(harness.lastPromptText).not.toContain('QUESTION POLICY:');
+    emit(sessionId, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '第二轮完成' }] } } });
+    emit(sessionId, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+    await second.promise;
+    expect(second.sent).toContainEqual(expect.objectContaining({ type: 'done', content: '第二轮完成' }));
+    expect(second.sent.filter(e => e.type === 'error')).toEqual([]);
+  });
+
+  it('recovers automatically with a fresh session if a resumed turn-2 session agent was disposed', async () => {
+    const first = pendingRun({ conversationKey: 'turn2-disposed' });
+    const dataRoot = first.dataRoot;
+    await vi.waitFor(() => expect(fakeClient.onSessionEvent).toHaveBeenCalled());
+    await waitForPrompt();
+    const firstSessionId = fakeClient.prompt.mock.calls[0][0].sessionId;
+    emit(firstSessionId, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'ok' }] } } });
+    emit(firstSessionId, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+    await first.promise;
+
+    fakeClient.setWorkingDirectory.mockRejectedValueOnce(new Error(`session agent was disposed outside the server: ${firstSessionId}`));
+    const second = pendingRun({ conversationKey: 'turn2-disposed', dataRoot, userText: '第二次追问' });
+    await vi.waitFor(() => expect(fakeClient.prompt).toHaveBeenCalledTimes(2));
+    const secondSessionId = fakeClient.prompt.mock.calls[1][0].sessionId;
+    expect(secondSessionId).not.toBe(firstSessionId);
+    emit(secondSessionId, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已恢复执行' }] } } });
+    emit(secondSessionId, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+    await second.promise;
+    expect(second.sent).toContainEqual(expect.objectContaining({ type: 'done', content: '已恢复执行' }));
+  });
+
+  it('finishes immediately with a clear error and releases the lease if the sidecar exits mid-turn', async () => {
+    const run = pendingRun({ conversationKey: 'sidecar-exit-midturn' });
+    await waitForPrompt();
+    expect(harness.activeLeases).toBe(1);
+    const sessionId = fakeClient.prompt.mock.calls[0][0].sessionId;
+    emit(sessionId, { type: 'tool/call', data: { callId: 'c1', name: 'run_command', arguments: '{"command":"samtools quickcheck a.bam"}' } });
+    emitExit(1, null);
+    await run.promise;
+
+    expect(harness.activeLeases).toBe(0);
+    expect(harness.exitSubs.size).toBe(0);
+    expect(run.sent).toContainEqual(expect.objectContaining({
+      type: 'error',
+      outcome: 'unverified',
+      error: expect.stringContaining('中途退出'),
+    }));
+  });
+
+  it('prohibits sleep-polling after job submission in both Turn 1 and Turn 2 prompts', async () => {
+    const first = pendingRun({ conversationKey: 'no-sleep-rule', userText: '提交分析作业' });
+    await waitForPrompt();
+    expect(harness.lastPromptText).toContain('sleep');
+    const sessionId = fakeClient.prompt.mock.calls[0][0].sessionId;
+    emit(sessionId, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已提交' }] } } });
+    emit(sessionId, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+    await first.promise;
+
+    const second = pendingRun({ conversationKey: 'no-sleep-rule', dataRoot: first.dataRoot, userText: '提交下一步作业' });
+    await vi.waitFor(() => expect(fakeClient.prompt).toHaveBeenCalledTimes(2));
+    expect(harness.lastPromptText).toContain('sleep');
+    emit(sessionId, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已提交下一步' }] } } });
+    emit(sessionId, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+    await second.promise;
+  });
+
+  it('routes /compact through DSH 0.3.0 session/query verbatim and returns compaction summary on query completion', async () => {
+    const run = pendingRun({ conversationKey: 'slash-compact', userText: '  /compact  ' });
+    await vi.waitFor(() => expect(harness.calls).toContain('query'));
+    expect(harness.lastQueryOpts.text).toBe('/compact');
+    expect(fakeClient.prompt).not.toHaveBeenCalled();
+
+    const sessionId = harness.lastQueryOpts.sessionId;
+    emit(sessionId, {
+      type: 'compaction/summary',
+      data: {
+        summary: [{ type: 'text', text: '已保留核心作业状态与路径' }],
+        shadowedSeqs: [1, 2, 3],
+        shadowedTokenCount: 3200,
+        model: 'deepseek-flash',
+      },
+    });
+    emitQueryCompleted({
+      sessionId,
+      commandId: 'cmd-1',
+      finalResponse: 'Compacted 6 history items (~3200 tokens).',
+      finishReason: 'completed',
+    });
+    await run.promise;
+
+    expect(run.sent).toContainEqual(expect.objectContaining({
+      type: 'compacted',
+      count: 3,
+      summary: '已保留核心作业状态与路径',
+    }));
+    expect(run.sent).toContainEqual(expect.objectContaining({
+      type: 'done',
+      content: expect.stringContaining('已保留核心作业状态与路径'),
+    }));
+  });
+
+  it('forwards DSH 0.3.0 reasoningEffort, todoReminder, images, timeZone and streams subagent notifications', async () => {
+    const images = [{ type: 'image' as const, data: 'AAAA', mimeType: 'image/png' as const, name: 'qc.png' }];
+    const run = pendingRun({
+      conversationKey: 'dsh-030-features',
+      reasoningEffort: 'max',
+      todoReminder: true,
+      images,
+      timeZone: 'Asia/Shanghai',
+    });
+    await waitForPrompt();
+    expect(ensureSidecar).toHaveBeenCalledWith(expect.objectContaining({
+      reasoningEffort: 'max',
+      todoReminder: true,
+    }));
+    expect(harness.lastPromptOpts).toMatchObject({
+      images,
+      timeZone: 'Asia/Shanghai',
+    });
+
+    const sessionId = harness.lastPromptOpts.sessionId;
+    emitSubagentStarted({ parentSessionId: sessionId, childSessionId: 'child-12345678' });
+    emitSubagentFinished({
+      parentSessionId: sessionId,
+      childSessionId: 'child-12345678',
+      agentId: 'child-12345678',
+      provider: 'spawn',
+      status: 'ok',
+      stopReason: 'completed',
+      lastAssistantMessage: [{ type: 'text', text: '子任务核查通过' }],
+    });
+    emit(sessionId, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '主任务已汇总' }] } } });
+    emit(sessionId, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+    await run.promise;
+
+    expect(run.sent).toContainEqual(expect.objectContaining({ type: 'dsh_subagent', status: 'started', childSessionId: 'child-12345678' }));
+    expect(run.sent).toContainEqual(expect.objectContaining({ type: 'dsh_subagent', status: 'finished', outcome: 'ok', preview: '子任务核查通过' }));
+    expect(run.sent).toContainEqual(expect.objectContaining({ type: 'done', content: '主任务已汇总' }));
   });
 });

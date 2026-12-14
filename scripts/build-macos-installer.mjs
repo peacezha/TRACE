@@ -25,6 +25,8 @@ async function signAdHocWithoutDsh(configuration) {
       const binary = path.join(nativeDir, file);
       if (fs.existsSync(binary)) await execFileAsync('codesign', ['--sign', '-', '--force', binary]);
     }
+    const frameForwarding = path.join(dsh, 'node_modules', '@deepseek-ai', 'libreoffice-kit', 'frame-forwarding', 'prebuilds', `darwin-${arch}`, 'frame-forwarding.node');
+    if (fs.existsSync(frameForwarding)) await execFileAsync('codesign', ['--sign', '-', '--force', frameForwarding]);
     const options = configuration.optionsForFile?.(app) || {};
     const args = ['--sign', '-', '--force'];
     if (options.hardenedRuntime) args.push('--options', 'runtime');
@@ -44,10 +46,15 @@ if (!['arm64', 'x64'].includes(arch)) throw new Error('Unsupported Mac architect
 if (!fs.existsSync(path.join(root, 'vendor/node-runtime/node'))) throw new Error('Run npm run prepare:platform first');
 const files = pkg.build.files.filter(file => !file.includes('node-pty/prebuilds/darwin-'));
 files.push('!vendor/node-runtime/node.exe', '!vendor/**/*.exe', '!vendor/**/*.dll',
+  '!vendor/python-runtime/**/*', '!vendor/r-runtime/**/*',
   '!vendor/dsh/node_modules/node-pty/build/**/*', '!vendor/dsh/node_modules/node-pty/third_party/**/*',
   '!vendor/dsh/node_modules/node-pty/prebuilds/win32-*/**/*',
   '!vendor/dsh/node_modules/node-pty/prebuilds/linux-*/**/*',
   `!vendor/dsh/node_modules/node-pty/prebuilds/darwin-${arch === 'arm64' ? 'x64' : 'arm64'}/**/*`,
+  '!vendor/dsh/node_modules/@deepseek-ai/dsh-cua-windows/**/*',
+  '!vendor/dsh/node_modules/sherpa-onnx-win-x64/**/*',
+  '!vendor/dsh/node_modules/@deepseek-ai/libreoffice-kit/frame-forwarding/prebuilds/win32-*/**/*',
+  `!vendor/dsh/node_modules/@deepseek-ai/libreoffice-kit/frame-forwarding/prebuilds/darwin-${arch === 'arm64' ? 'x64' : 'arm64'}/**/*`,
   '!vendor/dsh/node_modules/**/*win32*/**/*');
 const signed = Boolean(process.env.CSC_LINK);
 const productName = pkg.build?.productName || pkg.productName || 'TRACE';

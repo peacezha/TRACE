@@ -58,7 +58,8 @@ function anthropicApiKeyAuth() {
         },
     };
 }
-export function anthropicProvider() {
+/** The Anthropic provider; `settings` apply to every request, e.g. `{ claudeCodeToolNames: false }`. */
+export function anthropicProvider(settings) {
     return createProvider({
         id: "anthropic",
         name: "Anthropic",
@@ -72,7 +73,7 @@ export function anthropicProvider() {
             }),
         },
         models: Object.values(ANTHROPIC_MODELS),
-        api: anthropicMessagesApi(),
+        api: anthropicMessagesApi(settings),
     });
 }
 //# sourceMappingURL=anthropic.js.map

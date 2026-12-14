@@ -3,6 +3,7 @@ import RemoteFilePane from '../features/file-transfer/RemoteFilePane';
 import FilePreview from '../features/file-transfer/FilePreview';
 import type { PaneState } from '../features/file-transfer/controller';
 import type { FileEntry, PickPathKind } from '../../shared/fileTransfer';
+import { safeConfirm } from '../services/safeConfirm';
 
 /** Browser file management has only a remote endpoint; never a server-local pane. */
 export default function PublicClusterFiles({ sessionId, home, initialPath, onClose, pick }: {
@@ -37,7 +38,7 @@ export default function PublicClusterFiles({ sessionId, home, initialPath, onClo
                   const destination = pane.path.replace(/\/$/, '') + '/' + file.name;
                   let replace = false;
                   if (pane.entries.some(entry => entry.name === file.name)) {
-                    replace = window.confirm(`集群已存在 ${file.name}。是否替换该文件？`);
+                    replace = safeConfirm(`集群已存在 ${file.name}。是否替换该文件？`);
                     if (!replace) continue;
                   }
                   const response = await fetch(`/api/public/upload?path=${encodeURIComponent(destination)}&replace=${replace ? '1' : '0'}`, {

@@ -30,6 +30,7 @@
     "release-*",
     "tmp",
     "node_modules",
+    "vendor",
     "tmp_skills_repo",
     "**/*.test.ts",
     "**/*.test.tsx",

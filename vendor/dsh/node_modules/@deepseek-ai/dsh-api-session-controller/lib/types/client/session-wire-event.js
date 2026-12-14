@@ -1,5 +1,5 @@
 /** Event-local acceptance for raw Session journal responses; payloads remain owner-defined JSON. */
-import { validateSessionEventData, validateSurfaceMetadata } from '@deepseek-ai/dsh-session/surface';
+import { validateSessionEventData, validateSurfaceMetadata } from '@deepseek-ai/dsh-session/types';
 /**
  * Reject non-current event envelopes without stripping or normalizing wire fields.
  * Range membership and source existence require the durable log and remain Host-owned.

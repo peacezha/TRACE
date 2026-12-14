@@ -1,0 +1,1 @@
+{"version":3,"file":"TabBody.js","sourceRoot":"","sources":["../../../../src/client/components/TabBody.tsx"],"names":[],"mappings":"AAAA;;;;;GAKG;AACH,OAAO,EAAE,IAAI,EAAE,MAAM,OAAO,CAAA;AAK5B,kFAAkF;AAClF,MAAM,CAAC,MAAM,OAAO,GAAG,IAAI,CAAC,SAAS,OAAO,CAAC,EAAE,GAAG,EAAE,SAAS,EAG5D;IACC,OAAO,SAAS,CAAC,GAAG,CAAC,CAAA;AACvB,CAAC,CAAC,CAAA"}

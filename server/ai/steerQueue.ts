@@ -17,14 +17,9 @@ export class SteerQueue {
     if (!requestId || !trimmed) return 0;
     const queue = this.queues.get(requestId) ?? [];
     if (queue.length >= MAX_QUEUED_PER_REQUEST) return 0;
+    if (!this.queues.has(requestId) && this.queues.size >= MAX_TRACKED_REQUESTS) return 0;
     queue.push(trimmed);
-    if (!this.queues.has(requestId)) {
-      this.queues.set(requestId, queue);
-      // 最简单的容量兜底：超量时丢弃最旧的请求队列（终态清理由 drain/clear 负责）。
-      if (this.queues.size > MAX_TRACKED_REQUESTS) {
-        this.queues.delete(this.queues.keys().next().value!);
-      }
-    }
+    this.queues.set(requestId, queue);
     return queue.length;
   }
 

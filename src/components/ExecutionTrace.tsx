@@ -50,9 +50,9 @@ export const ExecutionTrace = React.memo(function ExecutionTrace({ items, sessio
   const [open, setOpen] = useState(false);
   useEffect(() => setOpen(expandDetails), [expandDetails]);
   const commandCount = items.filter(item => /^\[(?:AI 执行命令|AI command)\]/.test(item.message.content)).length;
-  const planCount = items.filter(item => /^\[(?:Agent step|Agent 计划|计划进度)/.test(item.message.content)).length;
-  const toolCalls = items.filter(item => /^\[(?:🔧|Tool call)/.test(item.message.content)).length;
-  const toolCount = toolCalls || items.filter(item => /^\[(?:📋|📄|技能搜索|搜索技能|技能结果|工具|已保存技能)/.test(item.message.content)).length;
+  const planCount = items.filter(item => /^\[(?:Agent step|Agent 计划|计划进度|🎯)/.test(item.message.content)).length;
+  const toolCalls = items.filter(item => /^\[(?:🔧|⚙️|🤖|Tool call)/.test(item.message.content)).length;
+  const toolCount = toolCalls || items.filter(item => /^\[(?:📋|📄|🗜️|技能搜索|搜索技能|技能结果|工具|已保存技能)/.test(item.message.content)).length;
   const details = [
     planCount > 0 ? `${planCount} 个步骤` : '',
     commandCount > 0 ? `${commandCount} 条命令` : '',

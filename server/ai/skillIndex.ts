@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import matter from 'gray-matter';
 import type { SkillIndex, SkillMetadata } from './types';
-import { expandBioQuery, tokenizeRaw } from './bioQueryExpander';
+import { expandBioQuery, tokenizeRaw, type ExpandedBioQuery } from './bioQueryExpander';
 
 export interface SkillIndexOptions {
   skillsDir: string;
@@ -326,16 +326,23 @@ export function isPrimarySkillEntry(skill: SkillMetadata): boolean {
 }
 
 export function scoreSkill(skill: SkillMetadata, query: string): number {
-  const expanded = expandBioQuery(query);
-  if (expanded.primaryTerms.length === 0 && expanded.expandedTerms.length === 0) return 0;
+  return scoreExpandedSkill(skill, query.trim().toLowerCase(), expandBioQuery(query));
+}
 
+function scoreExpandedSkill(skill: SkillMetadata, query: string, expanded: ExpandedBioQuery): number {
   const filename = skill.filename.toLowerCase();
   const name = skill.name.toLowerCase();
+  const exactPath = query === filename || query === `${skill.source}:${filename}`;
+  const exactName = query === name || filename.endsWith('/' + query);
+  if (!exactPath && !exactName && expanded.primaryTerms.length === 0 && expanded.expandedTerms.length === 0) return 0;
   const desc = skill.description.toLowerCase();
   const tags = skill.tags.join(' ').toLowerCase();
   const content = `${skill.trigger || ''}\n${skill.excerpt}`.toLowerCase();
 
   let score = 0;
+  if (exactPath) score += 100;
+  else if (exactName) score += 40;
+  if (skill.tags.some(tag => expanded.primaryTerms.includes(tag.toLowerCase()))) score += 12;
   for (const term of expanded.primaryTerms) {
     if (filename.includes(term)) score += 8;
     if (name.includes(term)) score += 7;
@@ -391,12 +398,48 @@ export function searchSkillIndex(
   options?: { excludeFilenames?: string[] },
 ): SkillMetadata[] {
   const excluded = options?.excludeFilenames?.length ? new Set(options.excludeFilenames) : null;
+  const text = query.trim().toLowerCase();
+  if (!text || limit <= 0) return [];
+  // Tokenization and bilingual expansion depend on the query, not on each of the ~2,000 entries.
+  const expanded = expandBioQuery(query);
   return index.skills
     .filter(skill => !excluded || !excluded.has(skill.filename))
-    .map(skill => ({ ...skill, score: scoreSkill(skill, query) }))
+    .map(skill => ({ ...skill, score: scoreExpandedSkill(skill, text, expanded) }))
     .filter(skill => (skill.score || 0) > 0)
     .sort((a, b) => (b.score || 0) - (a.score || 0) || a.filename.localeCompare(b.filename))
     .slice(0, limit);
+}
+
+// Keep selection identity, order and the per-turn reading limit identical in the
+// native runner and both routing paths. Ordinary text quoting a skill stays intact.
+export function parseSkillRequest(query: string) {
+  const selected = new Map<string, { source: string; filename: string }>();
+  const referenceLine = /^参考技能「(system|user|imported|cluster|lsf|donau):([^」\r\n]{1,1000})」[ \t]*\r?$/gm;
+  const text = query.replace(referenceLine, (_, source, filename) => {
+    if (selected.size < 3) selected.set(`${source}:${filename}`, { source, filename });
+    return '';
+  }).trim();
+  return { text, references: [...selected.values()] };
+}
+
+export function resolveTaskSkills(index: SkillIndex | undefined, query: string, hints: string[], limit: number) {
+  const { text, references } = parseSkillRequest(query);
+  const candidates: SkillMetadata[] = [];
+  const missing: string[] = [];
+  for (const { source, filename } of references) {
+    const selected = index?.skills.find(skill => skill.source === source && skill.filename === filename);
+    if (selected) candidates.push(selected);
+    else missing.push(`${source}:${filename}`);
+  }
+
+  if (!references.length && index) {
+    // Historical context is a fallback for follow-ups, not a competing search query.
+    const followUp = /^(?:请|帮我|麻烦)?(?:继续|继续执行|接着做|下一步|按计划执行|分析数据|处理数据|继续分析|continue|next step|go ahead)[!！。.?？\s]*$/i.test(text);
+    const search = followUp && hints.some(Boolean) ? hints.join(' ') : text;
+    const matches = searchSkillIndex(index, search, limit, { excludeFilenames: ['trace-master-router'] });
+    candidates.push(...matches.filter(skill => (skill.score ?? 0) >= 8));
+  }
+  return { text, candidates, missing, explicit: references.length > 0 };
 }
 
 export function readSkillPage(index: SkillIndex, source: string, filename: string, offset = 0) {

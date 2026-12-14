@@ -17,7 +17,7 @@ import { APP_ROOT, DATA_ROOT, dataPath, ensureDir } from '../paths';
 import { terminateProcessTree } from '../processTree';
 import { repairInvalidDeepSeekBaseUrlSetting } from './dshConfigSafety';
 import { writeFileAtomic0600 } from './fileUtils';
-import { DshSdkClient } from './dshSdkClient';
+import { DshSdkClient, type DshReasoningEffort } from './dshSdkClient';
 
 export type SidecarStatus = 'stopped' | 'provisioning' | 'starting' | 'ready' | 'restarting' | 'failed';
 
@@ -44,6 +44,10 @@ export interface EnsureSidecarOptions {
   provider?: string;
   /** initialize 的模型（缺省 deepseek-flash）。变更触发 sidecar 重启。 */
   model?: string;
+  /** 0.3.0-rc.1 推理深度档位（off / low / high / max）；省略沿用适配器默认。 */
+  reasoningEffort?: DshReasoningEffort;
+  /** 0.3.0-rc.1 待办清单未更新提醒开关（映射到 tool-todo.reminder.enabled）。 */
+  todoReminder?: boolean;
 }
 
 // 显式 undefined 的判别联合：项目 tsconfig 未开 strict，属性在两个分支都直接可访问，
@@ -68,21 +72,57 @@ let intentionalStop = false;
 let inFlight: Promise<EnsureSidecarResult> | undefined;
 let lastOptions: EnsureSidecarOptions | undefined;
 let activeOptionsFingerprint: string | undefined;
+let activeNormalizedConfig: {
+  provider: string;
+  model: string;
+  reasoningEffort: string;
+  todoReminder: boolean;
+  extraEnvKey: string;
+  traceBaseUrl: string;
+  pluginSourceDir: string;
+  skillDirsKey: string;
+} | undefined;
+let activeSidecarLeases = 0;
 let ensureQueue: Promise<void> = Promise.resolve();
+
+/** 供 dshAgentRunner / dshJobResumer 在整轮执行期间持有租约，防止并发请求触发 sidecar 重启误杀在途会话。 */
+export function acquireSidecarLease(): () => void {
+  activeSidecarLeases += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeSidecarLeases = Math.max(0, activeSidecarLeases - 1);
+  };
+}
+
+export function getActiveSidecarLeaseCount(): number {
+  return activeSidecarLeases;
+}
+
+function defaultTraceBaseUrl(): string {
+  return `http://127.0.0.1:${Number(process.env.PORT || 3017)}`;
+}
 
 /**
  * 定位随应用分发的内嵌 dsh（vendor/dsh/lib/bin.js，整树 vendor、不经过 npm/打包器
  * 依赖收集——electron-builder 的生产依赖裁剪会丢掉 dsh 嵌套树里的三方包，实测踩坑）。
- * dev 下在 APP_ROOT/vendor；打包后经 asarUnpack 落在 app.asar.unpacked/vendor。
+ * dev 下在 APP_ROOT/vendor；打包后由 windows-package-config.mjs 放进 resources/trace-dsh
+ * （兼容旧版 trace_lab-dsh 以及 asarUnpack/vendor/dsh）。
  * node_modules/@deepseek-ai 路径仅作历史兼容兜底。
  */
-function resolveBundledDshBin(): string | undefined {
+export function resolveBundledDshBinForRoot(
+  appRoot: string,
+  existsSync: (p: string) => boolean = fs.existsSync,
+): string | undefined {
   const candidates: string[] = [];
-  if (path.basename(APP_ROOT) === 'app.asar') {
-    candidates.push(path.join(path.dirname(APP_ROOT), 'trace_lab-dsh', 'lib', 'bin.js'));
+  if (path.basename(appRoot) === 'app.asar') {
+    const resourcesDir = path.dirname(appRoot);
+    candidates.push(path.join(resourcesDir, 'trace-dsh', 'lib', 'bin.js'));
+    candidates.push(path.join(resourcesDir, 'trace_lab-dsh', 'lib', 'bin.js'));
   }
   for (const rel of [path.join('vendor', 'dsh', 'lib', 'bin.js'), path.join('node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')]) {
-    const asarPath = path.join(APP_ROOT, rel);
+    const asarPath = path.join(appRoot, rel);
     candidates.push(asarPath.replace(
       `${path.sep}app.asar${path.sep}`,
       `${path.sep}app.asar.unpacked${path.sep}`,
@@ -91,10 +131,14 @@ function resolveBundledDshBin(): string | undefined {
   }
   for (const candidate of candidates) {
     try {
-      if (fs.existsSync(candidate)) return candidate;
+      if (existsSync(candidate)) return candidate;
     } catch { /* ignore */ }
   }
   return undefined;
+}
+
+function resolveBundledDshBin(): string | undefined {
+  return resolveBundledDshBinForRoot(APP_ROOT);
 }
 
 /** 随包分发的 node 运行时（vendor/node-runtime/node.exe，0.2.1 起要求 Node≥24.2）。 */
@@ -129,6 +173,24 @@ function dshNodeEnv(): Record<string, string> {
   return process.env.TRACE_NODE_EXECUTABLE ? { ELECTRON_RUN_AS_NODE: '1' } : {};
 }
 
+// TRACE authenticates its renderer separately. DSH tools use the scoped bridge
+// credential and have no use for the server's desktop or storage secrets.
+const serverSecrets = new Set([
+  'TRACE_DESKTOP_TOKEN', 'TRACE_ENCRYPTION_KEY', 'TRACE_WEB_PASSWORD',
+  'TRACE_PUBLIC_WORKER_TOKEN', 'SESSION_SECRET',
+]);
+
+export function dshLaunchEnv(extra?: NodeJS.ProcessEnv, inherited: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env = { ...inherited, ...dshNodeEnv() };
+  for (const [key, value] of Object.entries(extra || {})) {
+    if (value) env[key] = value;
+  }
+  for (const key of Object.keys(env)) {
+    if (serverSecrets.has(key.toUpperCase())) delete env[key];
+  }
+  return env;
+}
+
 /**
  * dsh 启动命令：1. DSH_BIN 显式覆盖（完整命令行，shell 执行）；
  * 2. 内嵌 bin.js（node 直跑 argv，无 shell）；3. 全局安装兜底 npx。
@@ -148,24 +210,98 @@ export function getSidecarStatus(): SidecarStatusInfo {
   return { status, baseUrl: status === 'ready' ? SDK_CHANNEL_SENTINEL : undefined, reason: failReason, restarts };
 }
 
+let cachedBundledDshVersion: string | undefined;
+
+/** 读取内嵌 @deepseek-ai/dsh 的版本号（如 0.3.0-rc.1），供前端能力展示与诊断。 */
+export function getBundledDshVersion(): string | undefined {
+  if (cachedBundledDshVersion) return cachedBundledDshVersion;
+  const bin = resolveBundledDshBin();
+  if (!bin) return undefined;
+  try {
+    const pkgPath = path.resolve(path.dirname(bin), '..', 'package.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    if (typeof pkg?.version === 'string' && pkg.version) {
+      cachedBundledDshVersion = pkg.version;
+      return cachedBundledDshVersion;
+    }
+  } catch { /* ignore */ }
+  return undefined;
+}
+
+export function getSidecarRuntimeInfo() {
+  return {
+    version: getBundledDshVersion() || 'unknown',
+    status,
+    restarts,
+    reason: failReason,
+    provider: activeNormalizedConfig?.provider,
+    model: activeNormalizedConfig?.model,
+    reasoningEffort: activeNormalizedConfig?.reasoningEffort || 'high',
+    todoReminder: activeNormalizedConfig?.todoReminder ?? false,
+    activeTurns: activeSidecarLeases,
+    features: [
+      'slash_commands',       // /compact, /goal via session/query
+      'multimodal_images',    // inline SdkEncodedImageBlock
+      'reasoning_effort',     // off | low | high | max
+      'todo_reminder',        // tool-todo reminder toggle
+      'office_document_tools',// /office skill & document_* tools
+      'apply_patch',          // structured patch editing
+      'subagent_events',      // live subagent started/finished
+      'compaction_summary',   // compaction summary preview
+      'cordis_inspect',       // runtime self-inspection
+    ],
+  };
+}
+
 /** 就绪后的 stdio 协议客户端；sidecar 未就绪/已停止时为 undefined。 */
 export function getSidecarClient(): DshSdkClient | undefined {
   return status === 'ready' ? sdkClient : undefined;
 }
 
-function optionsFingerprint(opts: EnsureSidecarOptions): string {
-  const normalized = {
+function normalizeOptionsForFingerprint(opts: EnsureSidecarOptions) {
+  return {
     pluginSourceDir: path.resolve(opts.pluginSourceDir),
     skillDirs: [...opts.skillDirs].map(item => path.resolve(item)).sort(),
     wheatomicsScript: opts.wheatomicsScript || '',
     githubMirrorScript: opts.githubMirrorScript || '',
-    traceBaseUrl: opts.traceBaseUrl || '',
-    // provider/model 是 initialize 级配置，协议不支持运行中改路由：变更必须重启。
+    // 与 provision() 保持完全一致的默认地址，防止省略 traceBaseUrl 的后台唤醒与前台请求指纹不一致而误杀 sidecar。
+    traceBaseUrl: opts.traceBaseUrl || defaultTraceBaseUrl(),
+    // provider/model/reasoningEffort 是 initialize 级配置，协议不支持运行中改路由：变更必须重启。
     provider: opts.provider || 'deepseek-official',
     model: opts.model || 'deepseek-flash',
-    extraEnv: Object.entries(opts.extraEnv || {}).sort(([a], [b]) => a.localeCompare(b)),
+    reasoningEffort: opts.reasoningEffort || '',
+    todoReminder: opts.todoReminder === true,
+    extraEnv: Object.entries(opts.extraEnv || {})
+      .filter(([, value]) => Boolean(value))
+      .sort(([a], [b]) => a.localeCompare(b)),
   };
-  return createHash('sha256').update(JSON.stringify(normalized)).digest('hex');
+}
+
+export function computeSidecarOptionsFingerprint(opts: EnsureSidecarOptions): string {
+  return createHash('sha256').update(JSON.stringify(normalizeOptionsForFingerprint(opts))).digest('hex');
+}
+
+function optionsFingerprint(opts: EnsureSidecarOptions): string {
+  return computeSidecarOptionsFingerprint(opts);
+}
+
+function describeConfigDiff(
+  prev: typeof activeNormalizedConfig,
+  next: ReturnType<typeof normalizeOptionsForFingerprint>,
+): string[] {
+  if (!prev) return ['initial'];
+  const nextExtraKey = createHash('sha256').update(JSON.stringify(next.extraEnv)).digest('hex');
+  const nextSkillKey = next.skillDirs.join('\0');
+  const diffs: string[] = [];
+  if (prev.provider !== next.provider) diffs.push(`provider(${prev.provider}->${next.provider})`);
+  if (prev.model !== next.model) diffs.push(`model(${prev.model}->${next.model})`);
+  if (prev.reasoningEffort !== next.reasoningEffort) diffs.push(`reasoningEffort(${prev.reasoningEffort || 'default'}->${next.reasoningEffort || 'default'})`);
+  if (prev.todoReminder !== next.todoReminder) diffs.push(`todoReminder(${prev.todoReminder}->${next.todoReminder})`);
+  if (prev.extraEnvKey !== nextExtraKey) diffs.push('extraEnv');
+  if (prev.traceBaseUrl !== next.traceBaseUrl) diffs.push(`traceBaseUrl(${prev.traceBaseUrl}->${next.traceBaseUrl})`);
+  if (prev.pluginSourceDir !== next.pluginSourceDir) diffs.push('pluginSourceDir');
+  if (prev.skillDirsKey !== nextSkillKey) diffs.push('skillDirs');
+  return diffs.length > 0 ? diffs : ['other'];
 }
 
 async function waitForStoppedProcess(proc: ChildProcess | undefined): Promise<void> {
@@ -177,21 +313,52 @@ async function waitForStoppedProcess(proc: ChildProcess | undefined): Promise<vo
 }
 
 async function ensureConfiguredSidecar(opts: EnsureSidecarOptions): Promise<EnsureSidecarResult> {
-  const fingerprint = optionsFingerprint(opts);
+  const normalized = normalizeOptionsForFingerprint(opts);
+  const fingerprint = createHash('sha256').update(JSON.stringify(normalized)).digest('hex');
+  const normalizedSummary = {
+    provider: normalized.provider,
+    model: normalized.model,
+    reasoningEffort: normalized.reasoningEffort,
+    todoReminder: normalized.todoReminder,
+    extraEnvKey: createHash('sha256').update(JSON.stringify(normalized.extraEnv)).digest('hex'),
+    traceBaseUrl: normalized.traceBaseUrl,
+    pluginSourceDir: normalized.pluginSourceDir,
+    skillDirsKey: normalized.skillDirs.join('\0'),
+  };
   if (status === 'failed') {
     // 上一次请求耗尽崩溃重试后，后续独立请求允许做一次全新冷启动，
     // 避免 sidecar 在整个桌面生命周期内永久熔断。
     stopSidecar();
   }
   if (status === 'ready' && activeOptionsFingerprint && activeOptionsFingerprint !== fingerprint) {
-    console.log('[dsh-sidecar] provider configuration changed; restarting sidecar');
+    const diffs = describeConfigDiff(activeNormalizedConfig, normalized);
+    if (activeSidecarLeases > 0) {
+      // 严禁在仍有 DSH 回合执行时重启 sidecar（会导致在途工具调用被 disposed 强杀）。
+      const routeMatches = Boolean(
+        activeNormalizedConfig
+        && activeNormalizedConfig.provider === normalizedSummary.provider
+        && activeNormalizedConfig.model === normalizedSummary.model
+        && activeNormalizedConfig.reasoningEffort === normalizedSummary.reasoningEffort
+        && activeNormalizedConfig.extraEnvKey === normalizedSummary.extraEnvKey,
+      );
+      if (routeMatches) {
+        console.warn('[dsh-sidecar] ignoring non-routing config diff [%s] while %d turn(s) active', diffs.join(', '), activeSidecarLeases);
+        return { ok: true, baseUrl: SDK_CHANNEL_SENTINEL };
+      }
+      console.warn('[dsh-sidecar] refusing restart for [%s] while %d DSH turn(s) are active', diffs.join(', '), activeSidecarLeases);
+      return { ok: false, reason: `sidecar_busy_different_config: ${diffs.join(', ')}` };
+    }
+    console.log('[dsh-sidecar] provider configuration changed [%s]; restarting sidecar', diffs.join(', '));
     const previous = sdkClient?.process;
     stopSidecar();
     await waitForStoppedProcess(previous);
   }
   lastOptions = opts;
   const result = await ensureLoop(opts);
-  if (result.ok) activeOptionsFingerprint = fingerprint;
+  if (result.ok) {
+    activeOptionsFingerprint = fingerprint;
+    activeNormalizedConfig = normalizedSummary;
+  }
   return result;
 }
 
@@ -229,6 +396,7 @@ export function stopSidecar(): void {
   restarts = 0;
   failReason = undefined;
   activeOptionsFingerprint = undefined;
+  activeNormalizedConfig = undefined;
   status = 'stopped';
   const client = sdkClient;
   sdkClient = undefined;
@@ -281,11 +449,14 @@ function quoteArg(value: string): string {
 }
 
 /** .asar 内路径对 dsh/pnpm 不可读，先递归拷到 DATA_ROOT/dsh-assets 下再使用；其余路径原样返回。 */
-function materializeAsset(sourceDir: string, destDir: string): string {
-  if (!sourceDir.includes('.asar')) return sourceDir;
+function materializeAsset(sourceDir: string, destDir: string): string | undefined {
+  if (!sourceDir.includes('.asar')) {
+    return fs.existsSync(sourceDir) ? sourceDir : undefined;
+  }
   // 经 Electron asar 补丁 readdir 在部分路径形态下会抛 ENOENT（实测踩中）；
   // 凡是需要外部进程读取的资产一律 asarUnpack，这里映射到 app.asar.unpacked 的真实路径。
   const realSource = toUnpackedPath(sourceDir);
+  if (!fs.existsSync(realSource)) return undefined;
   fs.rmSync(destDir, { recursive: true, force: true });
   ensureDir(path.dirname(destDir));
   // bioSkills 体量大且不在 customSkillDirs 挂载列表（两层嵌套 dsh 发现不了），跳过以省启动拷贝
@@ -343,7 +514,7 @@ function isPluginInstalledAt(linkPath: string, targetDir: string): boolean {
 
 function runShell(command: string, timeoutMs = 120_000): Promise<{ ok: true; error?: undefined } | { ok: false; error: string }> {
   return new Promise(resolve => {
-    exec(command, { cwd: DATA_ROOT, windowsHide: true, timeout: timeoutMs, env: { ...process.env, ...dshNodeEnv() } }, (error, _stdout, stderr) => {
+    exec(command, { cwd: DATA_ROOT, windowsHide: true, timeout: timeoutMs, env: dshLaunchEnv() }, (error, _stdout, stderr) => {
       if (error) {
         const detail = String(stderr || '').trim();
         resolve({ ok: false, error: `${error.message}${detail ? `\n${detail.slice(0, 2000)}` : ''}` });
@@ -363,13 +534,40 @@ function resolveScript(opts: EnsureSidecarOptions, explicit: string | undefined,
   return undefined;
 }
 
+const DEFAULT_DSH_PLUGIN_NAME = 'trace-dsh-plugin';
+const LEGACY_DSH_PLUGIN_NAMES = ['hpclaw-dsh-plugin', 'trace_lab-dsh-plugin', 'trace-dsh-plugin'];
+
+function readPluginPackageName(pluginDir: string): string {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(pluginDir, 'package.json'), 'utf8'));
+    if (typeof raw?.name === 'string' && raw.name.trim()) return raw.name.trim();
+  } catch { /* fall back to canonical package name */ }
+  return DEFAULT_DSH_PLUGIN_NAME;
+}
+
+function unlinkJunctionOrFile(targetPath: string): void {
+  // junction 绝不能用 rmSync(recursive):Windows 下会穿透 junction 删除目标目录
+  // 内容（本机实测 vendor/dsh-plugin 被清空过）。junction/符号链接用 unlink 或
+  // rmdir 只摘链接本身。
+  try {
+    const st = fs.lstatSync(targetPath);
+    if (st.isSymbolicLink()) fs.unlinkSync(targetPath);
+    else if (st.isDirectory()) fs.rmdirSync(targetPath);
+    else fs.unlinkSync(targetPath);
+  } catch { /* 不存在或非空真实目录则忽略 */ }
+}
+
 /**
  * 直接建立 profile 的插件 link（package.json 依赖条目 + node_modules junction），
  * 不经 `dsh plugin add`（其本质转发 pnpm，打包环境下调用不可靠——实测首请求因此
  * plugin_install_failed 回退）。junction 创建失败时调用方才回退到 plugin add。
  */
-function ensurePluginLink(profileDir: string, targetDir: string): { ok: true; error?: undefined } | { ok: false; error: string } {
+export function ensurePluginLink(
+  profileDir: string,
+  targetDir: string,
+): { ok: true; pluginName: string; error?: undefined } | { ok: false; pluginName?: undefined; error: string } {
   try {
+    const pluginName = readPluginPackageName(targetDir);
     const pkgFile = path.join(profileDir, 'package.json');
     // 最小骨架必须自带 sdk profile 的 bundles 声明——模板物化失败时（断网等）
     // profile 仍能按 dsh-base + dsh-sdk-app 组合启动，而不是空树空转。
@@ -388,26 +586,30 @@ function ensurePluginLink(profileDir: string, targetDir: string): { ok: true; er
     }
     const deps = ((pkg as { dependencies?: Record<string, string> }).dependencies ||= {});
     const linkSpec = `link:${targetDir}`;
-    if (deps['trace_lab-dsh-plugin'] !== linkSpec || deps['hpclaw-dsh-plugin']) {
-      delete deps['hpclaw-dsh-plugin'];
-      deps['trace_lab-dsh-plugin'] = linkSpec;
+    let pkgChanged = deps[pluginName] !== linkSpec;
+    for (const legacyName of LEGACY_DSH_PLUGIN_NAMES) {
+      if (legacyName !== pluginName && Object.prototype.hasOwnProperty.call(deps, legacyName)) {
+        delete deps[legacyName];
+        pkgChanged = true;
+      }
+    }
+    if (pkgChanged) {
+      deps[pluginName] = linkSpec;
       writeFileAtomic0600(pkgFile, JSON.stringify(pkg, null, 2));
     }
-    const linkPath = path.join(profileDir, 'node_modules', 'trace_lab-dsh-plugin');
+    // 清理旧名遗留 junction，避免同一插件以不同包名被重复加载或指向旧工作区。
+    for (const legacyName of LEGACY_DSH_PLUGIN_NAMES) {
+      if (legacyName !== pluginName) {
+        unlinkJunctionOrFile(path.join(profileDir, 'node_modules', legacyName));
+      }
+    }
+    const linkPath = path.join(profileDir, 'node_modules', pluginName);
     if (!isPluginInstalledAt(linkPath, targetDir)) {
       ensureDir(path.dirname(linkPath));
-      // junction 绝不能用 rmSync(recursive):Windows 下会穿透 junction 删除目标目录
-      // 内容（本机实测 vendor/dsh-plugin 被清空过）。junction/符号链接用 unlink 或
-      // rmdir 只摘链接本身。
-      try {
-        const st = fs.lstatSync(linkPath);
-        if (st.isSymbolicLink()) fs.unlinkSync(linkPath);
-        else if (st.isDirectory()) fs.rmdirSync(linkPath);
-        else fs.unlinkSync(linkPath);
-      } catch { /* 不存在则忽略 */ }
+      unlinkJunctionOrFile(linkPath);
       fs.symlinkSync(targetDir, linkPath, 'junction');
     }
-    return { ok: true };
+    return { ok: true, pluginName };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
@@ -448,13 +650,20 @@ async function provision(opts: EnsureSidecarOptions): Promise<{ ok: true; reason
   await materializeSdkProfile(profileDir);
 
   // a. 插件目录（.asar → 拷出）
-  if (!fs.existsSync(opts.pluginSourceDir)) {
+  const unpackedPluginSource = toUnpackedPath(opts.pluginSourceDir);
+  if (!fs.existsSync(unpackedPluginSource) && !fs.existsSync(opts.pluginSourceDir)) {
     return { ok: false, reason: `plugin_install_failed: source dir not found: ${opts.pluginSourceDir}` };
   }
   const pluginTarget = materializeAsset(opts.pluginSourceDir, dataPath('dsh-assets', 'dsh-plugin'));
+  if (!pluginTarget) {
+    return { ok: false, reason: `plugin_install_failed: unable to materialize plugin from ${opts.pluginSourceDir}` };
+  }
+  let pluginName = readPluginPackageName(pluginTarget);
   {
     const linked = ensurePluginLink(profileDir, pluginTarget);
-    if (!linked.ok) {
+    if (linked.ok) {
+      pluginName = linked.pluginName;
+    } else {
       console.warn('[dsh-sidecar] 直接建立插件 link 失败（%s），回退 dsh plugin add', linked.error);
       const spec = dshSpawnSpec();
       const pluginAdd = spec.shell
@@ -466,9 +675,22 @@ async function provision(opts: EnsureSidecarOptions): Promise<{ ok: true; reason
   }
 
   // b. cordis.patch.yml 合并 insert/override 条目
-  const materializedSkillDirs = opts.skillDirs.map(dir =>
-    materializeAsset(dir, dataPath('dsh-assets', 'skills', path.basename(dir))));
-  const resolvedBaseUrl = opts.traceBaseUrl || `http://127.0.0.1:${Number(process.env.PORT || 3017)}`;
+  const materializedSkillDirs: string[] = [];
+  const seenSkillDirs = new Set<string>();
+  const usedBasenames = new Map<string, number>();
+  for (const dir of opts.skillDirs) {
+    const base = path.basename(dir) || 'skills';
+    const count = usedBasenames.get(base) || 0;
+    usedBasenames.set(base, count + 1);
+    const destName = count === 0 ? base : `${base}-${count}`;
+    const materialized = materializeAsset(dir, dataPath('dsh-assets', 'skills', destName));
+    if (!materialized) continue;
+    const key = process.platform === 'win32' ? path.resolve(materialized).toLowerCase() : path.resolve(materialized);
+    if (seenSkillDirs.has(key)) continue;
+    seenSkillDirs.add(key);
+    materializedSkillDirs.push(materialized);
+  }
+  const resolvedBaseUrl = opts.traceBaseUrl || defaultTraceBaseUrl();
   const pluginConfig: Record<string, unknown> = {
     pythonBin: 'python',
     traceBaseUrl: resolvedBaseUrl,
@@ -482,14 +704,27 @@ async function provision(opts: EnsureSidecarOptions): Promise<{ ok: true; reason
   if (wheatomicsScript) pluginConfig.wheatomicsScript = wheatomicsScript;
   if (githubMirrorScript) pluginConfig.githubMirrorScript = githubMirrorScript;
 
+  // DSH 0.3.0-rc.1 的 dsh-sdk-app 已内置 tool-ask-user；升级老用户时主动移除旧补丁里的重复行，
+  // 否则 Cordis loader 会报 duplicate loader entry id。
+  const patchOverrides: PatchInsertEntry[] = [
+    { id: 'skill-filesystem', config: { customSkillDirs: materializedSkillDirs } },
+    {
+      id: 'tool-todo',
+      config: {
+        allowParallelInProgress: true,
+        reminder: {
+          enabled: opts.todoReminder === true,
+          intervalSteps: 12,
+        },
+      },
+    },
+  ];
   mergeCordisPatch(path.join(profileDir, 'cordis.patch.yml'), {
     insert: [
-      { id: 'trace_lab-tools', name: 'trace_lab-dsh-plugin', config: pluginConfig },
-      // sdk profile 不含 web preset 的 ask_user_question 工具；显式补上，
-      // 使模型反问走 dsh-user-questions 瀑布 → 插件 HTTP 应答器 → TRACE 前端。
-      { id: 'tool-ask-user', name: '@deepseek-ai/dsh-tool-ask-user' },
+      { id: 'trace-tools', name: pluginName, config: pluginConfig },
     ],
-    override: [{ id: 'skill-filesystem', config: { customSkillDirs: materializedSkillDirs } }],
+    override: patchOverrides,
+    removeInsertIds: ['tool-ask-user'],
   });
   return { ok: true };
 }
@@ -503,12 +738,21 @@ type PatchInsertEntry = Record<string, unknown> & { id?: string };
  * dsh-base/cordis.patch.yml 注释明确 "A patch replaces the targeted row's whole config"；
  * 把 override 放进 insert 会因 id 已存在于 bundle 树而报 duplicate loader entry id（本机实测踩中）。
  */
-type PatchOps = { insert: PatchInsertEntry[]; override: PatchInsertEntry[] };
+type PatchOps = { insert: PatchInsertEntry[]; override: PatchInsertEntry[]; removeInsertIds?: string[] };
 
 function backupPatchFile(patchFile: string): void {
   if (!fs.existsSync(patchFile)) return;
   try {
     fs.copyFileSync(patchFile, `${patchFile}.bak-${Date.now()}`);
+    // 仅保留最近 3 份备份，避免长期运行堆积大量 .bak-* 文件
+    const dir = path.dirname(patchFile);
+    const prefix = `${path.basename(patchFile)}.bak-`;
+    const backups = fs.readdirSync(dir)
+      .filter(name => name.startsWith(prefix))
+      .sort();
+    for (const stale of backups.slice(0, Math.max(0, backups.length - 3))) {
+      try { fs.unlinkSync(path.join(dir, stale)); } catch { /* ignore */ }
+    }
   } catch (err) {
     console.warn('[dsh-sidecar] cordis.patch.yml 备份失败: %s', err instanceof Error ? err.message : String(err));
   }
@@ -517,8 +761,13 @@ function backupPatchFile(patchFile: string): void {
 function upsertInsertEntry(insert: PatchInsertEntry[], entry: PatchInsertEntry): void {
   const index = insert.findIndex(item => item && typeof item === 'object' && item.id === entry.id);
   if (index >= 0) {
-    // 已有同 id 条目：只替换 config，其余字段（name/group/disabled/inject 等）原样保留。
-    insert[index] = { ...insert[index], config: entry.config };
+    // 已有同 id 条目：同步最新的 name 与 config，其余字段（group/disabled/inject 等）原样保留。
+    const next: PatchInsertEntry = {
+      ...insert[index],
+      ...(entry.name ? { name: entry.name } : {}),
+    };
+    if (entry.config !== undefined) next.config = entry.config;
+    insert[index] = next;
   } else {
     insert.push(entry);
   }
@@ -562,7 +811,7 @@ function appendEntriesAsText(patchFile: string, original: string, ops: PatchOps)
   fs.writeFileSync(patchFile, original + separator + snippet, 'utf8');
 }
 
-function mergeCordisPatch(patchFile: string, ops: PatchOps): void {
+export function mergeCordisPatch(patchFile: string, ops: PatchOps): void {
   ensureDir(path.dirname(patchFile));
   const original = fs.existsSync(patchFile) ? fs.readFileSync(patchFile, 'utf8') : '';
   const header = extractHeaderComments(original);
@@ -603,31 +852,37 @@ function mergeCordisPatch(patchFile: string, ops: PatchOps): void {
 
   const root = doc as Array<Record<string, unknown>>;
   // Replace our one legacy plugin row in place; do not load two copies of tools.
+  const currentPluginEntry = ops.insert.find(entry => entry.id === 'trace-tools');
+  const targetPluginId = currentPluginEntry?.id || 'trace-tools';
+  const targetPluginName = typeof currentPluginEntry?.name === 'string' ? currentPluginEntry.name : DEFAULT_DSH_PLUGIN_NAME;
   const hasCurrentPlugin = root.some(item => Array.isArray(item?.insert)
-    && (item.insert as PatchInsertEntry[]).some(entry => entry?.id === 'trace_lab-tools'));
+    && (item.insert as PatchInsertEntry[]).some(entry => entry?.id === targetPluginId));
   for (const item of root) {
     if (!item || !Array.isArray(item.insert)) continue;
     const entries = item.insert as PatchInsertEntry[];
     for (let index = entries.length - 1; index >= 0; index--) {
       const entry = entries[index];
       const isLegacyPlugin = (entry?.id === 'hpclaw-tools' && entry.name === 'hpclaw-dsh-plugin')
-        || (entry?.id === 'trace-tools' && entry.name === 'trace-dsh-plugin');
+        || (entry?.id === 'trace_lab-tools' && (entry.name === 'trace_lab-dsh-plugin' || entry.name === 'trace-dsh-plugin'))
+        || (entry?.id === 'trace-tools' && entry.name === 'trace_lab-dsh-plugin');
       if (isLegacyPlugin) {
         if (hasCurrentPlugin) entries.splice(index, 1);
-        else { entry.id = 'trace_lab-tools'; entry.name = 'trace_lab-dsh-plugin'; }
+        else { entry.id = targetPluginId; entry.name = targetPluginName; }
       }
     }
   }
   const overrideIds = new Set(ops.override.map(entry => entry.id).filter(Boolean));
+  const removeInsertIds = new Set((ops.removeInsertIds || []).filter(Boolean));
   const managedIds = new Set([...ops.insert, ...ops.override].map(entry => entry.id).filter(Boolean));
 
-  // 1) 从所有 insert 桶中剔除 override 条目（修复历史误合并：override 在 insert 里
-  //    会与 bundle 既有行撞 id，boot 直接 duplicate loader entry id 失败——E2E 实测踩中）。
+  // 1) 从所有 insert 桶中剔除 override 条目及已内置于新版 bundle 的历史重复条目（如 0.3.0 内置的 tool-ask-user）。
   for (const item of root) {
     if (item && typeof item === 'object' && Array.isArray((item as { insert?: unknown }).insert)) {
       const arr = (item as { insert: PatchInsertEntry[] }).insert;
       for (let i = arr.length - 1; i >= 0; i -= 1) {
-        if (arr[i] && typeof arr[i] === 'object' && arr[i].id && overrideIds.has(arr[i].id)) arr.splice(i, 1);
+        if (arr[i] && typeof arr[i] === 'object' && arr[i].id && (overrideIds.has(arr[i].id) || removeInsertIds.has(arr[i].id))) {
+          arr.splice(i, 1);
+        }
       }
     }
   }
@@ -662,10 +917,7 @@ function mergeCordisPatch(patchFile: string, ops: PatchOps): void {
 
 function spawnAndHandshake(opts: EnsureSidecarOptions): Promise<{ ok: true; client: DshSdkClient; reason?: undefined } | { ok: false; client?: undefined; reason: string }> {
   return new Promise(resolve => {
-    const env: NodeJS.ProcessEnv = { ...process.env, ...dshNodeEnv() };
-    for (const [key, value] of Object.entries(opts.extraEnv || {})) {
-      if (value) env[key] = value;
-    }
+    const env = dshLaunchEnv(opts.extraEnv);
     const spec = dshSpawnSpec();
     console.log('[dsh] spawning sidecar: %s', spec.shell ? spec.command : `${spec.command} ${spec.args.join(' ')}`);
     const client = DshSdkClient.spawn(
@@ -701,6 +953,7 @@ function spawnAndHandshake(opts: EnsureSidecarOptions): Promise<{ ok: true; clie
       cwd: DATA_ROOT,
       provider: opts.provider || 'deepseek-official',
       model: opts.model || 'deepseek-flash',
+      ...(opts.reasoningEffort ? { reasoningEffort: opts.reasoningEffort } : {}),
     }, STARTUP_TIMEOUT_MS).then(
       info => {
         console.log('[dsh] sdk runtime ready: %s@%s', info.serverInfo.name, info.serverInfo.version);

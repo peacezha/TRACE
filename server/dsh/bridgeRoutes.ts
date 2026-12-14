@@ -13,6 +13,7 @@ import { SftpFileService } from '../files/sftpFileService';
 import { assertRemotePathWithinRoot } from '../files/pathSafety';
 import { extractSubmittedJobIds, isSubmissionCommand } from './jobAgentBindings';
 import { getDshInteractionHandler, type DshBridgeBinding, type DshInteractionHandler } from './bridgeState';
+import { isLocalBridgeRequest } from './bridgeAccess';
 import { resolveWorkspaceFilePath } from './workspace';
 import {
   isDefiniteSubmissionRejection,
@@ -181,7 +182,7 @@ export async function waitForLsfJob(
 
 export function registerBridgeRoutes(app: Express, deps: BridgeRouteDeps): void {
   const auth = (req: Request, res: Response, next: NextFunction): void => {
-    if (req.get('X-TRACE-Bridge') !== deps.getBridgeToken()) {
+    if (!isLocalBridgeRequest(req, deps.getBridgeToken)) {
       res.status(403).json({ error: 'forbidden' });
       return;
     }

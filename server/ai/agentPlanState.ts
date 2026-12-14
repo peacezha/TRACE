@@ -1,4 +1,4 @@
-import { readPlanBrief, type PlanBrief, type PlanReviewStatus } from '../../shared/chatPlan';
+import { findLatestAgentPlanCheckpoint, readPlanBrief, type PlanBrief, type PlanReviewStatus } from '../../shared/chatPlan';
 
 export type AgentPlanStepStatus = 'pending' | 'running' | 'waiting' | 'done' | 'failed' | 'skipped';
 
@@ -32,7 +32,8 @@ export class AgentPlanState {
     const raw = value as Partial<AgentExecutionPlan>;
     if (!String(raw.goal || '').trim() || !Array.isArray(raw.steps)) return null;
     const validStatuses = new Set<AgentPlanStepStatus>(['pending', 'running', 'waiting', 'done', 'failed', 'skipped']);
-    const steps = raw.steps.slice(0, 12).map((step, index) => {
+    if (raw.steps.length > 12 || raw.steps.some(step => !step || typeof step !== 'object')) return null;
+    const steps = raw.steps.map((step, index) => {
       const item = step as Partial<AgentPlanStep>;
       const status = validStatuses.has(item.status as AgentPlanStepStatus) ? item.status as AgentPlanStepStatus : 'pending';
       return {
@@ -46,7 +47,8 @@ export class AgentPlanState {
         finishedAt: Number.isFinite(item.finishedAt) ? Number(item.finishedAt) : undefined,
       };
     }).filter(step => step.title && step.verification);
-    if (steps.length === 0 || steps.filter(step => step.status === 'running').length > 1) return null;
+    if (!steps.length || steps.length !== raw.steps.length || new Set(steps.map(step => step.id)).size !== steps.length
+      || steps.filter(step => step.status === 'running').length > 1) return null;
     const now = Date.now();
     this.value = {
       goal: String(raw.goal).trim().slice(0, 500),
@@ -70,7 +72,9 @@ export class AgentPlanState {
         status: 'pending' as const,
       }))
       .filter(step => step.title && step.verification);
-    if (cleanSteps.length === 0) throw new Error('计划至少需要一个包含验证方法的步骤。');
+    if (!String(goal || '').trim() || !cleanSteps.length || cleanSteps.length > 12 || cleanSteps.length !== steps.length) {
+      throw new Error('计划需要明确的目标，以及 1 至 12 个包含验证方法的有效步骤。');
+    }
     this.value = {
       goal: String(goal || '').trim().slice(0, 500),
       steps: cleanSteps,
@@ -111,13 +115,16 @@ export class AgentPlanState {
     now = Date.now(),
   ): AgentExecutionPlan {
     if (!this.value) throw new Error('尚未创建计划。');
+    if (this.cancelled || this.reviewStatus === 'pending' || this.reviewStatus === 'expired') {
+      throw new Error('计划已取消或尚未获批，无法更新执行进度。');
+    }
     const step = this.value.steps.find(item => item.id === String(id));
     if (!step) throw new Error(`计划步骤不存在: ${id}`);
 
     const allowed: Record<AgentPlanStepStatus, AgentPlanStepStatus[]> = {
       pending: ['running', 'skipped'],
       running: ['waiting', 'done', 'failed'],
-      waiting: ['running', 'skipped'],
+      waiting: ['running', 'done', 'failed', 'skipped'],
       failed: ['running', 'skipped'],
       done: [],
       skipped: [],
@@ -190,7 +197,7 @@ export class AgentPlanState {
   }
 
   reset(): void {
-    if (this.activeStep()) throw new Error('当前仍有 running 步骤，必须先标记 waiting/failed/done 才能重置计划。');
+    if (!this.cancelled && this.activeStep()) throw new Error('当前仍有 running 步骤，必须先标记 waiting/failed/done 才能重置计划。');
     this.value = null;
   }
 
@@ -198,4 +205,29 @@ export class AgentPlanState {
     if (!this.value) return null;
     return JSON.parse(JSON.stringify(this.value)) as AgentExecutionPlan;
   }
+}
+
+/** A client can lose its plan ref after reopening a conversation. Only explicit continuation
+ * can recover the saved system checkpoint. Plain assistant/user text is never an approval. */
+export function resolveTurnPlan(
+  input: unknown,
+  history: Array<{ role: string; content: string }>,
+  query: string,
+): AgentExecutionPlan | undefined {
+  const continuing = /^(?:请|帮我|麻烦)?(?:继续(?:执行|处理|运行|分析)?|接着做|下一步|按计划执行|恢复任务|continue|resume|next step|go ahead)[!！。.?？\s]*$/i.test(query.trim());
+  const checkpoint = input ?? (continuing
+    ? findLatestAgentPlanCheckpoint(history.filter(message => message.role === 'system'))
+    : null);
+  if (!checkpoint) return;
+  const state = new AgentPlanState();
+  const plan = state.restore(checkpoint);
+  if (!plan) throw new Error('无法恢复不完整的任务计划，请检查计划步骤后重试。');
+  if (!state.isComplete()) return plan;
+}
+
+export function nextPlanHints(plan?: AgentExecutionPlan): string[] {
+  if (!plan) return [];
+  const step = plan.steps.find(item => item.status === 'running')
+    ?? plan.steps.find(item => item.status !== 'done' && item.status !== 'skipped');
+  return step ? [step.title, plan.goal] : [];
 }

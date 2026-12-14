@@ -1,0 +1,1 @@
+{"version":3,"file":"session-provider.d.ts","sourceRoot":"","sources":["../../../src/client/session-provider.tsx"],"names":[],"mappings":"AAAA,+EAA+E;AAC/E,OAAO,KAAK,EAAE,SAAS,EAAE,MAAM,OAAO,CAAA;AACtC,OAAO,KAAK,EACV,gBAAgB,EAAE,qBAAqB,EACxC,MAAM,yCAAyC,CAAA;AAEhD;;;;;GAKG;AACH,wBAAgB,iBAAiB,CAC/B,OAAO,EAAE,qBAAqB,EAC9B,EAAE,KAAK,EAAE,QAAQ,EAAE,EAAE,gBAAgB,GACpC,SAAS,CAGX"}

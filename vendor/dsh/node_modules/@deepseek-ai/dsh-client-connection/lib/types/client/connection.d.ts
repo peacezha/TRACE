@@ -52,6 +52,8 @@ export declare class ConnectionController {
     private lastState;
     private readonly config;
     constructor(source: ConnectionGenerationSource, sinks?: ConnectionSinks, config?: ConnectionRecoveryConfig);
+    /** Whether browser network reports drive {@link ConnectionController.setNetworkAvailable} under the resolved recovery policy. */
+    get followsBrowserNetwork(): boolean;
     /** Idempotent: begin the connect/pump/reconnect loop. */
     start(): void;
     /** Stop the loop and abort the current generation source. */

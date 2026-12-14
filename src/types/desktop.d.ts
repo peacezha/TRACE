@@ -8,12 +8,16 @@ interface UpdateState {
   phase: UpdatePhase;
   currentVersion: string;
   availableVersion: string;
+  releaseNotes?: string;
+  releaseUrl?: string;
+  deliveryMode?: 'delta' | 'direct';
   percent: number;
   bytesPerSecond: number;
   transferred: number;
   total: number;
   message: string;
   updateUrl: string;
+  feedLabel?: string;
   autoCheck: boolean;
   configured: boolean;
   supported: boolean;
@@ -119,6 +123,9 @@ interface TraceDesktop {
   };
   webPanel?: {
     onOpenUrl(callback: (payload: { url: string; title?: string }) => void): () => void;
+  };
+  window?: {
+    refocus(): Promise<boolean>;
   };
 }
 

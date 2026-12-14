@@ -19,57 +19,8 @@ import {
   ZoomOut,
 } from 'lucide-react';
 
-export type FederatedVisualKind =
-  | 'structure_3d'
-  | 'ppi_network'
-  | 'pathway_map'
-  | 'compound_2d'
-  | 'go_dag'
-  | 'alphafold_pae';
-
-export interface FederatedVisualAsset {
-  id: string;
-  kind: FederatedVisualKind;
-  title: string;
-  subtitle: string;
-  sourceName: string;
-  imageUrl: string;
-  directImageUrl: string;
-  interactiveUrl?: string;
-  interactiveLabel?: string;
-  tags?: string[];
-}
-
-export interface FederatedPortalWindow {
-  id: string;
-  label: string;
-  category: string;
-  description: string;
-  url: string;
-}
-
-export interface FederatedAnalytics {
-  publicationTimeline: Array<{ year: string; count: number; citations: number }>;
-  topCitedPapers: Array<{ title: string; year: string; citations: number; source: string; url?: string }>;
-  compoundProperties: Array<{
-    id: string;
-    name: string;
-    mw?: number;
-    logP?: number;
-    maxPhase?: number;
-    formula?: string;
-    imageUrl?: string;
-    url?: string;
-  }>;
-  proteinLengths: Array<{
-    accession: string;
-    name: string;
-    length: number;
-    reviewed: boolean;
-    pdbCount: number;
-    url?: string;
-  }>;
-}
+import type { FederatedVisualKind, FederatedVisualAsset, FederatedPortalWindow, FederatedAnalytics } from '../../shared/federatedSearch';
+export type { FederatedVisualKind, FederatedVisualAsset, FederatedPortalWindow, FederatedAnalytics } from '../../shared/federatedSearch';
 
 export function proxyBioImageUrl(rawUrl: string): string {
   if (!rawUrl) return '';
@@ -185,7 +136,8 @@ export default function BioVisualGallery({
   }, [visibleAssets, selectedKind]);
 
   const hasTimeline = Boolean(analytics && analytics.publicationTimeline.length > 0);
-  const hasTopCited = Boolean(analytics && analytics.topCitedPapers.some(p => p.citations > 0));
+  const rankedPapers = analytics?.topCitedPapers.filter(p => p.citations > 0).slice(0, 4) ?? [];
+  const hasTopCited = rankedPapers.length > 0;
   const scatterCompounds = useMemo(
     () => (analytics?.compoundProperties || []).filter(c => typeof c.mw === 'number' && typeof c.logP === 'number'),
     [analytics],
@@ -422,12 +374,19 @@ export default function BioVisualGallery({
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-scholar-100">
                   <BookOpen className="h-3.5 w-3.5 text-accent" />
-                  <span>文献产出趋势与高被引排行</span>
+                  <span>检索样本 · 文献产出趋势与高被引排行</span>
                 </div>
-                <span className="text-[10px] text-scholar-400">
-                  {analytics.publicationTimeline.length} 个年份 · {analytics.topCitedPapers.length} 篇
-                </span>
+                {hasTimeline && (
+                  <span className="shrink-0 text-[11px] text-scholar-200">
+                    图中 {analytics.publicationTimeline.reduce((sum, row) => sum + row.count, 0)} 篇 · {analytics.publicationTimeline.length} 个年份
+                  </span>
+                )}
               </div>
+              <p className="text-[11px] leading-relaxed text-scholar-200">
+                {hasTimeline && '蓝柱为各发表年份的去重篇数，橙点为这些文献的累计被引数。缺少年份的文献不入图。'}
+                {analytics.publicationTimeline.length === 12 && '图中最多展示最近 12 个有记录的年份。'}
+                每篇取各库报告的最高被引数，缺失值不计。
+              </p>
 
               {hasTimeline && (() => {
                 const rows = analytics.publicationTimeline;
@@ -488,7 +447,7 @@ export default function BioVisualGallery({
                             fill="#0284c7"
                             fillOpacity={0.78}
                           >
-                            <title>{`${r.year}: ${r.count} 篇文献 · 总被引 ${r.citations.toLocaleString()}`}</title>
+                            <title>{`${r.year} 年发表 ${r.count} 篇 · 已知被引合计 ${r.citations.toLocaleString()} 次`}</title>
                           </rect>
                           <text
                             x={bx + barW / 2}
@@ -517,7 +476,7 @@ export default function BioVisualGallery({
                       const cy = padT + plotH - (r.citations / maxCites) * plotH;
                       return (
                         <circle key={`dot-${r.year}`} cx={cx} cy={cy} r={3.2} fill="#f59e0b" stroke="#fff" strokeWidth={1}>
-                          <title>{`${r.year}: 被引 ${r.citations.toLocaleString()}`}</title>
+                          <title>{`${r.year} 年发表的文献累计被引 ${r.citations.toLocaleString()} 次`}</title>
                         </circle>
                       );
                     })}
@@ -527,8 +486,9 @@ export default function BioVisualGallery({
 
               {hasTopCited && (
                 <div className="space-y-1.5 border-t border-scholar-800/70 pt-2">
-                  {analytics.topCitedPapers.slice(0, 4).map((paper, idx) => {
-                    const maxCite = Math.max(analytics.topCitedPapers[0]?.citations || 1, 1);
+                  <p className="text-[11px] font-medium text-scholar-100">被引排行 · 前 {rankedPapers.length} 篇</p>
+                  {rankedPapers.map((paper, idx) => {
+                    const maxCite = Math.max(rankedPapers[0].citations, 1);
                     const pct = Math.max(6, (paper.citations / maxCite) * 100);
                     return (
                       <div key={`${paper.title}-${idx}`} className="flex flex-col gap-0.5 text-[10px]">
@@ -545,10 +505,11 @@ export default function BioVisualGallery({
                           ) : (
                             <span className="min-w-0 flex-1 truncate text-scholar-200">{paper.title}</span>
                           )}
-                          <span className="shrink-0 font-mono text-amber-400">
-                            {paper.citations.toLocaleString()} 引 ({paper.year})
+                          <span className="shrink-0 font-mono text-scholar-100">
+                            {paper.citations.toLocaleString()} 次
                           </span>
                         </div>
+                        <span className="text-scholar-200">{paper.source} · {paper.year === '—' ? '发表年份未知' : `${paper.year} 年`}</span>
                         <div className="h-1.5 w-full overflow-hidden rounded bg-scholar-800/80">
                           <div className="h-full rounded bg-amber-500/80" style={{ width: `${pct}%` }} />
                         </div>

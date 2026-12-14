@@ -1,0 +1,1 @@
+{"version":3,"file":"PathLabel.d.ts","sourceRoot":"","sources":["../../../src/client/PathLabel.tsx"],"names":[],"mappings":"AAAA,2FAA2F;AAC3F,OAAO,EAA2B,KAAK,cAAc,EAAE,MAAM,OAAO,CAAA;AAKpE;;;;;;GAMG;AACH,wBAAgB,SAAS,CAAC,EAAE,IAAI,EAAE,SAAS,EAAE,GAAG,UAAU,EAAE,EAAE;IAC5D,IAAI,EAAE,MAAM,CAAA;CACb,GAAG,IAAI,CAAC,cAAc,CAAC,eAAe,CAAC,EAAE,UAAU,GAAG,OAAO,CAAC,+BAyB9D"}

@@ -4,6 +4,7 @@ import { ChatOpenAI } from '@langchain/openai';
 // 直接打桩模型的 invoke：供应商立即报错，且不走网络重试，错误路径确定可测。
 vi.spyOn(ChatOpenAI.prototype, 'invoke').mockRejectedValue(new Error('provider down'));
 
+import { selectAgentEngine } from '../dsh/engineRouter';
 import { runLangGraphAgent } from './langgraphRunner';
 
 afterEach(() => {
@@ -31,9 +32,9 @@ describe('langgraphRunner', () => {
   }, 30_000);
 
   it('正式流程上下文存在时仍可由调用方选择原生引擎（本引擎不处理 workflowRun）', () => {
-    const fs = require('node:fs');
-    const source = fs.readFileSync(require('node:path').join(__dirname, '..', '..', 'server.ts'), 'utf-8');
-    expect(source).toContain("requestedEngine === 'langgraph'");
-    expect(source).toContain('!workflowRunContext');
+    expect(selectAgentEngine({
+      mode: 'agent', requestedEngine: 'langgraph', hasWorkflowRunContext: true,
+      nativeOnly: false, connected: true, provider: 'openai',
+    }).engine).toBe('native');
   });
 });

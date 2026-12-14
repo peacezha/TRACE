@@ -28,6 +28,16 @@ const GENERIC_FILLER_BIGRAMS = new Set([
   '了解', '告诉', '推荐', '方案', '教程', '指南', '帮忙', '给我', '我要', '做一',
 ]);
 
+// Keep function words from matching arbitrary substrings in the English manuals.
+// Full-name matches (including custom skills) are still resolved by the index.
+const ENGLISH_FILLER = new Set([
+  'the', 'and', 'or', 'an', 'of', 'to', 'for', 'from', 'in', 'on', 'at', 'by', 'with', 'as', 'about',
+  'is', 'it', 'be', 'are', 'am', 'was', 'do', 'does', 'did', 'can', 'could', 'may', 'would', 'should',
+  'what', 'how', 'who', 'where', 'when', 'why', 'which', 'this', 'that', 'these', 'those', 'there',
+  'you', 'me', 'my', 'our', 'we', 'your', 'please', 'help', 'want', 'need', 'using', 'use', 'tell',
+  'read', 'write', 'start', 'working', 'create', 'make', 'show', 'time', 'table', 'tables', 'data', 'file', 'files',
+]);
+
 interface ExpansionRule {
   pattern: RegExp;
   exclude?: RegExp;
@@ -94,7 +104,7 @@ const EXPANSION_RULES: ExpansionRule[] = [
   },
   // Variant calling / WGS / WES
   {
-    pattern: /变异检测|call\s*snp|snp\s*检测|indel|wgs|wes|全基因组重测序|外显子测序|gatk|bcftools/i,
+    pattern: /变异检测|call\s*snp|snp\s*检测|indel|\b(?:wgs|wes)\b|全基因组重测序|外显子测序|gatk|bcftools/i,
     terms: ['variant-calling', 'gatk', 'bcftools', 'bwa-alignment', 'vcf'],
     blueprints: ['fastq-to-variants'],
   },
@@ -136,7 +146,7 @@ const EXPANSION_RULES: ExpansionRule[] = [
   },
   // Hi-C / 3D genome
   {
-    pattern: /hi-?c|三维基因组|染色质互作|tad|compartment/i,
+    pattern: /\bhi-?c\b|三维基因组|染色质互作|\btads?\b|compartment/i,
     terms: ['hi-c-analysis', 'hic', 'cooler', 'juicer'],
     blueprints: ['hic-pipeline', 'encode-hic'],
   },
@@ -163,15 +173,16 @@ const EXPANSION_RULES: ExpansionRule[] = [
     terms: ['alternative-splicing', 'rmats', 'stringtie'],
     blueprints: ['splicing-pipeline'],
   },
-  // Scientific plotting & visualization
+  // Scientific plotting & visualization (primary: firefly-hefeng/scientific-figures)
   {
-    pattern: /画图|绘图|作图|出图|配图|可视化|火山图|热图|曼哈顿图|箱线图|小提琴图|气泡图|散点图|ggplot|matplotlib|seaborn|volcano|heatmap/i,
-    terms: ['scientific-visualization', 'matplotlib', 'seaborn', 'data-visualization'],
+    pattern: /画图|绘图|作图|出图|配图|可视化|配色|组图|拼版|多子图|显微|病理|插画|机制图|图形摘要|火山图|热图|曼哈顿图|箱线图|小提琴图|气泡图|散点图|饼图|折线图|柱状图|直方图|条形图|ggplot|matplotlib|seaborn|volcano|heatmap|scientific-?figures|studio\.py|vectorart|palettes/i,
+    terms: ['scientific-figures', 'scientific-visualization', 'matplotlib', 'seaborn', 'data-visualization'],
+    blueprints: ['scientific-figures'],
   },
   // Wheat / crop genomics
   {
-    pattern: /小麦|麦类|普通小麦|中国春|条锈|叶锈|白粉病|赤霉病|wheat|triticum|traes|iwgsc|watkins|wheatomics|askwheat|\b(?:lr|yr|sr|pm|rht|vrn|ppd|fhb)\d+[a-z0-9-]*/i,
-    terms: ['wheatomics-query', 'wheat', 'askwheat'],
+    pattern: /小麦|麦类|普通小麦|中国春|条锈|叶锈|白粉病|赤霉病|wheat|triticum|traes|iwgsc|wheatomics|\b(?:lr|yr|sr|pm|rht|vrn|ppd|fhb)\d+[a-z0-9-]*/i,
+    terms: ['wheatomics-query', 'wheat', 'ensembl-plants', 'crop-genomics'],
   },
   // QC / alignment / quantification steps
   {
@@ -179,7 +190,7 @@ const EXPANSION_RULES: ExpansionRule[] = [
     terms: ['read-qc', 'fastp-workflow', 'quality-filtering', 'fastqc'],
   },
   {
-    pattern: /比对|序列比对|参考基因组比对|hisat2|star|bwa|bowtie2|minimap2/i,
+    pattern: /比对|序列比对|参考基因组比对|hisat2|\bstar\b|bwa|bowtie2|minimap2/i,
     terms: ['read-alignment', 'hisat2-alignment', 'star-alignment', 'bwa-alignment'],
   },
   {
@@ -196,7 +207,7 @@ const EXPANSION_RULES: ExpansionRule[] = [
     terms: ['donau-hpc', 'donau', 'dsub'],
   },
   {
-    pattern: /作业排查|作业失败|报错排查|内存超限|term_memlimit|oom|exit\s*137|pend\s*不动/i,
+    pattern: /作业排查|作业失败|报错排查|内存超限|term_memlimit|\boom\b|exit\s*137|pend\s*不动/i,
     terms: ['troubleshoot', 'lsf-memory-scaling', 'bjobs'],
     blueprints: ['builtin-job-troubleshoot'],
   },
@@ -228,7 +239,8 @@ export function tokenizeRaw(query: string): string[] {
 
 export function expandBioQuery(query: string): ExpandedBioQuery {
   const text = (query || '').trim();
-  const rawTerms = tokenizeRaw(text);
+  const lower = text.toLowerCase();
+  const rawTerms = tokenizeRaw(text).filter(term => term === lower || !ENGLISH_FILLER.has(term));
   const filteredPrimary = rawTerms.filter(t => !GENERIC_FILLER_BIGRAMS.has(t));
   // If every token was a filler word (e.g. a very short generic query), fall back to rawTerms
   // only when the query isn't empty, except keep empty if no terms.

@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { brandString } from "@deepseek-ai/dsh-brand";
 import { mkdir, realpath, stat } from "node:fs/promises";
 import { Service } from "@deepseek-ai/cordis";
+import z from "@deepseek-ai/schemastery";
+import pLimit from "p-limit";
 import { posix, win32 } from "node:path";
-import { z } from "zod";
-import { brandString } from "@deepseek-ai/dsh-brand";
+import { z as z$1 } from "zod";
 import { defineDomain, domainTable } from "@deepseek-ai/dsh-storage-domain";
 //#region lib/types/paths.js
 /**
@@ -102,6 +104,10 @@ var WorkspaceEntity = class {
 	get sessionIds() {
 		return this.record.sessionIds.filter((id) => this.host.candidateMatches(id, this.record.path));
 	}
+	/** Reads the registry's startup and attach-time header index without persistence I/O. */
+	getSessionHeaders() {
+		return this.sessionIds.map((id) => this.host.sessionHeader(id));
+	}
 	async setTitle(title) {
 		await this.mutate((record) => ({
 			...record,
@@ -199,30 +205,30 @@ var WorkspaceEntity = class {
 * @module @deepseek-ai/dsh-workspace/src/spec
 */
 /** Workspace id schema at the durable boundary; branding has no runtime representation. */
-const workspaceId = z.string().transform((value) => value);
-const sessionId = z.string().transform((value) => brandString(value));
+const workspaceId = z$1.string().transform((value) => value);
+const sessionId = z$1.string().transform((value) => brandString(value));
 /**
 * Durable shape of one workspace record. `path` is the `fs.realpath` canon
 * stamped at create; `sessionIds` is the ordered ownership account (array
 * order is display order); timestamps are ISO-8601 strings.
 */
-const workspaceRecord = z.object({
-	path: z.string(),
-	title: z.string(),
-	sessionIds: z.array(sessionId),
-	createdAt: z.string(),
-	updatedAt: z.string()
+const workspaceRecord = z$1.object({
+	path: z$1.string(),
+	title: z$1.string(),
+	sessionIds: z$1.array(sessionId),
+	createdAt: z$1.string(),
+	updatedAt: z$1.string()
 });
 /**
 * Recoverable two-write mutation marker. The marker is persisted before the
 * record/order pair can diverge, so startup can distinguish an interrupted
 * registry operation from unexplained medium corruption.
 */
-const workspacePendingMutation = z.discriminatedUnion("operation", [z.object({
-	operation: z.literal("create"),
+const workspacePendingMutation = z$1.discriminatedUnion("operation", [z$1.object({
+	operation: z$1.literal("create"),
 	workspaceId
-}), z.object({
-	operation: z.literal("delete"),
+}), z$1.object({
+	operation: z$1.literal("delete"),
 	workspaceId
 })]);
 /**
@@ -237,13 +243,13 @@ const workspacePendingMutation = z.discriminatedUnion("operation", [z.object({
 * exclusive, so archiving drops the session's pin. Both session sets are
 * defaulted so records written before the fields parse unchanged.
 */
-const workspaceDomainState = z.object({
-	initialized: z.boolean(),
+const workspaceDomainState = z$1.object({
+	initialized: z$1.boolean(),
 	/** First-use Workspace identity, retained after its registration is deleted. */
 	defaultWorkspaceId: workspaceId.optional(),
-	workspaceIds: z.array(workspaceId),
-	archivedSessionIds: z.array(sessionId).default([]),
-	pinnedSessionIds: z.array(sessionId).default([]),
+	workspaceIds: z$1.array(workspaceId),
+	archivedSessionIds: z$1.array(sessionId).default([]),
+	pinnedSessionIds: z$1.array(sessionId).default([]),
 	pendingMutation: workspacePendingMutation.optional()
 });
 /**
@@ -330,6 +336,25 @@ var WorkspaceArchivedSessionPinError = class extends Error {
 		this.name = "WorkspaceArchivedSessionPinError";
 	}
 };
+/**
+* An archiveAllSessions request found at least one member that a
+* `workspace/session-activity` listener reported active. Nothing was written;
+* `sessions` lists every active member with what must stop first.
+*/
+var WorkspaceActiveSessionsError = class extends Error {
+	workspaceId;
+	sessions;
+	/**
+	* @param workspaceId - The Workspace whose Sessions were requested.
+	* @param sessions - Every active member, in Workspace order.
+	*/
+	constructor(workspaceId, sessions) {
+		super(`cannot archive the sessions of workspace '${workspaceId}': ${String(sessions.length)} session(s) are active (${sessions.map((entry) => entry.sessionId).join(", ")})`);
+		this.workspaceId = workspaceId;
+		this.sessions = sessions;
+		this.name = "WorkspaceActiveSessionsError";
+	}
+};
 /** A workspace reorder named a source or anchor absent from the durable registry order. */
 var WorkspaceOrderInvalidError = class extends Error {
 	workspaceId;
@@ -342,6 +367,38 @@ var WorkspaceOrderInvalidError = class extends Error {
 		this.name = "WorkspaceOrderInvalidError";
 	}
 };
+/** Default maximum Session cwd resolutions in flight while indexing headers. */
+const DEFAULT_INDEX_CONCURRENCY = 4;
+/** The index entry of a header without a cwd. */
+const NO_CWD = {
+	status: "invalid",
+	reason: "header has no cwd",
+	missing: false
+};
+/**
+* Canonicalize one Session cwd. Resolution never rejects: a fully qualified
+* cwd that fails with `ENOENT` is `missing`, which keeps an existing account.
+*/
+async function resolveSessionCwd(cwd) {
+	try {
+		const path = await realpathNormalize(cwd);
+		if (!(await stat(path)).isDirectory()) return {
+			status: "invalid",
+			reason: `cwd '${cwd}' is not a directory`,
+			missing: false
+		};
+		return {
+			status: "directory",
+			path
+		};
+	} catch (error) {
+		return {
+			status: "invalid",
+			reason: `cwd '${cwd}' does not resolve`,
+			missing: fullyQualifiedWorkspacePath(cwd) && error instanceof Error && "code" in error && error.code === "ENOENT"
+		};
+	}
+}
 const sameIds = (left, right) => left.length === right.length && left.every((id, index) => id === right[index]);
 const compareHeaders = (left, right) => right.createdAt - left.createdAt || String(left.id).localeCompare(String(right.id));
 /**
@@ -351,11 +408,14 @@ const compareHeaders = (left, right) => right.createdAt - left.createdAt || Stri
 * mandatory so an unavailable peer can never be mistaken for an empty
 * history and commit the initialized marker.
 */
-var WorkspaceRegistry = class extends Service {
+var WorkspaceRegistry = class WorkspaceRegistry extends Service {
 	static inject = ["storageDomain", "sessionPersistence"];
+	static Config = z.object({ indexConcurrency: z.natural().min(1).default(DEFAULT_INDEX_CONCURRENCY) });
 	table;
 	global;
 	state;
+	/** Bounds Session cwd resolutions across concurrent header indexing. */
+	indexLimit;
 	entities = /* @__PURE__ */ new Map();
 	headers = /* @__PURE__ */ new Map();
 	sessionPaths = /* @__PURE__ */ new Map();
@@ -366,14 +426,25 @@ var WorkspaceRegistry = class extends Service {
 		table: () => this.requireTable(),
 		candidateMatches: (id, path) => this.sessionPaths.get(id) === path || this.missingSessionPaths.has(id),
 		readSessionHeader: (id) => this.readSessionHeader(id),
+		sessionHeader: (id) => {
+			const header = this.headers.get(id);
+			/* v8 ignore next 3 -- every path that admits a candidate indexes its header first. */
+			if (header === void 0) throw new Error(`workspace member '${id}' has no indexed session header`);
+			return header;
+		},
 		rememberSessionPath: (id, path) => {
 			this.sessionPaths.set(id, path);
 			this.missingSessionPaths.delete(id);
 			this.invalidSessionPaths.delete(id);
 		}
 	};
-	constructor(ctx) {
+	/**
+	* @param ctx - the owning plugin context.
+	* @param config - header indexing deployment policy.
+	*/
+	constructor(ctx, config = {}) {
 		super(ctx, "workspaceRegistry");
+		this.indexLimit = pLimit(WorkspaceRegistry.Config(config).indexConcurrency);
 	}
 	/** Open the domain, finish bootstrap when required, and rebuild the ordered cache. */
 	async [Service.init]() {
@@ -521,7 +592,7 @@ var WorkspaceRegistry = class extends Service {
 	* resolves without writing, asking, or stopping.
 	* @param sessionId - The session to archive.
 	* @param options - Whether running work is stopped instead of refusing.
-	* @returns resolution after durability and, with `stopActivity`, after every stop request was issued.
+	* @returns resolution after durability, any stop requests, and follow-up admission.
 	*/
 	archiveSession(sessionId, options = {}) {
 		return this.enqueueOperation(async () => {
@@ -538,6 +609,47 @@ var WorkspaceRegistry = class extends Service {
 				pinnedSessionIds: state.pinnedSessionIds.filter((id) => id !== sessionId)
 			});
 			if (options.stopActivity === true) await this.stopSessionActivity(sessionId);
+			await this.admitArchiveFollowUp(sessionId);
+		});
+	}
+	/**
+	* Archive every unarchived Session the Workspace accounts, in one durable
+	* write that also drops those Sessions' pins. Archived members, the Workspace
+	* itself, and every accounting slot stay as they are, so each Session can be
+	* unarchived individually back to its position. The
+	* `workspace/session-activity` waterfall is asked once per candidate; when
+	* any candidate is active the call rejects with
+	* {@link WorkspaceActiveSessionsError} and writes nothing. A later Workspace
+	* deletion leaves the archive set unchanged.
+	* @param workspaceId - The Workspace whose Sessions are archived.
+	* @returns the newly archived Session ids in Workspace order (empty when none
+	*   remained), or `undefined` when no Workspace has that id.
+	*/
+	archiveAllSessions(workspaceId) {
+		return this.enqueueOperation(async () => {
+			const entity = this.entities.get(workspaceId);
+			if (entity === void 0) return void 0;
+			const archived = new Set(this.requireState().archivedSessionIds);
+			const candidates = entity.sessionIds.filter((id) => !archived.has(id));
+			if (candidates.length === 0) return [];
+			const active = [];
+			for (const sessionId of candidates) {
+				const activity = await this.ctx.waterfall("workspace/session-activity", { sessionId }, () => Promise.resolve([]));
+				if (activity.length > 0) active.push({
+					sessionId,
+					activity
+				});
+			}
+			if (active.length > 0) throw new WorkspaceActiveSessionsError(workspaceId, active);
+			const state = this.requireState();
+			const added = new Set(candidates);
+			await this.setState({
+				...state,
+				archivedSessionIds: [...state.archivedSessionIds, ...candidates],
+				pinnedSessionIds: state.pinnedSessionIds.filter((id) => !added.has(id))
+			});
+			await Promise.all(candidates.map((sessionId) => this.admitArchiveFollowUp(sessionId)));
+			return candidates;
 		});
 	}
 	/**
@@ -554,6 +666,7 @@ var WorkspaceRegistry = class extends Service {
 		return this.enqueueOperation(async () => {
 			const state = this.requireState();
 			if (!state.archivedSessionIds.includes(sessionId)) return;
+			await this.ctx.parallel("workspace/session-unarchiving", { sessionId });
 			await this.setState({
 				...state,
 				archivedSessionIds: state.archivedSessionIds.filter((id) => id !== sessionId)
@@ -617,6 +730,14 @@ var WorkspaceRegistry = class extends Service {
 		await this.indexHeaders(await this.listStoredHeaders());
 		return this.headers.has(id);
 	}
+	/** Dispatch `workspace/session-archived` for a newly archived Session; a listener failure is logged without undoing archival. */
+	async admitArchiveFollowUp(sessionId) {
+		try {
+			await this.ctx.parallel("workspace/session-archived", { sessionId });
+		} catch (error) {
+			this.ctx.logger.warn("Session archived, but archive follow-up admission failed: %s", error);
+		}
+	}
 	/** Request every provider's stop; a failing provider is logged, never a reason to keep the session visible. */
 	async stopSessionActivity(sessionId) {
 		try {
@@ -643,7 +764,7 @@ var WorkspaceRegistry = class extends Service {
 		const workspaceName = title ?? defaultWorkspaceTitle(canonical);
 		const table = this.requireTable();
 		const state = this.requireState();
-		const id = WorkspaceId(randomUUID());
+		const id = brandString(randomUUID());
 		const now = (/* @__PURE__ */ new Date()).toISOString();
 		const record = {
 			path: canonical,
@@ -785,7 +906,7 @@ var WorkspaceRegistry = class extends Service {
 			if (id === void 0) {
 				const sessionIds = group.headers.map((header) => header.id).filter((sessionId) => !accounted.has(sessionId));
 				if (sessionIds.length === 0) continue;
-				id = WorkspaceId(randomUUID());
+				id = brandString(randomUUID());
 				const createdAt = new Date(group.newestAt).toISOString();
 				const record = {
 					path: group.path,
@@ -869,29 +990,35 @@ var WorkspaceRegistry = class extends Service {
 		this.invalidSessionPaths.clear();
 		await this.indexHeaders(headers);
 	}
+	/**
+	* Index headers in order. Each distinct cwd resolves once per call, so the
+	* index observes one filesystem state per directory; nothing is retained
+	* after the call.
+	*/
 	async indexHeaders(headers) {
-		for (const header of headers) await this.indexHeader(header);
+		const resolutions = /* @__PURE__ */ new Map();
+		const resolutionOf = (cwd) => {
+			let resolution = resolutions.get(cwd);
+			if (resolution === void 0) {
+				resolution = this.indexLimit(() => resolveSessionCwd(cwd));
+				resolutions.set(cwd, resolution);
+			}
+			return resolution;
+		};
+		const indexed = await Promise.all(headers.map(async (header) => [header, header.cwd === void 0 ? NO_CWD : await resolutionOf(header.cwd)]));
+		for (const [header, cwd] of indexed) this.indexHeader(header, cwd);
 	}
-	async indexHeader(header) {
+	indexHeader(header, cwd) {
 		this.headers.set(header.id, header);
 		this.sessionPaths.delete(header.id);
 		this.missingSessionPaths.delete(header.id);
-		if (header.cwd === void 0) {
-			this.invalidSessionPaths.set(header.id, "header has no cwd");
+		if (cwd.status === "directory") {
+			this.sessionPaths.set(header.id, cwd.path);
+			this.invalidSessionPaths.delete(header.id);
 			return;
 		}
-		try {
-			const path = await realpathNormalize(header.cwd);
-			if (!(await stat(path)).isDirectory()) {
-				this.invalidSessionPaths.set(header.id, `cwd '${header.cwd}' is not a directory`);
-				return;
-			}
-			this.sessionPaths.set(header.id, path);
-			this.invalidSessionPaths.delete(header.id);
-		} catch (error) {
-			if (fullyQualifiedWorkspacePath(header.cwd) && error instanceof Error && "code" in error && error.code === "ENOENT") this.missingSessionPaths.add(header.id);
-			this.invalidSessionPaths.set(header.id, `cwd '${header.cwd}' does not resolve`);
-		}
+		if (cwd.missing) this.missingSessionPaths.add(header.id);
+		this.invalidSessionPaths.set(header.id, cwd.reason);
 	}
 	/** Every stored session's header, projected from the persistence snapshot listing. */
 	async listStoredHeaders() {
@@ -950,4 +1077,4 @@ var WorkspaceRegistry = class extends Service {
 };
 const sameSessionIds = (left, right) => left.length === right.length && left.every((id, index) => id === right[index]);
 //#endregion
-export { WorkspaceActiveSessionError, WorkspaceArchivedSessionPinError, WorkspaceId, WorkspaceMoveInvalidError, WorkspaceOrderInvalidError, WorkspaceRegistry, WorkspaceRegistry as default, WorkspaceUnknownSessionError, realpathNormalize, workspaceDomainSpec, workspaceDomainState, workspaceRecord };
+export { WorkspaceActiveSessionError, WorkspaceActiveSessionsError, WorkspaceArchivedSessionPinError, WorkspaceId, WorkspaceMoveInvalidError, WorkspaceOrderInvalidError, WorkspaceRegistry, WorkspaceRegistry as default, WorkspaceUnknownSessionError, realpathNormalize, workspaceDomainSpec, workspaceDomainState, workspaceRecord };

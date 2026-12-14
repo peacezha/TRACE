@@ -5,6 +5,7 @@ import { appPath } from '../paths';
 import { renderWorkflowCommand, type Workflow } from './workflowTypes';
 import { querySchedulerJobStates, translateSchedulerDirectives } from '../notifications/scheduler';
 import type { SchedulerKind } from '../cluster/schedulerProfile';
+import { buildClusterJobDirectives, type ClusterJobConfig } from '../../shared/clusterJobConfig';
 import { reconcileRunsWithScheduler } from './runAnnotate';
 import { workflowSlug } from '../../shared/flowManifest';
 import { localizeWorkflowMetadata, normalizeReportLanguage, reportCommandForLanguage } from '../../shared/workflowLocale';
@@ -38,6 +39,8 @@ export interface CreateRunDeployContext {
   sftp?: { fastPut: (localPath: string, remotePath: string, cb: (err?: Error) => void) => void } | undefined;
   /** 目标集群调度器：非 LSF 时步骤脚本里的 #BSUB 指令会被翻译；未知或不支持的资源约束会拒绝创建。 */
   scheduler?: SchedulerKind;
+  /** 目标集群的专属任务优化配置：补齐未指定的队列/账号/QOS/资源默认值与环境初始化命令。 */
+  clusterJobConfig?: ClusterJobConfig;
 }
 
 const RUN_STATUSES = new Set<WorkflowRunStatus>([
@@ -164,8 +167,27 @@ function workflowRunValues(
   stepNumber: number,
   runDir: string,
   flowDir: string,
+  clusterJobConfig?: ClusterJobConfig,
 ): Record<string, string> {
+  const clusterDefaults: Record<string, string> = {};
+  if (clusterJobConfig?.queue) {
+    clusterDefaults.QUEUE = clusterJobConfig.queue;
+    clusterDefaults.PARTITION = clusterJobConfig.queue;
+  }
+  if (clusterJobConfig?.account) clusterDefaults.ACCOUNT = clusterJobConfig.account;
+  if (clusterJobConfig?.qos) clusterDefaults.QOS = clusterJobConfig.qos;
+  if (clusterJobConfig?.cores) {
+    clusterDefaults.THREADS = String(clusterJobConfig.cores);
+    clusterDefaults.CPUS = String(clusterJobConfig.cores);
+  }
+  if (clusterJobConfig?.memory) {
+    clusterDefaults.MEM = clusterJobConfig.memory;
+    clusterDefaults.MEMORY = clusterJobConfig.memory;
+  }
+  if (clusterJobConfig?.walltime) clusterDefaults.WALLTIME = clusterJobConfig.walltime;
+
   const values: Record<string, string> = {
+    ...clusterDefaults,
     ...config.params,
     ...config.referenceOverrides,
     ...(config.stepParams[stepNumber] || {}),
@@ -178,12 +200,82 @@ function workflowRunValues(
   return values;
 }
 
+function mergeMissingClusterDirectives(
+  existingDirectives: string[],
+  clusterJobConfig: ClusterJobConfig | undefined,
+  scheduler: SchedulerKind,
+): string[] {
+  if (!clusterJobConfig || existingDirectives.length === 0 || scheduler === 'none' || scheduler === 'unknown') {
+    return existingDirectives;
+  }
+  const joined = existingDirectives.join('\n');
+  const hasQueue = scheduler === 'slurm'
+    ? /#SBATCH\s+(?:--partition\b|-p\b)/.test(joined)
+    : /#(?:BSUB|PBS|DSUB)\s+-q\b/.test(joined);
+  const hasAccount = scheduler === 'slurm'
+    ? /#SBATCH\s+(?:--account\b|-A\b)/.test(joined)
+    : scheduler === 'lsf'
+      ? /#BSUB\s+-P\b/.test(joined)
+      : /#(?:PBS|DSUB)\s+-A\b/.test(joined);
+  const hasQos = /#SBATCH\s+--qos\b/.test(joined);
+  const hasCores = scheduler === 'slurm'
+    ? /#SBATCH\s+(?:--cpus-per-task\b|--ntasks\b|-c\b|-n\b)/.test(joined)
+    : scheduler === 'lsf'
+      ? /#BSUB\s+-n\b/.test(joined)
+      : scheduler === 'pbs'
+        ? /#PBS\s+-l\s+[^#\n]*(?:nodes=|ncpus=)/.test(joined)
+        : /#DSUB\s+-R\b/.test(joined);
+  const hasMemory = scheduler === 'slurm'
+    ? /#SBATCH\s+--mem/.test(joined)
+    : scheduler === 'lsf'
+      ? /#BSUB\s+(?:-M\b|-R\s+[^#\n]*rusage\[mem=)/.test(joined)
+      : scheduler === 'pbs'
+        ? /#PBS\s+-l\s+[^#\n]*mem=/.test(joined)
+        : /#DSUB\s+-R\b/.test(joined);
+  const hasWalltime = scheduler === 'slurm'
+    ? /#SBATCH\s+(?:--time\b|-t\b)/.test(joined)
+    : scheduler === 'lsf'
+      ? /#BSUB\s+-W\b/.test(joined)
+      : scheduler === 'pbs'
+        ? /#PBS\s+-l\s+[^#\n]*walltime=/.test(joined)
+        : true;
+  const hasSingleHost = /span\[hosts=/.test(joined);
+  const hasAccelerator = scheduler === 'slurm'
+    ? /#SBATCH\s+(?:--gres\b|--gpus)/.test(joined)
+    : scheduler === 'lsf'
+      ? /#BSUB\s+-gpu\b/.test(joined)
+      : scheduler === 'pbs'
+        ? /#PBS\s+-l\s+[^#\n]*(?:gpu|ngpus)/.test(joined)
+        : /#DSUB\s+-R\b/.test(joined);
+
+  const missingConfig: ClusterJobConfig = {
+    ...clusterJobConfig,
+    queue: hasQueue ? undefined : clusterJobConfig.queue,
+    account: hasAccount ? undefined : clusterJobConfig.account,
+    qos: hasQos ? undefined : clusterJobConfig.qos,
+    cores: hasCores ? undefined : clusterJobConfig.cores,
+    memory: hasMemory ? undefined : clusterJobConfig.memory,
+    walltime: hasWalltime ? undefined : clusterJobConfig.walltime,
+    singleHost: hasSingleHost ? false : clusterJobConfig.singleHost,
+    accelerator: hasAccelerator ? undefined : clusterJobConfig.accelerator,
+  };
+  // LSF 单节点约束仅在同时存在核数需求时注入；若步骤已有 -n 且未写 span[hosts=1]，补一条独立 span[hosts=1]。
+  const additions = buildClusterJobDirectives(missingConfig, scheduler);
+  if (scheduler === 'lsf' && clusterJobConfig.singleHost !== false && hasCores && !hasSingleHost && !additions.some(l => l.includes('span[hosts=1]'))) {
+    additions.unshift('#BSUB -R "span[hosts=1]"');
+  }
+  const existingSet = new Set(existingDirectives.map(line => line.trim()));
+  const uniqueAdditions = additions.filter(line => !existingSet.has(line.trim()));
+  return [...existingDirectives, ...uniqueAdditions];
+}
+
 export function buildWorkflowStepScript(
   workflow: Workflow,
   config: WorkflowRunConfig,
   stepNumber: number,
   runDir: string,
   scheduler: SchedulerKind = 'lsf',
+  clusterJobConfig?: ClusterJobConfig,
 ): string {
   const step = workflow.steps[stepNumber - 1];
   if (!step) throw new Error(`步骤不存在: ${stepNumber}`);
@@ -191,7 +283,7 @@ export function buildWorkflowStepScript(
   const language = normalizeReportLanguage(config.reportLanguage, workflow.id.endsWith('-en') ? 'en' : 'zh');
   const template = reportCommandForLanguage(config.stepCommandOverrides[stepNumber] || step.command || '', language);
   const rendered = translateSchedulerDirectives(
-    renderWorkflowCommand(template, workflowRunValues(config, stepNumber, runDir, flowDir))
+    renderWorkflowCommand(template, workflowRunValues(config, stepNumber, runDir, flowDir, clusterJobConfig))
       .replaceAll('<RUN>', runDir)
       .replaceAll('<FLOW>', flowDir)
       .trim(),
@@ -199,7 +291,8 @@ export function buildWorkflowStepScript(
   );
   // 调度器只识别脚本首个可执行语句之前的指令，统一放到 shebang 后、set 命令前。
   const renderedLines = rendered.split(/\r?\n/);
-  const schedulerDirectives = renderedLines.filter(line => /^\s*#(?:BSUB|SBATCH|DSUB|PBS)\b/.test(line));
+  const baseDirectives = renderedLines.filter(line => /^\s*#(?:BSUB|SBATCH|DSUB|PBS)\b/.test(line));
+  const schedulerDirectives = mergeMissingClusterDirectives(baseDirectives, clusterJobConfig, scheduler);
   const renderedBody = renderedLines.filter(line => !/^\s*#(?:BSUB|SBATCH|DSUB|PBS)\b/.test(line)).join('\n').trim();
   const unresolved = [...rendered.matchAll(/\{\{\s*([\w.-]+)\s*\}\}/g)].map(match => match[1]);
   const uniqueUnresolved = [...new Set(unresolved)];
@@ -212,6 +305,12 @@ export function buildWorkflowStepScript(
   const reviewGuard = language === 'en'
     ? '# TRACE_REVIEW_REQUIRED: this step is agent-generated content (report/code), not a runnable script. Rewrite it as real shell commands before executing.\nexit 2'
     : '# TRACE_REVIEW_REQUIRED：本步骤由 Agent 直接生成报告/代码，不是可直接运行的脚本。请先重写为真实 shell 命令再执行。\nexit 2';
+  const envInitBlock = !needsReview && clusterJobConfig?.envInit
+    ? [
+        language === 'en' ? '# Cluster environment init (from cluster job config)' : '# 集群环境初始化（来自集群任务配置）',
+        clusterJobConfig.envInit,
+      ]
+    : [];
   return [
     '#!/usr/bin/env bash',
     ...schedulerDirectives,
@@ -227,6 +326,7 @@ export function buildWorkflowStepScript(
       : []),
     '',
     `export TRACE_REPORT_LANGUAGE=${language}`,
+    ...envInitBlock,
     needsReview ? reviewGuard : (renderedBody || (language === 'en' ? '# No executable command is defined; add it here.' : '# 当前步骤没有可直接执行的命令，请在此处补充。')),
     '',
   ].join('\n');
@@ -398,7 +498,7 @@ export async function createWorkflowRun(
   workflow.steps = workflow.steps.map(step => ({ ...step, command: reportCommandForLanguage(step.command, config.reportLanguage!) }));
   const graph = resolveWorkflowStepGraph(workflow);
   const stepScripts = workflow.steps.map((_step, index) =>
-    buildWorkflowStepScript(workflow, config, index + 1, runDir, deploy?.scheduler ?? 'lsf'));
+    buildWorkflowStepScript(workflow, config, index + 1, runDir, deploy?.scheduler ?? 'lsf', deploy?.clusterJobConfig));
   const run: WorkflowRun = {
     runId,
     workflowId: workflow.id,

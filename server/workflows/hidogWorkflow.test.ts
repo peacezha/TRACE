@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
 import { builtinWorkflows } from './workflowStore';
@@ -67,13 +68,25 @@ describe('HiDOG V11 builtin workflows', () => {
     }
   });
 
-  it('keeps the exported complete-workflow JSON aligned with the builtins', () => {
-    const exported = JSON.parse(
-      fs.readFileSync(path.resolve('workflows/workflows.json'), 'utf8'),
-    ) as Workflow[];
+  it('persists the complete builtin definitions on first launch', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'trace-lab-builtin-store-'));
+    let exported: Workflow[];
+    try {
+      vi.stubEnv('TRACE_LAB_DATA_ROOT', root);
+      vi.resetModules();
+      const { DATA_ROOT } = await import('../paths');
+      expect(DATA_ROOT).toBe(path.resolve(root));
+      const store = await import('./workflowStore');
+      await store.loadWorkflows();
+      exported = JSON.parse(fs.readFileSync(path.join(root, 'workflows', 'workflows.json'), 'utf8'));
+    } finally {
+      vi.unstubAllEnvs();
+      vi.resetModules();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
     const alignedIds = [
       'builtin-hidog-vector-trace', 'builtin-hidog-amplicon',
-      // 11 个 ENCODE 内置流程同样要求 dev 库与 builtinWorkflows() 逐字段一致
+      // 核对首次启动时落盘的内置流程与源码定义。
       'encode-chipseq-tf-dag', 'encode-chipseq-histone', 'encode-rnaseq-bulk', 'encode-atacseq',
       'encode-dnaseseq', 'encode-wgbs', 'encode-hic', 'encode-chiapet', 'encode-mirnaseq',
       'encode-eclip', 'encode-longread-rnaseq',

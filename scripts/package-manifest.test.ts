@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 
@@ -11,9 +13,25 @@ describe('reproducible clean platform installs', () => {
       'vendor/dsh/node_modules/openai/resources/conversations/index.js',
     ];
     for (const file of files) expect(fs.existsSync(file), file).toBe(true);
-    const checked = spawnSync('git', ['check-ignore', '--no-index', ...files], { encoding: 'utf8' });
-    expect(checked.status, checked.stdout + checked.stderr).toBe(1);
-    expect(spawnSync('git', ['check-ignore', '--no-index', 'conversations/private.json']).status).toBe(0);
+    // The standalone source archive may have no .git directory. Check the real
+    // ignore file in an isolated repo without touching the developer's index.
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'trace-lab-ignore-'));
+    try {
+      fs.copyFileSync('.gitignore', path.join(cwd, '.gitignore'));
+      const git = (...args: string[]) => spawnSync('git', ['-c', 'core.excludesFile=', ...args], { cwd, encoding: 'utf8' });
+      // Minimal empty repository. Avoid git init's filesystem probes (on
+      // Windows a dangling symlink probe may survive the test).
+      fs.mkdirSync(path.join(cwd, '.git', 'objects'), { recursive: true });
+      fs.mkdirSync(path.join(cwd, '.git', 'refs'));
+      fs.writeFileSync(path.join(cwd, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+      const checked = git('check-ignore', '--no-index', ...files);
+      expect(checked.status, checked.stdout + checked.stderr).toBe(1);
+      for (const file of ['conversations/private.json', '.lab-data/ai-profile.json']) {
+        expect(git('check-ignore', '--no-index', file).status).toBe(0);
+      }
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 3 });
+    }
   });
 
   it('keeps package.json dependency ranges and version synchronized with the lockfile', () => {

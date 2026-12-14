@@ -1643,6 +1643,10 @@ function transferAttributes(attrs, elt) {
 HTMLParser.ElementStack = function ElementStack() {
   this.elements = [];
   this.top = null; // stack.top is the "current node" in the spec
+  this.paragraphs = 0;
+  // Paragraphs and boundaries since the first open paragraph, in stack order.
+  // Element references remain valid when formatting elements are spliced into the stack.
+  this.paragraphScopes = [];
 };
 
 /*
@@ -1655,12 +1659,43 @@ HTMLParser.ElementStack.prototype.toString = function(e) {
 
 HTMLParser.ElementStack.prototype.push = function(e) {
   this.elements.push(e);
+  var namespace = e.namespaceURI;
+  var tag = namespace === NAMESPACE.HTML || this.paragraphs !== 0 ? e.localName : undefined;
+  if (namespace === NAMESPACE.HTML && tag === 'p') {
+    this.paragraphs++;
+    this.paragraphScopes.push(e);
+  }
+  else if (this.paragraphs !== 0) {
+    var boundaries = inButtonScopeSet[namespace];
+    if (boundaries && boundaries[tag]) this.paragraphScopes.push(e);
+  }
   this.top = e;
 };
 
 HTMLParser.ElementStack.prototype.pop = function(e) {
-  this.elements.pop();
+  var popped = this.elements.pop();
+  if (this.paragraphs !== 0 && popped &&
+      popped === this.paragraphScopes[this.paragraphScopes.length-1]) {
+    this.paragraphScopes.pop();
+    if (isA(popped, 'p')) this.paragraphs--;
+    if (this.paragraphs === 0) this.paragraphScopes.length = 0;
+  }
   this.top = this.elements[this.elements.length-1];
+};
+
+HTMLParser.ElementStack.prototype.truncate = function(length) {
+  if (this.paragraphs !== 0) {
+    for (var i = this.elements.length-1; i >= length; i--) {
+      var e = this.elements[i];
+      if (e === this.paragraphScopes[this.paragraphScopes.length-1]) {
+        this.paragraphScopes.pop();
+        if (isA(e, 'p')) this.paragraphs--;
+      }
+    }
+    if (this.paragraphs === 0) this.paragraphScopes.length = 0;
+  }
+  this.elements.length = length;
+  this.top = this.elements[length-1];
 };
 
 // Pop elements off the stack up to and including the first
@@ -1670,8 +1705,7 @@ HTMLParser.ElementStack.prototype.popTag = function(tag) {
     var e = this.elements[i];
     if (isA(e, tag)) break;
   }
-  this.elements.length = i;
-  this.top = this.elements[i-1];
+  this.truncate(i);
 };
 
 // Pop elements off the stack up to and including the first
@@ -1680,8 +1714,7 @@ HTMLParser.ElementStack.prototype.popElementType = function(type) {
   for(var i = this.elements.length-1; i > 0; i--) {
     if (this.elements[i] instanceof type) break;
   }
-  this.elements.length = i;
-  this.top = this.elements[i-1];
+  this.truncate(i);
 };
 
 // Pop elements off the stack up to and including the element e.
@@ -1691,8 +1724,7 @@ HTMLParser.ElementStack.prototype.popElement = function(e) {
   for(var i = this.elements.length-1; i > 0; i--) {
     if (this.elements[i] === e) break;
   }
-  this.elements.length = i;
-  this.top = this.elements[i-1];
+  this.truncate(i);
 };
 
 // Remove a specific element from the stack.
@@ -1701,8 +1733,18 @@ HTMLParser.ElementStack.prototype.removeElement = function(e) {
   if (this.top === e) this.pop();
   else {
     var idx = this.elements.lastIndexOf(e);
-    if (idx !== -1)
+    if (idx !== -1) {
+      if (this.paragraphs !== 0) {
+        var paragraph = isA(e, 'p');
+        if (paragraph || isA(e, inButtonScopeSet)) {
+          var scopeIndex = this.paragraphScopes.lastIndexOf(e);
+          if (scopeIndex !== -1) this.paragraphScopes.splice(scopeIndex, 1);
+          if (paragraph) this.paragraphs--;
+          if (this.paragraphs === 0) this.paragraphScopes.length = 0;
+        }
+      }
       this.elements.splice(idx, 1);
+    }
   }
 };
 
@@ -1711,8 +1753,7 @@ HTMLParser.ElementStack.prototype.clearToContext = function(set) {
   for(var i = this.elements.length-1; i > 0; i--) {
     if (isA(this.elements[i], set)) break;
   }
-  this.elements.length = i+1;
-  this.top = this.elements[i];
+  this.truncate(i+1);
 };
 
 HTMLParser.ElementStack.prototype.contains = function(tag) {
@@ -1761,6 +1802,11 @@ HTMLParser.ElementStack.prototype.elementTypeInScope = function(type) {
 };
 
 HTMLParser.ElementStack.prototype.inButtonScope = function(tag) {
+  if (tag === 'p') {
+    // A paragraph outside the innermost boundary cannot be in button scope.
+    return this.paragraphs !== 0 &&
+      isA(this.paragraphScopes[this.paragraphScopes.length-1], 'p');
+  }
   return this.inSpecificScope(tag, inButtonScopeSet);
 };
 
@@ -1794,8 +1840,7 @@ HTMLParser.ElementStack.prototype.generateImpliedEndTags = function(butnot, thor
     if (!isA(this.elements[i], endTagSet)) break;
   }
 
-  this.elements.length = i+1;
-  this.top = this.elements[i];
+  this.truncate(i+1);
 };
 
 /***
@@ -1861,6 +1906,8 @@ HTMLParser.ActiveFormattingElements.prototype.push = function(elt, attrs) {
     for(var i = 0, n = oldattrs.length; i < n; i++) {
       var oldname = oldattrs[i][0];
       var oldval = oldattrs[i][1];
+      // Bare attributes have an empty string value in the DOM.
+      if (oldval === undefined) oldval = "";
       if (!newelt.hasAttribute(oldname)) return false;
       if (newelt.getAttribute(oldname) !== oldval) return false;
     }
@@ -1963,6 +2010,7 @@ function HTMLParser(address, fragmentContext, options) {
   var doctypepublicbuf = [];
   var doctypesystembuf = [];
   var attributes = [];
+  var attributeNames = null;
   var is_end_tag = false;
 
   // Tree builder state
@@ -2318,8 +2366,21 @@ function HTMLParser(address, fragmentContext, options) {
   function addAttribute(name,value) {
     // Make sure there isn't already an attribute with this name
     // If there is, ignore this one.
-    for(var i = 0; i < attributes.length; i++) {
-      if (attributes[i][0] === name) return;
+    // Avoid allocating an index for small tags, but bound the linear scan.
+    if (attributes.length < 24) {
+      for (var i = 0; i < attributes.length; i++) {
+        if (attributes[i][0] === name) return;
+      }
+    }
+    else {
+      if (!attributeNames) {
+        attributeNames = new Set();
+        for (var j = 0; j < attributes.length; j++) {
+          attributeNames.add(attributes[j][0]);
+        }
+      }
+      if (attributeNames.has(name)) return;
+      attributeNames.add(name);
     }
 
     if (value !== undefined) {
@@ -2353,13 +2414,7 @@ function HTMLParser(address, fragmentContext, options) {
       break;
     }
 
-    // Make sure there isn't already an attribute with this name
-    // If there is, ignore this one.
-    for(var i = 0; i < attributes.length; i++) {
-      if (attributes[i][0] === name) return true;
-    }
-
-    attributes.push([name, value]);
+    addAttribute(name, value);
     return true;
   }
 
@@ -2367,11 +2422,13 @@ function HTMLParser(address, fragmentContext, options) {
     is_end_tag = false;
     tagnamebuf = "";
     attributes.length = 0;
+    attributeNames = null;
   }
   function beginEndTagName() {
     is_end_tag = true;
     tagnamebuf = "";
     attributes.length = 0;
+    attributeNames = null;
   }
 
   function beginTempBuf() { tempbuf.length = 0; }
@@ -2633,9 +2690,26 @@ function HTMLParser(address, fragmentContext, options) {
     return elt;
   }
 
+  // Like Chrome (Blink), bound the depth of the tree the parser builds.
+  // Once this many elements are open, a new element is appended to the
+  // parent of the current node instead of to the current node, so deeper
+  // markup is kept as siblings rather than as further nesting.
+  var MAX_TREE_DEPTH = 512;
+
+  // The adoption agency algorithm moves nodes to an element taken from the
+  // stack of open elements, whose depth in the tree can exceed the stack's.
+  // Return `parent`, or the ancestor of it at depth MAX_TREE_DEPTH if
+  // `parent` is deeper than that.
+  function boundedParent(parent) {
+    var depth = 0, n;
+    for (n = parent; n.parentNode; n = n.parentNode) depth++;
+    for (n = parent; depth > MAX_TREE_DEPTH; depth--) n = n.parentNode;
+    return n;
+  }
+
   // Insert the element into the open element or foster parent it
   function insertElement(eltFunc) {
-    var elt;
+    var elt, parent;
     if (foster_parent_mode && isA(stack.top, tablesectionrowSet)) {
       elt = fosterParent(eltFunc);
     }
@@ -2645,8 +2719,12 @@ function HTMLParser(address, fragmentContext, options) {
       elt = eltFunc(stack.top.content.ownerDocument);
       stack.top.content._appendChild(elt);
     } else {
-      elt = eltFunc(stack.top.ownerDocument);
-      stack.top._appendChild(elt);
+      parent = stack.top;
+      if (stack.elements.length > MAX_TREE_DEPTH && parent.parentNode) {
+        parent = parent.parentNode;
+      }
+      elt = eltFunc(parent.ownerDocument);
+      parent._appendChild(elt);
     }
 
     stack.push(elt);
@@ -3025,7 +3103,7 @@ function HTMLParser(address, fragmentContext, options) {
         else if (ancestor instanceof impl.HTMLTemplateElement) {
           ancestor.content._appendChild(lastnode);
         } else {
-          ancestor._appendChild(lastnode);
+          boundedParent(ancestor)._appendChild(lastnode);
         }
 
         // Create an element for the token for which the
@@ -3174,7 +3252,7 @@ function HTMLParser(address, fragmentContext, options) {
     // It means that document.write() can't write into the doc anymore.
     delete doc._parser;
 
-    stack.elements.length = 0; // pop everything off
+    stack.truncate(0); // pop everything off
 
     // If there is a window object associated with the document
     // then trigger an load event on it
@@ -4690,6 +4768,8 @@ function HTMLParser(address, fragmentContext, options) {
       emitDoctype();
       break;
     case -1: // EOF
+      // Lookahead states must consume the EOF marker explicitly.
+      nextchar += 1;
       forcequirks();
       emitDoctype();
       emitEOF();

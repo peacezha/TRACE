@@ -1,0 +1,1 @@
+{"version":3,"file":"fork-error.d.ts","sourceRoot":"","sources":["../../src/fork-error.ts"],"names":[],"mappings":"AAAA,kDAAkD;AAElD;;;;;;GAMG;AACH,MAAM,MAAM,oBAAoB,GAC5B,mBAAmB,GACnB,kBAAkB,GAClB,wBAAwB,GACxB,kBAAkB,CAAA;AAEtB,+CAA+C;AAC/C,qBAAa,gBAAiB,SAAQ,KAAK;aACI,IAAI,EAAE,oBAAoB;gBAA3D,OAAO,EAAE,MAAM,EAAkB,IAAI,EAAE,oBAAoB;CAIxE"}

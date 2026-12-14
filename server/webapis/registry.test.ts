@@ -3,16 +3,47 @@ import {
   getWebApiService,
   WEB_API_CATEGORY_LABELS,
   WEB_API_SERVICES,
+  WEB_API_SPECIES_META,
+  WEB_API_SPECIES_ORDER,
   type WebApiCategory,
+  type WebApiSpeciesId,
 } from './registry';
 
 const VALID_CATEGORIES = new Set(Object.keys(WEB_API_CATEGORY_LABELS));
+const VALID_SPECIES = new Set(Object.keys(WEB_API_SPECIES_META));
 
 describe('webapis registry', () => {
-  it('contains at least 55 services with unique ids', () => {
-    expect(WEB_API_SERVICES.length).toBeGreaterThanOrEqual(55);
+  it('contains at least 95 multi-species services with unique ids', () => {
+    expect(WEB_API_SERVICES.length).toBeGreaterThanOrEqual(95);
     const ids = WEB_API_SERVICES.map(service => service.id);
     expect(new Set(ids).size).toBe(ids.length);
+    // 确保完全独立于第三方 askwheat
+    expect(ids.some(id => id.includes('askwheat'))).toBe(false);
+  });
+
+  it('assigns valid species groups to every service and covers all species groups', () => {
+    const covered = new Set<WebApiSpeciesId>();
+    for (const service of WEB_API_SERVICES) {
+      expect(service.species.length, service.id).toBeGreaterThan(0);
+      for (const sp of service.species) {
+        expect(VALID_SPECIES.has(sp), `${service.id} 非法物种分组 ${sp}`).toBe(true);
+        covered.add(sp);
+      }
+    }
+    for (const sp of WEB_API_SPECIES_ORDER) {
+      expect(covered.has(sp), `物种分组 ${sp} 缺少数据库覆盖`).toBe(true);
+    }
+    for (const expectedId of [
+      'ensembl-plants', 'faidare', 'ncbi-datasets', 'maizemine', 'thalemine',
+      'gtex', 'humanmine', 'zfin', 'rgd', 'mousemine', 'flymine', 'ensembl-livestock',
+      'ena-portal', 'ols4', 'gbif',
+      'ebi-proteins', 'ebi-biostudies', 'ebi-biosamples', 'ebi-taxonomy', 'ebi-pdbe-kb',
+      'rfam', 'gprofiler', 'bgee', 'checklistbank', 'cath', 'europepmc-annotations',
+      'gnomad', 'enrichr', 'ebi-dbfetch', 'bold-systems', 'monarch', 'hpo-jax',
+      'panther', 'opentree', 'rcsb-search', 'ncbi-clinvar', 'encode', 'pubtator3', 'pubchem-view',
+    ]) {
+      expect(getWebApiService(expectedId), `缺少多物种数据库 ${expectedId}`).toBeTruthy();
+    }
   });
 
   it('uses only declared categories and every category is covered', () => {

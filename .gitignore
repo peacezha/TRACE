@@ -97,3 +97,5 @@ transfers.json.tmp
 .lab-data/
 release-lab-*/
 lab-smoke-*/
+vendor/python-runtime/
+vendor/r-runtime/

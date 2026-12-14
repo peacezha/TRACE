@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -279,6 +280,83 @@ export class SftpFileService {
     const safePath = assertSafeRemoteMutation(remotePath, this.home);
     if (typeof content !== 'string') throw new Error('content must be a string');
     await pipeline(Readable.from([Buffer.from(content, 'utf8')]), this.callbacks.createWriteStream(safePath));
+  }
+
+  /** Keep the previous archive intact until a complete, private replacement has closed. */
+  async writeFileAtomic(remotePath: string, content: string): Promise<void> {
+    const target = assertSafeRemoteMutation(remotePath, this.home);
+    if (target.endsWith('/')) throw new Error('remote file path required');
+    if (typeof content !== 'string') throw new Error('content must be a string');
+    const bytes = Buffer.from(content, 'utf8');
+    const stage = () => this.stageFile(path.posix.dirname(target), bytes);
+    const temporary = await stage().catch(async error => {
+      // Only retry an ambiguous SFTP failure before publication, on a fresh path.
+      const code = error?.code;
+      if (code !== 4 && code !== '4' && !(code == null && /^failure$/i.test(error?.message?.trim()))) {
+        throw error;
+      }
+      await new Promise(resolve => setTimeout(resolve, 150));
+      return stage();
+    });
+    try {
+      await this.publishFile(temporary, target);
+    } catch (error) {
+      await this.noResult(cb => this.sftp.unlink(temporary, cb)).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private async stageFile(directory: string, bytes: Buffer): Promise<string> {
+    const temporary = assertSafeRemoteMutation(path.posix.join(directory, `.trace-${randomUUID()}.tmp`), this.home);
+    // An exclusive open must succeed before we own (and may clean up) this name.
+    const handle = await new Promise<Buffer>((resolve, reject) => {
+      this.sftp.open(temporary, 'wx', 0o600, (error, value) => error ? reject(error) : resolve(value));
+    });
+    const close = () => this.noResult(cb => this.sftp.close(handle, cb));
+    try {
+      try {
+        await this.noResult(cb => this.sftp.write(handle, bytes, 0, bytes.length, 0, cb));
+      } catch (error) {
+        await close().catch(() => undefined);
+        throw error;
+      }
+      await close();
+      const attrs = await this.readLstat(temporary);
+      if (kindFrom(attrs.mode) !== 'file' || attrs.size !== bytes.length) {
+        throw new Error('SFTP 临时文件写入长度校验失败');
+      }
+      return temporary;
+    } catch (error) {
+      await this.noResult(cb => this.sftp.unlink(temporary, cb)).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private async publishFile(temporary: string, target: string): Promise<void> {
+    if (typeof this.sftp.ext_openssh_rename === 'function') {
+      try {
+        await this.noResult(cb => this.sftp.ext_openssh_rename(temporary, target, cb));
+        return;
+      } catch (error) {
+        // ssh2 exposes this method even if the server did not advertise the extension.
+        const code = (error as { code?: string | number })?.code;
+        if (code !== 8 && code !== 'ENOTSUP' && code !== 'EOPNOTSUPP'
+          && !/server does not support this extended request/i.test(asError(error).message)) throw error;
+      }
+    }
+    // SFTP v3 rename can reject an existing target. Never unlink it to make room.
+    if (this.exec) {
+      const existing = await this.readLstat(target).catch(error => {
+        if (error?.code === 2 || error?.code === 'ENOENT') return undefined;
+        throw error;
+      });
+      if (existing) {
+        if (kindFrom(existing.mode) !== 'file') throw new Error('目标路径不是普通文件');
+        await this.exec(`mv -fT -- ${shellQuote(temporary)} ${shellQuote(target)}`, 15_000);
+        return;
+      }
+    }
+    await this.rename(temporary, target);
   }
 
   async *search(root: string, query: string, signal: AbortSignal, maxResults = 5_000): AsyncGenerator<FileEntry[]> {

@@ -16,6 +16,7 @@ export interface AIProfile {
 export interface AIMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
+  thoughtSteps?: Array<{ step: number; content: string }>;
 }
 
 export type GatewayMode = 'chat' | 'agent' | 'autocomplete' | 'analysis';

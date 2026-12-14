@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { ConversationRecordLike, ConversationSummary } from './clusterConversations';
@@ -26,7 +27,15 @@ function toSummary(record: ConversationRecordLike): ConversationSummary {
  * 都可以继续使用；集群副本只作为用户主动选择的同步目标。
  */
 export class LocalConversationStore {
+  private writeQueue: Promise<void> = Promise.resolve();
+
   constructor(private readonly dir: string) {}
+
+  private runSerialized<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.writeQueue.then(task, task);
+    this.writeQueue = run.then(() => undefined, () => undefined);
+    return run;
+  }
 
   private filePath(id: string): string {
     return path.join(this.dir, `${validateId(id)}.json`);
@@ -38,9 +47,27 @@ export class LocalConversationStore {
 
   private async writeAtomic(file: string, content: string): Promise<void> {
     await this.ensureDir();
-    const temporary = `${file}.tmp-${process.pid}-${Date.now()}`;
-    await fs.writeFile(temporary, content, { encoding: 'utf8', mode: 0o600 });
-    await fs.rename(temporary, file);
+    const temporary = `${file}.tmp-${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}`;
+    try {
+      await fs.writeFile(temporary, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      // A reader or antivirus scanner may briefly hold the target on Windows.
+      // If the lock persists, keep the previous copy intact and surface the error.
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await fs.rename(temporary, file);
+          break;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException)?.code;
+          if (!['EPERM', 'EBUSY', 'EACCES'].includes(code || '') || attempt >= 4) throw error;
+          await new Promise(resolve => setTimeout(resolve, 40 * (attempt + 1)));
+        }
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') {
+        await fs.rm(temporary, { force: true }).catch(() => undefined);
+      }
+      throw error;
+    }
     await fs.chmod(file, 0o600).catch(() => undefined);
   }
 
@@ -87,16 +114,22 @@ export class LocalConversationStore {
   }
 
   async save(record: ConversationRecordLike): Promise<void> {
-    await this.writeAtomic(this.filePath(record.id), JSON.stringify(record, null, 2));
-    const summaries = (await this.list()).filter(item => item.id !== record.id);
-    summaries.unshift(toSummary(record));
-    summaries.sort((a, b) => b.updatedAt - a.updatedAt);
-    await this.writeIndex(summaries);
+    await this.runSerialized(async () => {
+      const content = JSON.stringify(record);
+      if (Buffer.byteLength(content) > MAX_CONVERSATION_BYTES) throw new Error('对话超过 50 MiB，未覆盖本地存档');
+      await this.writeAtomic(this.filePath(record.id), content);
+      const summaries = (await this.list()).filter(item => item.id !== record.id);
+      summaries.unshift(toSummary(record));
+      summaries.sort((a, b) => b.updatedAt - a.updatedAt);
+      await this.writeIndex(summaries);
+    });
   }
 
   async remove(id: string): Promise<void> {
-    await fs.rm(this.filePath(id), { force: true });
-    await this.writeIndex((await this.list()).filter(item => item.id !== id));
+    await this.runSerialized(async () => {
+      await fs.rm(this.filePath(id), { force: true });
+      await this.writeIndex((await this.list()).filter(item => item.id !== id));
+    });
   }
 
   private async writeIndex(summaries: ConversationSummary[]): Promise<void> {

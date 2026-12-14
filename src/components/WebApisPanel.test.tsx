@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { render, screen, fireEvent, cleanup, within, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, cleanup, within, waitFor } from '@testing-library/react';
 import WebApisPanel from './WebApisPanel';
 
 function makeCatalog() {
@@ -17,6 +17,7 @@ function makeCatalog() {
         name: 'NCBI E-utilities',
         category: 'genes-genomes',
         categoryLabel: { zh: '基因与基因组', en: 'Genes & Genomes' },
+        species: ['human', 'rice', 'universal'],
         description: 'NCBI 全系数据库检索与获取接口',
         homepage: 'https://www.ncbi.nlm.nih.gov/',
         docsUrl: 'https://www.ncbi.nlm.nih.gov/books/NBK25501/',
@@ -29,6 +30,7 @@ function makeCatalog() {
         name: 'UniProt REST',
         category: 'proteins',
         categoryLabel: { zh: '蛋白与结构', en: 'Proteins & Structures' },
+        species: ['wheat', 'universal'],
         description: '蛋白序列与注释检索',
         homepage: 'https://www.uniprot.org/',
         docsUrl: 'https://www.uniprot.org/help/api',
@@ -77,6 +79,7 @@ function mockFetch() {
         probe: { endpoint: 'search', params: { query: 'insulin', size: '1' } },
       });
     }
+    if (url === '/api/figure-studio/from-search') return respond({ id: 'fig-search' }, 201);
     if (url === '/api/webapis/invoke') {
       return respond({
         ok: true,
@@ -177,10 +180,15 @@ describe('WebApisPanel 目录渲染', () => {
     expect(screen.getByTestId('webapi-card-uniprot')).toBeInTheDocument();
     expect(screen.getByText('NCBI E-utilities')).toBeInTheDocument();
 
-    // 类别 chips：全部 + 各类别计数
-    expect(screen.getByRole('button', { name: '全部（2）' })).toBeInTheDocument();
+    // 类别 chips：全部类别 + 各类别计数，且界面完全不包含 askWheat 绑定文案
+    expect(screen.getByTestId('webapis-panel').textContent).not.toMatch(/askWheat/i);
+    expect(screen.getByRole('button', { name: '全部类别（2）' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '基因与基因组（1）' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '蛋白与结构（1）' })).toBeInTheDocument();
+    // 分物种导航栏存在
+    expect(screen.getByTestId('webapis-species-bar')).toBeInTheDocument();
+    expect(screen.getByTestId('species-chip-rice')).toBeInTheDocument();
+    expect(screen.getByTestId('species-chip-wheat')).toBeInTheDocument();
 
     // 目录携带的缓存探针结果 → 状态灯：ncbi 绿 / uniprot 红（带耗时）
     expect(screen.getByTestId('webapi-status-ncbi-eutils')).toHaveAttribute('data-state', 'ok');
@@ -195,9 +203,25 @@ describe('WebApisPanel 目录渲染', () => {
     render(<WebApisPanel />);
     await screen.findByTestId('webapi-card-ncbi-eutils');
 
-    fireEvent.change(screen.getByPlaceholderText('搜索数据资源...'), { target: { value: 'uniprot' } });
+    fireEvent.change(screen.getByPlaceholderText('搜索物种、数据库或接口...'), { target: { value: 'uniprot' } });
     expect(screen.queryByTestId('webapi-card-ncbi-eutils')).not.toBeInTheDocument();
     expect(screen.getByTestId('webapi-card-uniprot')).toBeInTheDocument();
+  });
+
+  it('分物种 chip 与按物种分组视图正常工作', async () => {
+    mockFetch();
+    render(<WebApisPanel />);
+    await screen.findByTestId('webapi-card-ncbi-eutils');
+
+    // 点击「水稻」仅展示带 rice 标记的数据库
+    fireEvent.click(screen.getByTestId('species-chip-rice'));
+    expect(screen.getByTestId('webapi-card-ncbi-eutils')).toBeInTheDocument();
+    expect(screen.queryByTestId('webapi-card-uniprot')).not.toBeInTheDocument();
+
+    // 切回全部物种并开启「按物种分组」视图
+    fireEvent.click(screen.getByRole('button', { name: '全部物种（2）' }));
+    fireEvent.click(screen.getByTestId('webapis-group-by-species'));
+    expect(screen.getByTestId('webapis-grouped-sections')).toBeInTheDocument();
   });
 
   it('类别 chip 筛选只显示该类服务', async () => {
@@ -209,7 +233,7 @@ describe('WebApisPanel 目录渲染', () => {
     expect(screen.queryByTestId('webapi-card-ncbi-eutils')).not.toBeInTheDocument();
     expect(screen.getByTestId('webapi-card-uniprot')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: '全部（2）' }));
+    fireEvent.click(screen.getByRole('button', { name: '全部类别（2）' }));
     expect(screen.getByTestId('webapi-card-ncbi-eutils')).toBeInTheDocument();
   });
 });
@@ -307,6 +331,11 @@ describe('WebApisPanel 生信多库可视化检索与自定义参数调试', () 
     expect(results.textContent).toContain('各数据库命中分布');
     expect(results.textContent).toContain('tumor protein p53');
     expect(results.textContent).toContain('Cellular tumor antigen p53');
+    // 默认展示有机融合知识档案、跨库 ID 贯通桥梁与交互式知识图谱
+    expect(within(results).getByTestId('bio-organic-dossier')).toBeInTheDocument();
+    expect(within(results).getByTestId('dossier-cross-links').textContent).toContain('NCBI:7157');
+    expect(within(results).getByTestId('dossier-cross-links').textContent).toContain('UniProt:P04637');
+    expect(within(results).getByTestId('bio-knowledge-graph')).toBeInTheDocument();
 
     const federatedCall = impl.mock.calls.find(call => String(call[0]) === '/api/webapis/federated');
     expect(federatedCall).toBeTruthy();
@@ -317,6 +346,110 @@ describe('WebApisPanel 生信多库可视化检索与自定义参数调试', () 
     fireEvent.click(uniprotCheckbox);
     expect(results.textContent).toContain('Cellular tumor antigen p53');
     expect(results.textContent).not.toContain('tumor protein p53');
+  });
+
+  it('按同一筛选结果更新分布、AI 输入和新图稿，不传原始响应', async () => {
+    const impl = mockFetch();
+    const onOpenFigure = vi.fn();
+    const onAskAi = vi.fn();
+    render(<WebApisPanel onOpenFigure={onOpenFigure} onAskAi={onAskAi} />);
+    await screen.findByTestId('webapi-card-ncbi-eutils');
+    const input = screen.getByLabelText('生信全库联邦检索');
+    fireEvent.change(input, { target: { value: 'record' } });
+    fireEvent.click(screen.getByTestId('federated-search-submit'));
+    const results = await screen.findByTestId('federated-results');
+    fireEvent.click(within(results).getByLabelText(/UniProtKB/));
+    expect(screen.getByTestId('filtered-distribution')).not.toHaveTextContent('MyGene.info');
+    fireEvent.change(input, { target: { value: 'unsubmitted change' } });
+    fireEvent.click(within(results).getByText('AI 综合研判'));
+    expect(onAskAi.mock.calls[0][0]).toContain('筛选保留 1 条');
+    expect(onAskAi.mock.calls[0][0]).not.toContain('MyGene.info');
+    const plot = within(results).getByText('在绘图工坊制图');
+    fireEvent.click(plot);
+    fireEvent.click(plot);
+    await waitFor(() => expect(onOpenFigure).toHaveBeenCalledWith('fig-search'));
+    const imports = impl.mock.calls.filter(([url]) => url === '/api/figure-studio/from-search');
+    expect(imports).toHaveLength(1);
+    const data = JSON.parse(String(imports[0][1]?.body));
+    expect(data).toMatchObject({ query: 'record', totalHits: 2, rows: [{ sourceName: 'UniProtKB' }] });
+    expect(data.rows[0]).not.toHaveProperty('raw');
+  });
+
+  it('旧检索即使晚于新结果返回也无法回填，支持取消、切回全部物种及卸载', async () => {
+    const impl = mockFetch();
+    const { unmount } = render(<WebApisPanel />);
+    await screen.findByTestId('webapi-card-ncbi-eutils');
+    const input = screen.getByLabelText('生信全库联邦检索');
+    const submit = screen.getByTestId('federated-search-submit');
+    let resolveOld!: (response: Response) => void;
+    impl.mockImplementationOnce(() => new Promise<Response>(resolve => { resolveOld = resolve; }));
+    fireEvent.change(input, { target: { value: 'slow' } });
+    fireEvent.click(submit);
+    const oldSignal = impl.mock.calls.at(-1)?.[1]?.signal;
+    fireEvent.change(input, { target: { value: 'latest' } });
+    fireEvent.click(submit);
+    const results = await screen.findByTestId('federated-results');
+    expect(oldSignal?.aborted).toBe(true);
+    await act(async () => { resolveOld(new Response('{}', { status: 503 })); });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(results).toHaveTextContent('latest');
+    const scope = within(screen.getByRole('group', { name: '联邦检索目标物种' }));
+    fireEvent.click(scope.getByText('小麦/麦类'));
+    await screen.findByTestId('federated-results');
+    expect(JSON.parse(String(impl.mock.calls.at(-1)?.[1]?.body)).species).toBe('wheat');
+    impl.mockImplementationOnce(() => new Promise(() => {}));
+    fireEvent.click(scope.getByText('全部物种'));
+    const last = impl.mock.calls.at(-1)?.[1];
+    expect(JSON.parse(String(last?.body))).not.toHaveProperty('species');
+    fireEvent.click(screen.getByText('取消检索'));
+    expect(last?.signal?.aborted).toBe(true);
+    expect(screen.queryByTestId('federated-results')).toBeNull();
+    impl.mockImplementationOnce(() => new Promise(() => {}));
+    fireEvent.click(submit);
+    unmount();
+    expect(impl.mock.calls.at(-1)?.[1]?.signal?.aborted).toBe(true);
+  });
+
+  it('取消可用性测试，编辑参数时取消旧查询并清除无效输出', async () => {
+    const impl = mockFetch();
+    render(<WebApisPanel />);
+    const card = await screen.findByTestId('webapi-card-ncbi-eutils');
+    impl.mockImplementationOnce(() => new Promise(() => {}));
+    fireEvent.click(screen.getByText('全部测试'));
+    const testing = impl.mock.calls.at(-1)?.[1]?.signal;
+    fireEvent.click(screen.getByText('取消测试'));
+    expect(testing?.aborted).toBe(true);
+    fireEvent.click(within(card).getByRole('button', { name: /端点（1）/ }));
+    const term = await within(card).findByPlaceholderText(/^term\*/);
+    impl.mockImplementationOnce(() => new Promise(() => {}));
+    fireEvent.click(within(card).getByText('试一下'));
+    const pending = impl.mock.calls.at(-1)?.[1]?.signal;
+    fireEvent.change(term, { target: { value: 'new' } });
+    expect(pending?.aborted).toBe(true);
+    fireEvent.click(within(card).getByText('试一下'));
+    await within(card).findByTestId('webapi-try-result-ncbi-eutils-esearch');
+    fireEvent.change(term, { target: { value: 'other' } });
+    expect(within(card).queryByTestId('webapi-try-result-ncbi-eutils-esearch')).toBeNull();
+  });
+
+  it('区分无响应与无命中，并允许重试原查询', async () => {
+    const impl = mockFetch();
+    render(<WebApisPanel onOpenFigure={vi.fn()} />);
+    await screen.findByTestId('webapi-card-ncbi-eutils');
+    impl.mockResolvedValueOnce(new Response(JSON.stringify({
+      totalHits: 0, durationMs: 12000, sources: [{ sourceName: 'Archive', sourceId: 'a', hitCount: 0, ok: false }],
+      hits: [], facets: { databases: [], species: [], dataTypes: [] },
+    })));
+    const input = screen.getByLabelText('生信全库联邦检索');
+    fireEvent.change(input, { target: { value: 'submitted' } });
+    fireEvent.click(screen.getByTestId('federated-search-submit'));
+    await screen.findByText(/所有来源都未返回有效响应/);
+    expect(screen.getByText('在绘图工坊制图')).toBeDisabled();
+    fireEvent.change(input, { target: { value: 'draft' } });
+    fireEvent.click(screen.getByText('重新检索'));
+    await screen.findByTestId('federated-results');
+    expect(JSON.parse(String(impl.mock.calls.at(-1)?.[1]?.body)).query).toBe('submitted');
+    expect(screen.getByText('在绘图工坊制图')).toBeEnabled();
   });
 
   it('卡片端点参数表单支持自定义输入并透传到 /api/webapis/invoke', async () => {

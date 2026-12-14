@@ -19,6 +19,7 @@ import {
   GitBranch,
   Loader2,
   NotebookPen,
+  Palette,
   PanelRightClose,
   PanelRightOpen,
   Pencil,
@@ -53,7 +54,7 @@ import {
   resolveRemotePathCandidates,
 } from './workingDirectory';
 
-export type LabWorkspaceView = 'chat' | 'workflow' | 'workflowManage' | 'cluster' | 'webapis';
+export type LabWorkspaceView = 'chat' | 'workflow' | 'workflowManage' | 'cluster' | 'webapis' | 'figures';
 
 function RunningOverviewPill({
   tasks,
@@ -258,6 +259,7 @@ export function LabHeader({
     workflow: { icon: GitBranch, title: '流程配置与运行' },
     workflowManage: { icon: GitBranch, title: '流程库管理' },
     webapis: { icon: Database, title: '公共生信数据库' },
+    figures: { icon: Palette, title: '科研绘图工坊' },
   };
 
   if (workspaceView !== 'chat') {

@@ -1,0 +1,1 @@
+{"version":3,"file":"model-selection-state.d.ts","sourceRoot":"","sources":["../../src/model-selection-state.ts"],"names":[],"mappings":"AAAA,mFAAmF;AAEnF,OAAO,KAAK,EAAE,iBAAiB,EAAE,MAAM,sBAAsB,CAAA;AAE7D,OAAO,QAAQ,gCAAgC,CAAC;IAC9C,UAAU,eAAe;QACvB;;;;WAIG;QACH,iCAAiC,EAAE;YACjC,oEAAoE;YACpE,aAAa,EAAE,iBAAiB,EAAE,CAAA;SACnC,CAAA;KACF;CACF"}

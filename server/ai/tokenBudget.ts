@@ -78,6 +78,27 @@ export function estimateTokens(text: string): number {
   return Math.ceil(cjkCount / 1.5) + Math.ceil(otherCount / 4);
 }
 
+/** Truncate using the same units as estimateTokens, including the marker, without splitting Unicode characters. */
+export function clipByTokens(text: string, maxTokens: number, marker = '\n...[truncated]'): string {
+  if (!text || maxTokens <= 0) return '';
+  if (estimateTokens(text) <= maxTokens) return text;
+  const suffix = estimateTokens(marker) < maxTokens ? marker : '';
+  let cjk = 0;
+  let other = 0;
+  for (const char of suffix) {
+    if (isCJK(char)) cjk++;
+    else other++;
+  }
+  let end = 0;
+  for (const char of text) {
+    if (isCJK(char)) cjk++;
+    else other++;
+    if (Math.ceil(cjk / 1.5) + Math.ceil(other / 4) > maxTokens) break;
+    end += char.length;
+  }
+  return text.slice(0, end) + suffix;
+}
+
 export class TokenBudgetManager {
   private budget: TokenBudget;
 

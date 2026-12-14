@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { dataPath, ensureDir } from '../paths';
-import { estimateTokens } from './tokenBudget';
+import { clipByTokens, estimateTokens } from './tokenBudget';
 import { MemoryCompressor } from './memoryCompressor';
 import { formatMemoryForAI } from './memoryOrchestrator';
 import type { AIMessage, StructuredMemory } from './types';
@@ -12,7 +12,7 @@ import type { AIMessage, StructuredMemory } from './types';
  * 摘要为一段 system 消息注入历史最前面。
  *
  * 摘要是按 conversationId 缓存的（内存 Map + DATA_ROOT 落盘）：
- * 缓存条目以“已压缩消息数 + 首/末条内容哈希”为有效性键——
+ * 缓存条目以“已压缩消息数 + 完整前缀哈希”为有效性键——
  * 对话只增不改时，新溢出的消息可以增量压缩并拼到旧摘要后，
  * 命中前缀一致时整段复用，不重复调用模型。
  *
@@ -59,8 +59,7 @@ export interface CompactionResolution {
 interface CompactionEntry {
   /** summary 覆盖的消息数（相对当前溢出前缀）。 */
   count: number;
-  firstHash: string;
-  lastHash: string;
+  prefixHash: string;
   memory: StructuredMemory;
   /** 已通知过的最大 count；只增不减，保证同一摘要版本只提示一次。 */
   notifiedCount: number;
@@ -74,23 +73,19 @@ let diskLoaded = false;
 
 const TIMEOUT = Symbol('compaction-timeout');
 
-function hashMessage(message: AIMessage | undefined): string {
-  return crypto.createHash('sha256').update(message?.content || '').digest('hex').slice(0, 16);
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-function clipSummaryText(text: string): string {
-  if (estimateTokens(text) <= SUMMARY_MAX_TOKENS) return text;
-  return `${text.slice(0, Math.floor(SUMMARY_MAX_TOKENS * 3.5))}\n...[truncated]`;
+function hashPrefix(messages: AIMessage[], count: number): string {
+  const digest = crypto.createHash('sha256');
+  for (let i = 0; i < count; i++) {
+    const { role, content } = messages[i];
+    digest.update(JSON.stringify([role, content]));
+  }
+  return digest.digest('hex');
 }
 
 function isValidEntry(value: any): value is CompactionEntry {
   return Boolean(value)
     && typeof value.count === 'number' && value.count >= 1
-    && typeof value.firstHash === 'string' && typeof value.lastHash === 'string'
+    && Number.isSafeInteger(value.count) && typeof value.prefixHash === 'string'
     && value.memory && Array.isArray(value.memory.keyFacts) && Array.isArray(value.memory.decisions);
 }
 
@@ -115,7 +110,7 @@ function saveDiskCache(): void {
       .slice(0, MAX_CACHE_ENTRIES);
     memoryCache.clear();
     for (const [key, value] of entries) memoryCache.set(key, value);
-    fs.writeFileSync(dataPath(CACHE_FILE), JSON.stringify({ version: 1, entries: Object.fromEntries(entries) }), { mode: 0o600 });
+    fs.writeFileSync(dataPath(CACHE_FILE), JSON.stringify({ version: 2, entries: Object.fromEntries(entries) }), { mode: 0o600 });
   } catch { /* 落盘失败不影响主流程 */ }
 }
 
@@ -154,7 +149,7 @@ export function planConversationCompaction(
 }
 
 function toResolution(entry: CompactionEntry): CompactionResolution {
-  const summaryText = clipSummaryText(formatMemoryForAI(entry.memory));
+  const summaryText = clipByTokens(formatMemoryForAI(entry.memory), SUMMARY_MAX_TOKENS);
   const notify = entry.count > entry.notifiedCount;
   if (notify) {
     entry.notifiedCount = entry.count;
@@ -181,14 +176,9 @@ export async function resolveConversationCompaction(options: {
   loadDiskCache();
 
   const entry = memoryCache.get(conversationId);
-  const firstHash = hashMessage(overflow[0]);
-  const lastHash = hashMessage(overflow[overflow.length - 1]);
-  // 有效性键 = 已压缩数量 + 首/末条内容哈希：前缀一致才允许复用/增量。
-  const reusable = entry
-    && entry.count >= 1
-    && entry.count <= overflow.length
-    && entry.firstHash === firstHash
-    && entry.lastHash === hashMessage(overflow[entry.count - 1]);
+  // A corrected instruction inside the history invalidates its earlier summary.
+  const reusable = entry && entry.count <= overflow.length
+    && entry.prefixHash === hashPrefix(overflow, entry.count);
 
   if (reusable && entry.count === overflow.length) {
     return toResolution(entry);
@@ -211,8 +201,7 @@ export async function resolveConversationCompaction(options: {
         : incoming;
       const next: CompactionEntry = {
         count: overflow.length,
-        firstHash,
-        lastHash,
+        prefixHash: hashPrefix(overflow, overflow.length),
         memory,
         notifiedCount,
         updatedAt: Date.now(),
@@ -222,18 +211,18 @@ export async function resolveConversationCompaction(options: {
       return next;
     } catch {
       return null;
-    } finally {
-      inflight.delete(conversationId);
     }
   })();
   inflight.set(conversationId, task);
+  void task.then(() => inflight.delete(conversationId));
 
   // 超时不等：本轮由调用方回退截断；任务在后台继续，完成后已写入缓存。
   // 注意通知标记只在摘要真正注入对话的那一轮（toResolution）才消耗。
-  const winner = await Promise.race<CompactionEntry | null | typeof TIMEOUT>([
-    task,
-    sleep(Math.max(1, options.timeoutMs ?? COMPACTION_AWAIT_TIMEOUT_MS)).then(() => TIMEOUT),
-  ]);
+  let timer: ReturnType<typeof setTimeout>;
+  const deadline = new Promise<typeof TIMEOUT>(resolve => {
+    timer = setTimeout(() => resolve(TIMEOUT), Math.max(1, options.timeoutMs ?? COMPACTION_AWAIT_TIMEOUT_MS));
+  });
+  const winner = await Promise.race([task, deadline]).finally(() => clearTimeout(timer));
   if (winner === TIMEOUT || !winner) return null;
   return toResolution(winner);
 }

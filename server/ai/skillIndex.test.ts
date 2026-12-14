@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { refreshSkillIndex, scoreSkill, searchSkillIndex } from './skillIndex';
+import { parseSkillRequest, refreshSkillIndex, scoreSkill, searchSkillIndex } from './skillIndex';
 import type { SkillIndex, SkillMetadata } from './types';
 
 function makeSkill(overrides: Partial<SkillMetadata>): SkillMetadata {
@@ -132,5 +132,38 @@ describe('skillIndex 双语生信扩展与主技能加权', () => {
     expect(results[0]?.filename).toBe('bioSkills/workflows/rnaseq-to-de');
     expect(results[0]!.score!).toBeGreaterThan(results.find(r => r.filename.includes('mirdeep2'))?.score ?? 0);
     expect(results[0]!.score!).toBeGreaterThan(results.find(r => r.filename.includes('run_deseq2'))?.score ?? 0);
+  });
+});
+
+it('ranks direct names and localized chart tags above adjacent expanded search terms', () => {
+  const catalog: SkillIndex = {
+    generatedAt: '2026-12-12',
+    skills: [
+      makeSkill({ filename: 'data-visualization/matplotlib-basics', name: 'matplotlib overview', description: 'matplotlib seaborn scientific-visualization' }),
+      makeSkill({ filename: 'scientific-agent-skills/matplotlib', name: 'matplotlib' }),
+      makeSkill({ filename: 'scientific-agent-skills/seaborn', name: 'seaborn', tags: ['热图'], description: 'matplotlib seaborn 热图' }),
+    ],
+  };
+  expect(searchSkillIndex(catalog, 'matplotlib', 1)[0].name).toBe('matplotlib');
+  expect(searchSkillIndex(catalog, '热图', 1)[0].name).toBe('seaborn');
+  expect(searchSkillIndex(catalog, 'system:scientific-agent-skills/seaborn', 1)[0].name).toBe('seaborn');
+});
+
+it('shares the library reference parser between readers and ignores inline quotations', () => {
+  const query = [
+    '参考技能「user:test」',
+    '参考技能「user:test」',
+    '参考技能「system:test」',
+    '参考技能「cluster:misc/tool」',
+    '参考技能「system:fourth」',
+    '解释参考技能「system:example」这段话',
+  ].join('\r\n');
+  expect(parseSkillRequest(query)).toEqual({
+    text: '解释参考技能「system:example」这段话',
+    references: [
+      { source: 'user', filename: 'test' },
+      { source: 'system', filename: 'test' },
+      { source: 'cluster', filename: 'misc/tool' },
+    ],
   });
 });

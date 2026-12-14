@@ -25,7 +25,11 @@ export default defineConfig(({ mode }) => {
       setupFiles: ['./src/test-setup.ts'],
       // Packaged releases contain a copy of the source tree. Never execute the
       // same tests twice from release/resources/app/electron.
-      exclude: ['**/node_modules/**', '**/dist/**', '**/dist-electron/**', '**/release/**'],
+      exclude: [
+        '**/node_modules/**', '**/dist/**', '**/dist-electron/**', '**/release/**',
+        '**/release-*/**', '**/lab-smoke-*/**',
+        'electron/lab-identity.test.cjs', // Run with node:test in the same npm test command.
+      ],
     },
     server: {
       // Disable HMR for remote Linux deployment; reconnect/reload can abort AI streams.

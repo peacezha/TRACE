@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
+import { isLocalBridgeRequest } from './dsh/bridgeAccess';
 
 export interface WebAccessConfig {
   enabled: boolean;
@@ -39,7 +40,7 @@ function equal(left: string, right: string): boolean {
   return crypto.timingSafeEqual(digest(left), digest(right));
 }
 
-export function createWebAccess(config: WebAccessConfig, getBridgeToken: () => string) {
+export function createWebAccess(config: WebAccessConfig, getBridgeToken?: () => string) {
   const sessionKey = digest(`${config.username}\0${config.password}`).toString('hex');
   const basic = (header: unknown): boolean => {
     if (typeof header !== 'string' || header.length > 4096 || !/^Basic /i.test(header)) return false;
@@ -66,10 +67,7 @@ export function createWebAccess(config: WebAccessConfig, getBridgeToken: () => s
     if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) && !originAllowed(req.get('Origin'))) {
       return res.status(403).json({ error: 'Cross-origin web request denied' });
     }
-    const remote = req.socket.remoteAddress;
-    const bridge = req.get('X-TRACE-Bridge');
-    if (req.path.startsWith('/api/bridge/') && ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(remote || '')
-      && bridge && equal(bridge, getBridgeToken())) return next();
+    if (isLocalBridgeRequest(req, getBridgeToken)) return next();
     if (!authorized(req)) {
       res.setHeader('WWW-Authenticate', 'Basic realm="TRACE", charset="UTF-8"');
       res.setHeader('Cache-Control', 'no-store');

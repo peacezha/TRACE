@@ -8,9 +8,10 @@
  *
  * @module @deepseek-ai/dsh-sdk-jsonrpc-server
  */
-import type { Context } from '@deepseek-ai/cordis';
+import { Context } from '@deepseek-ai/cordis';
 import type { Readable, Writable } from 'node:stream';
 import Schema from '@deepseek-ai/schemastery';
+import { type RuntimeProcessEvents } from './process-events.ts';
 export * from './server.ts';
 export declare const name = "sdk-jsonrpc-server";
 export declare const inject: string[];
@@ -18,12 +19,16 @@ export declare const inject: string[];
 export interface JsonRpcConfig {
     /** Report max-token turn/subagent termination as a successful SDK result. */
     maxTokensAsSuccess?: boolean;
+    /** Longest `initialize` wait, in milliseconds, for startup work that finishes after Loader settlement; `0` skips it. */
+    startupWaitMs?: number;
     /** Transport input override; production uses `process.stdin`. */
     input?: Readable;
     /** Transport output override; production uses `process.stdout`. */
     output?: Writable;
     /** Process-exit override; production uses `process.exit`. */
     exit?: (code: number) => void;
+    /** Process-event override; production uses `process`. */
+    processEvents?: RuntimeProcessEvents;
 }
 export declare const Config: Schema<JsonRpcConfig>;
 /**

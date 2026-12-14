@@ -3,6 +3,7 @@ import {
   AlertCircle,
   CheckCircle2,
   Download,
+  ExternalLink,
   FolderOpen,
   Loader2,
   RefreshCw,
@@ -100,21 +101,48 @@ export default function UpdateCenterDialog({ onClose }: UpdateCenterDialogProps)
   };
 
   const activeOperation = busy || ['checking', 'downloading', 'installing'].includes(state.phase);
+  const hasNewerUpdate = (state.phase === 'available' || state.phase === 'downloading' || state.phase === 'downloaded')
+    && Boolean(state.availableVersion && state.availableVersion !== state.currentVersion);
   const statusTone = state.phase === 'error'
     ? 'border-red-500/40 bg-red-500/5 text-red-400'
     : state.phase === 'downloaded' || state.phase === 'not-available'
       ? 'border-emerald-500/40 bg-emerald-500/5 text-emerald-400'
-      : 'border-scholar-700 bg-scholar-900/70 text-scholar-300';
+      : state.phase === 'available'
+        ? 'border-accent/45 bg-accent/10 text-scholar-100'
+        : 'border-scholar-700 bg-scholar-900/70 text-scholar-300';
 
   return (
-    <div className="fixed inset-0 z-50 bg-scholar-950/75 flex items-center justify-center p-4" onClick={onClose}>
-      <div className="w-full max-w-xl max-h-[92vh] overflow-y-auto rounded-lg border border-scholar-600 bg-scholar-800 shadow-lg" onClick={event => event.stopPropagation()}>
+    <div
+      className="fixed inset-0 z-[85] bg-scholar-950/75 flex items-center justify-center p-4 backdrop-blur-sm"
+      onClick={onClose}
+      onKeyDown={e => { if (e.key === 'Escape') onClose(); }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="TRACE Lab 在线更新"
+        className="w-full max-w-xl max-h-[92vh] overflow-y-auto rounded-lg border border-scholar-600 bg-scholar-800 shadow-lg"
+        onClick={event => event.stopPropagation()}
+      >
         <div className="px-4 py-3 border-b border-scholar-700 flex items-center gap-2 sticky top-0 bg-scholar-800 z-10">
           <RefreshCw className="w-4.5 h-4.5 text-accent" />
-          <div className="flex-1">
-            <h2 className="text-sm font-semibold text-scholar-100">软件更新</h2>
-            <p className="text-[10px] text-scholar-500">当前版本 {state.currentVersion}</p>
+          <div className="flex-1 min-w-0">
+            <h2 className="text-sm font-semibold text-scholar-100">TRACE Lab 在线更新</h2>
+            <p className="text-[10px] text-scholar-500 truncate">
+              当前版本 v{state.currentVersion} · 更新源：{state.feedLabel || 'GitHub Releases (peacezha/TRACE)'}
+            </p>
           </div>
+          {state.releaseUrl && /^https?:\/\//i.test(state.releaseUrl) && (
+            <a
+              href={state.releaseUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="btn-ghost !px-2 !py-1 text-[11px] shrink-0"
+              title="在浏览器打开 GitHub Releases 发布页"
+            >
+              <ExternalLink className="w-3.5 h-3.5" /> 发布页
+            </a>
+          )}
           <button onClick={onClose} className="btn-icon" aria-label="关闭更新中心"><X className="w-4 h-4" /></button>
         </div>
 
@@ -129,8 +157,15 @@ export default function UpdateCenterDialog({ onClose }: UpdateCenterDialogProps)
                   : <RefreshCw className="w-4 h-4 shrink-0 mt-0.5" />}
             <div className="min-w-0 flex-1">
               <p className="text-xs leading-relaxed">{state.message}</p>
-              {state.availableVersion && state.availableVersion !== state.currentVersion && (
-                <p className="text-[10px] mt-1 opacity-80">可用版本：{state.availableVersion}</p>
+              {hasNewerUpdate && (
+                <p className="text-[10px] mt-1 opacity-85 font-medium">
+                  发现可用版本：v{state.availableVersion}（{state.deliveryMode === 'direct' ? 'GitHub Releases 直连安装包 + SHA-256 校验' : '支持 .blockmap 差异增量更新'}）
+                </p>
+              )}
+              {state.releaseNotes && (
+                <div className="mt-2 max-h-32 overflow-y-auto rounded border border-scholar-700/70 bg-scholar-950/60 p-2 text-[11px] leading-relaxed text-scholar-300 whitespace-pre-wrap">
+                  {state.releaseNotes}
+                </div>
               )}
             </div>
           </div>
@@ -150,7 +185,7 @@ export default function UpdateCenterDialog({ onClose }: UpdateCenterDialogProps)
           <div className="grid grid-cols-2 gap-2">
             <button
               className="btn-primary justify-center"
-              disabled={!updater || !state.supported || activeOperation}
+              disabled={!updater || activeOperation}
               onClick={() => updater && void run(updater.check)}
             >
               {state.phase === 'checking' ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
@@ -182,8 +217,8 @@ export default function UpdateCenterDialog({ onClose }: UpdateCenterDialogProps)
                 className="w-full bg-scholar-950 border border-scholar-600 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-accent/50 focus:border-accent"
               />
               <p className="mt-1 text-[10px] text-scholar-500 leading-relaxed">
-                默认自动从 GitHub Releases（github.com/peacezha/TRACE）检查并下载更新，无需任何配置。
-                填写自建地址后会改用该服务器（需放置 latest.yml、安装包和 blockmap）；也可用上方“选择本地安装包”手动升级。
+                默认自动从 GitHub Releases（<code className="text-scholar-300">github.com/peacezha/TRACE</code>）检查并下载差异增量更新（仅下载变更部分，无需重下完整 300MB 安装包）。
+                如国内直连较慢，可在此填写加速镜像或实验室自建 HTTP 更新目录（需含 <code className="text-scholar-300">latest.yml</code>、安装包与 <code className="text-scholar-300">.blockmap</code>）；也可用上方“选择本地安装包”离线升级。
               </p>
             </div>
             <label className="flex items-center gap-2 text-xs text-scholar-300">

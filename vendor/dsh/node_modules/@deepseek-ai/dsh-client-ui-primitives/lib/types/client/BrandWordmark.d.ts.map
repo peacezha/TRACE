@@ -1,0 +1,1 @@
+{"version":3,"file":"BrandWordmark.d.ts","sourceRoot":"","sources":["../../../src/client/BrandWordmark.tsx"],"names":[],"mappings":"AAAA,OAAO,KAAK,EAAE,SAAS,EAAE,MAAM,kBAAkB,CAAA;AAEjD,uDAAuD;AACvD,MAAM,WAAW,kBAAmB,SAAQ,SAAS;IACnD,mEAAmE;IACnE,WAAW,CAAC,EAAE,OAAO,GAAG,SAAS,CAAA;CAClC;AAED;;;;;;GAMG;AACH,wBAAgB,aAAa,CAAC,EAAE,IAAS,EAAE,SAAS,EAAE,WAAkB,EAAE,EAAE,kBAAkB,+BA2C7F"}

@@ -50,13 +50,13 @@ import {
   stripWorkflowRunDetachedMarkers,
   workflowRunIdentity,
 } from '@/shared/workflowExecution';
-import { closeSseReader, type SseReaderCloseReason } from '../services/sseReaderLifecycle';
+import { closeSseReader, InterruptedAgentStream, readAgentEvents } from '../services/sseReaderLifecycle';
+import { createStreamTurnBuffer, type ThoughtStep } from '../services/streamThoughtBuffer';
 import { prepareAiRequestBody } from '../services/aiRequestBody';
 import { useCommandApprovals } from '../services/useCommandApprovals';
 import { useUserQuestions } from '../services/useUserQuestions';
 import { formatUserQuestionMessage } from '@/shared/userQuestionMessage';
 import { usePlanReviews } from '../services/usePlanReviews';
-import { AgentTurnClock } from '@/shared/agentTurnClock';
 import QuestionForm from './QuestionForm';
 import AIQuestionDialog from './AIQuestionDialog';
 import PlanReviewCard from './PlanReviewCard';
@@ -65,8 +65,10 @@ import {
   appendAttachmentRefs,
   baseName,
   joinLocalPath,
+  readInlineImageAttachment,
   CLUSTER_ATTACHMENT_DIR,
   type ChatAttachment,
+  type InlineImageAttachment,
 } from '../services/chatAttachments';
 import { enqueueTransfer, mkdirRemote } from '../features/file-transfer/api';
 import { resolveTransferProfileId } from '../features/file-transfer/sessionIdentity';
@@ -80,6 +82,7 @@ import {
   type AgentPlanningPolicy,
   type AgentPlanReviewPolicy,
   type AgentAnswerPolish,
+  type DshReasoningEffort,
 } from '../services/agentSettings';
 import {
   loadAgentWorkspaces,
@@ -129,7 +132,7 @@ interface AIChatProps {
   onMessagesChange: (msgs: Message[]) => void;
   onNewChat?: () => void;
   onForkFromMessage?: (index: number) => void;
-  triggerAI?: { tabId: string; count: number }; // external trigger: increments → auto-respond to last user msg (agent mode)
+  triggerAI?: { tabId: string; contextId?: string; count: number }; // external trigger: increments → auto-respond to last user msg (agent mode)
   activeConversationId?: string | null; // changes → detach view only; server run continues in background
   /** Stable per-conversation key; unlike sessionId it changes for every new chat. */
   conversationContextId?: string;
@@ -159,6 +162,8 @@ interface AIChatProps {
   onEnsureConversation?: (messages: Message[]) => Promise<string | null>;
   /** 通知外层工作台刷新后台运行态列表（用于侧栏实时运行徽章与跨对话后台完成同步） */
   onRunActivity?: () => void;
+  /** 实时通知外层该对话实例是否正处于运行中（用于任务保活池与侧栏即时“进行中”状态同步） */
+  onRunningChange?: (running: boolean) => void;
 }
 
 //  Provider defaults 
@@ -217,7 +222,7 @@ export type ConversationTimelineItem =
 
 function isExecutionTraceMessage(message: Message): boolean {
   if (message.role !== 'system') return false;
-  return /^\[(?:AI 执行命令|命令输出|命令执行结果|命令输出已隐藏|Agent step|Agent 计划|计划进度|🔧|📄|📋|技能搜索|搜索技能|技能结果|工具|监控作业|已保存技能|AI command|Command output|Tool call|Tool result)/.test(message.content.trim());
+  return /^\[(?:AI 执行命令|命令输出|命令执行结果|命令输出已隐藏|Agent step|Agent 计划|计划进度|🔧|📄|📋|🎯|🤖|⚙️|技能搜索|搜索技能|技能结果|工具|监控作业|已保存技能|AI command|Command output|Tool call|Tool result)/.test(message.content.trim());
 }
 
 export function buildConversationTimeline(messages: Message[], absoluteStart: number): ConversationTimelineItem[] {
@@ -363,14 +368,16 @@ const MessageBubble = React.memo(function MessageBubble({ msg, index, sessionId:
       }`}>
         {/* Thought chain visualization */}
         {thoughts.length > 0 && (
-          <div className="mb-2 rounded-lg border border-scholar-700/70 bg-scholar-950/30 px-2.5 py-2">
+          <div className="mb-2.5 rounded-lg border border-scholar-700/70 bg-scholar-950/35 px-2.5 py-2">
             <button
+              type="button"
               onClick={() => setThoughtExpanded(!thoughtExpanded)}
-              className="flex w-full items-center gap-1.5 text-left text-[11px] text-scholar-400 hover:text-scholar-200"
+              className="flex w-full items-center gap-1.5 text-left text-[11px] text-scholar-300 hover:text-scholar-100"
             >
-              {thoughtExpanded ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
-              <span>{isEnglish ? 'Reasoning details' : '思考过程'}</span>
-              <span className="text-scholar-500">{isEnglish ? `· ${thoughts.length} ${thoughts.length === 1 ? 'step' : 'steps'}` : `· ${thoughts.length} 步`}</span>
+              {thoughtExpanded ? <ChevronDown className="w-3.5 h-3.5 shrink-0 text-accent" /> : <ChevronRight className="w-3.5 h-3.5 shrink-0 text-scholar-400" />}
+              <Brain className="w-3.5 h-3.5 shrink-0 text-accent/80" />
+              <span className="font-medium">{isEnglish ? 'Reasoning details' : '思考过程'}</span>
+              <span className="text-scholar-400">{isEnglish ? `· ${thoughts.length} ${thoughts.length === 1 ? 'step' : 'steps'}` : `· 共 ${thoughts.length} 步`}</span>
             </button>
             <AnimatePresence>
               {thoughtExpanded && (
@@ -380,12 +387,16 @@ const MessageBubble = React.memo(function MessageBubble({ msg, index, sessionId:
                   exit={{ height: 0, opacity: 0 }}
                   className="overflow-hidden"
                 >
-                  {thoughts.map((t, i) => (
-                    <div key={i} className="mt-2 bg-scholar-900/60 border border-scholar-600/50 rounded p-2 text-[11px] text-scholar-300">
-                      <div className="text-[10px] text-accent-dark/70 mb-0.5 font-medium">Step {i + 1}</div>
-                      <div data-user-content="true" className="whitespace-pre-wrap break-words">{t}</div>
-                    </div>
-                  ))}
+                  <div className="mt-2 max-h-72 overflow-y-auto space-y-2 pr-1">
+                    {thoughts.map((t, i) => (
+                      <div key={i} className="bg-scholar-900/65 border border-scholar-700/60 rounded-md p-2 text-[11px] leading-relaxed text-scholar-300">
+                        <div className="text-[10px] text-accent/85 mb-1 font-medium">
+                          {isEnglish ? `Step ${i + 1}` : `第 ${i + 1} 步`}
+                        </div>
+                        <div data-user-content="true" className="whitespace-pre-wrap break-words">{t}</div>
+                      </div>
+                    ))}
+                  </div>
                 </motion.div>
               )}
             </AnimatePresence>
@@ -550,6 +561,9 @@ function AgentSettingsFields({
   maxSteps,
   planReview,
   answerPolish,
+  dshReasoningEffort,
+  dshTodoReminder,
+  dshVersion,
   onPlanningPolicyChange,
   onConfirmationPolicyChange,
   onPathPolicyChange,
@@ -557,6 +571,8 @@ function AgentSettingsFields({
   onMaxStepsChange,
   onPlanReviewChange,
   onAnswerPolishChange,
+  onDshReasoningEffortChange,
+  onDshTodoReminderChange,
 }: {
   engine: AgentEnginePreference;
   onEngineChange: (value: AgentEnginePreference) => void;
@@ -567,6 +583,9 @@ function AgentSettingsFields({
   maxSteps: number;
   planReview: AgentPlanReviewPolicy;
   answerPolish: AgentAnswerPolish;
+  dshReasoningEffort: DshReasoningEffort;
+  dshTodoReminder: boolean;
+  dshVersion?: string | null;
   onPlanningPolicyChange: (value: AgentPlanningPolicy) => void;
   onConfirmationPolicyChange: (value: AgentConfirmationPolicy) => void;
   onPathPolicyChange: (value: AgentPathPolicy) => void;
@@ -574,6 +593,8 @@ function AgentSettingsFields({
   onMaxStepsChange: (value: number) => void;
   onPlanReviewChange: (value: AgentPlanReviewPolicy) => void;
   onAnswerPolishChange: (value: AgentAnswerPolish) => void;
+  onDshReasoningEffortChange: (value: DshReasoningEffort) => void;
+  onDshTodoReminderChange: (value: boolean) => void;
 }) {
   const fieldClass = 'w-full bg-scholar-950 border border-scholar-600 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-accent/50 focus:border-accent';
   return (
@@ -597,6 +618,46 @@ function AgentSettingsFields({
             : '智能选择默认使用 TRACE 原生智能体（全模型/本地+集群通用）；DSH 需 DeepSeek + 已连接集群；LangGraph 需已连接集群（支持 OpenAI 兼容模型）。正式流程自动使用原生引擎以保留断点与作业监控。'}
         </p>
       </div>
+      {!IS_COMPETITION_EDITION && !isPublicWeb() && engine === 'dsh' && (
+        <div className="rounded-lg border border-accent/25 bg-accent/5 p-3 space-y-2.5" data-testid="dsh-030-settings">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-scholar-100">DSH 引擎专属选项</span>
+            {dshVersion && (
+              <span className="rounded-full bg-accent/15 px-2 py-0.5 text-[10px] font-medium text-accent">
+                DSH v{dshVersion}
+              </span>
+            )}
+          </div>
+          <p className="text-[10px] text-scholar-400 leading-4">
+            已集成 DeepSeek Harness 0.3.0 能力：原生 /compact 上下文压缩、/goal 多轮目标自主推进、图片附件直传视觉分析、/office（Word/PPT/Excel/PDF）文档工具、apply_patch 精准改稿与子智能体并行。
+          </p>
+          <div>
+            <label className="block text-xs text-scholar-300 mb-1">推理深度（Reasoning Effort）</label>
+            <select
+              value={dshReasoningEffort}
+              onChange={e => onDshReasoningEffortChange(e.target.value as DshReasoningEffort)}
+              className={fieldClass}
+            >
+              <option value="high">高（推荐，平衡深度与速度）</option>
+              <option value="max">极致（复杂科研排错与推理）</option>
+              <option value="low">低（轻量查询更快响应）</option>
+              <option value="off">关闭深度思考</option>
+            </select>
+          </div>
+          <label className="flex items-start gap-2 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={dshTodoReminder}
+              onChange={e => onDshTodoReminderChange(e.target.checked)}
+              className="mt-0.5 rounded border-scholar-600 accent-accent"
+            />
+            <span className="text-xs text-scholar-300 leading-4">
+              开启待办清单进度提醒（DSH 0.3.0）
+              <span className="block text-[10px] text-scholar-500">任务清单仍有未完成项且多步未更新时，自动提醒智能体核对并同步进度。</span>
+            </span>
+          </label>
+        </div>
+      )}
       <div>
         <label className="block text-xs text-scholar-300 mb-1">规划方式</label>
         <select value={planningPolicy} onChange={e => onPlanningPolicyChange(e.target.value as AgentPlanningPolicy)} className={fieldClass}>
@@ -658,7 +719,7 @@ function AgentSettingsFields({
 // 
 // AIChat Component
 // 
-export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSkillsChange, messages, onMessagesChange, onNewChat, onForkFromMessage, triggerAI, activeConversationId, conversationContextId, loadingConversationId, onSaveToCluster, aiClusterControl, conversationSummary, onPickRemoteFolder, onOpenRemoteFolder, workspaceLayout = false, workspaceActionsRef, workspaceTargetLabel, workspaceTargetConnected = false, onOpenComputeBackend, jobStatusBar, onOpenWebPanel, onStartWorkflowRun, onEnsureConversation, onRunActivity }: AIChatProps) {
+export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSkillsChange, messages, onMessagesChange, onNewChat, onForkFromMessage, triggerAI, activeConversationId, conversationContextId, loadingConversationId, onSaveToCluster, aiClusterControl, conversationSummary, onPickRemoteFolder, onOpenRemoteFolder, workspaceLayout = false, workspaceActionsRef, workspaceTargetLabel, workspaceTargetConnected = false, onOpenComputeBackend, jobStatusBar, onOpenWebPanel, onStartWorkflowRun, onEnsureConversation, onRunActivity, onRunningChange }: AIChatProps) {
   const { locale, isEnglish, t } = useI18n();
   // AI Config
   // 惰性初始化：localStorage 同步读取 + JSON.parse 仅在挂载时执行一次；
@@ -771,8 +832,25 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
   const [agentMaxSteps, setAgentMaxSteps] = useState(initialAgentSettings.maxSteps);
   const [agentPlanReview, setAgentPlanReview] = useState<AgentPlanReviewPolicy>(initialAgentSettings.planReview);
   const [agentAnswerPolish, setAgentAnswerPolish] = useState<AgentAnswerPolish>(initialAgentSettings.answerPolish);
+  const [dshReasoningEffort, setDshReasoningEffort] = useState<DshReasoningEffort>(initialAgentSettings.dshReasoningEffort);
+  const [dshTodoReminder, setDshTodoReminder] = useState<boolean>(initialAgentSettings.dshTodoReminder);
+  const [dshRuntimeVersion, setDshRuntimeVersion] = useState<string | null>(null);
   const [isAiSetup, setIsAiSetup] = useState(!!initialProfile.apiKey);
   const [showSettings, setShowSettings] = useState(false);
+
+  useEffect(() => {
+    if (IS_COMPETITION_EDITION || isPublicWeb()) return;
+    let cancelled = false;
+    fetch('/api/dsh/info')
+      .then(res => (res.ok ? res.json() : null))
+      .then(data => {
+        if (!cancelled && data?.available && typeof data.version === 'string') {
+          setDshRuntimeVersion(data.version);
+        }
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
 
   const syncAgentSettingsFromStore = useCallback((settings = loadAgentSettings()) => {
     setAgentEngine(IS_COMPETITION_EDITION || isPublicWeb() ? 'native' : settings.engine);
@@ -783,6 +861,8 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
     setAgentMaxSteps(settings.maxSteps);
     setAgentPlanReview(settings.planReview);
     setAgentAnswerPolish(settings.answerPolish);
+    setDshReasoningEffort(settings.dshReasoningEffort);
+    setDshTodoReminder(settings.dshTodoReminder);
   }, []);
 
   const handleQuickEngineChange = useCallback((nextEngine: AgentEnginePreference) => {
@@ -792,6 +872,14 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
       engine: safeEngine,
     });
     setAgentEngine(savedSettings.engine);
+  }, []);
+
+  const handleQuickDshEffortChange = useCallback((nextEffort: DshReasoningEffort) => {
+    const savedSettings = saveAgentSettings({
+      ...loadAgentSettings(),
+      dshReasoningEffort: nextEffort,
+    });
+    setDshReasoningEffort(savedSettings.dshReasoningEffort);
   }, []);
 
   const closeSettingsDrawer = useCallback(() => {
@@ -845,6 +933,14 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
     onMessagesChange(messagesRef.current);
   }, [onMessagesChange]);
   const [isAiLoading, setIsAiLoading] = useState(false);
+  const onRunningChangeRef = useRef(onRunningChange);
+  onRunningChangeRef.current = onRunningChange;
+  useEffect(() => {
+    onRunningChangeRef.current?.(isAiLoading);
+  }, [isAiLoading]);
+  useEffect(() => () => {
+    onRunningChangeRef.current?.(false);
+  }, []);
   const [errorMessage, setErrorMessage] = useState('');
   // Agent 本地工作区：dsh 引擎本地工具的落点目录（随 agent 请求体发给服务端）
   const [agentWorkspaces, setAgentWorkspaces] = useState<string[]>(() => loadAgentWorkspaces());
@@ -940,6 +1036,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
         const localPath = desktop.getPathForFile(file);
         if (!localPath) throw new Error('empty file path');
         const name = file.name || baseName(localPath) || 'attachment';
+        const inlineImage = await readInlineImageAttachment(file);
         if (isClusterChat && sessionId) {
           // 集群模式：固定上传到 ~/trace_lab_uploads/（SFTP 相对路径即家目录），走传输队列可见进度
           try { await mkdirRemote(sessionId, CLUSTER_ATTACHMENT_DIR); } catch { /* 已存在则忽略 */ }
@@ -957,7 +1054,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
             verificationMode: 'size' as const,
             retryCount: 0,
           });
-          setAttachments(prev => [...prev, { id: uuidv4(), name, refPath: `~/${remotePath}` }]);
+          setAttachments(prev => [...prev, { id: uuidv4(), name, refPath: `~/${remotePath}`, ...(inlineImage ? { inlineImage } : {}) }]);
         } else {
           // 本地模式：复制进工作区 attachments/ 子目录（copy 内部重名自动加序号，不覆盖）
           const workspace = agentWorkspace.trim();
@@ -965,7 +1062,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
           await desktop.localFiles.mkdir(attachDir);
           const copied = await desktop.localFiles.copy([localPath], attachDir);
           const destName = baseName(copied.paths[0] || '') || name;
-          setAttachments(prev => [...prev, { id: uuidv4(), name: destName, refPath: `attachments/${destName}` }]);
+          setAttachments(prev => [...prev, { id: uuidv4(), name: destName, refPath: `attachments/${destName}`, ...(inlineImage ? { inlineImage } : {}) }]);
         }
       }
     } catch (error: any) {
@@ -1046,10 +1143,12 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
       maxSteps: agentMaxSteps,
       planReview: agentPlanReview,
       answerPolish: agentAnswerPolish,
+      dshReasoningEffort,
+      dshTodoReminder,
     });
     syncAgentSettingsFromStore(agentSettings);
     setShowSettings(false);
-  }, [aiProvider, aiModel, aiApiKey, aiBaseUrl, kimiOAuth?.status, agentEngine, agentPlanningPolicy, agentConfirmationPolicy, agentPathPolicy, agentMaxCommands, agentMaxSteps, agentPlanReview, agentAnswerPolish, pushAiProfileToServer, sessionId, syncAgentSettingsFromStore]);
+  }, [aiProvider, aiModel, aiApiKey, aiBaseUrl, kimiOAuth?.status, agentEngine, agentPlanningPolicy, agentConfirmationPolicy, agentPathPolicy, agentMaxCommands, agentMaxSteps, agentPlanReview, agentAnswerPolish, dshReasoningEffort, dshTodoReminder, pushAiProfileToServer, sessionId, syncAgentSettingsFromStore]);
 
   // 启动时同步一次已有配置，保证服务端（QQ 机器人）开箱即用
   useEffect(() => {
@@ -1059,15 +1158,27 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
 
   // Streaming state
   const [streamingReasoning, setStreamingReasoning] = useState('');
+  const [streamingThoughtSteps, setStreamingThoughtSteps] = useState<ThoughtStep[]>([]);
+  const [streamingReasoningOpen, setStreamingReasoningOpen] = useState<boolean | null>(null);
+  const streamingReasoningBoxRef = useRef<HTMLDivElement>(null);
   const [streamingContent, setStreamingContent] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
   const [aiStatus, setAiStatus] = useState('AI 正在准备…');
+
+  useEffect(() => {
+    const el = streamingReasoningBoxRef.current;
+    if (el && streamingThoughtSteps.length > 0) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [streamingThoughtSteps]);
   const abortRef = useRef<AbortController | null>(null);
   const agentReaderRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
   const aiRunIdRef = useRef(0);
   const aiRunningRef = useRef(false); // ref guard — avoids stale isAiLoading races
   const aiRequestIdRef = useRef(''); // 服务端在 SSE 事件里下发的 requestId，用于后台运行管理
-  const stoppedByUserRef = useRef(false); // distinguish user stop from timeout abort
+  const turnIdRef = useRef(''); // Used before the first SSE event and reused by retries.
+  const [reconnectRequestId, setReconnectRequestId] = useState('');
+  const sendingSteerRef = useRef<number | null>(null);
   const lastUserTextRef = useRef(''); // 最近一次提交的用户输入，断流重试用
   const agentPlanRef = useRef<any>(null); // ask_user/断线后的跨轮结构化计划
   // 任务清单面板用的 React 状态镜像（ref 变更不触发渲染，面板需要随计划事件刷新）
@@ -1184,7 +1295,16 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
     return () => observer.disconnect();
   }, [activeTab, isAiSetup, isOpen, scrollConversation, scrollToBottom]);
 
-  useLayoutEffect(scrollToBottom, [messages, streamingContent, isStreaming, loadingConversationId, scrollToBottom]);
+  useLayoutEffect(scrollToBottom, [messages, streamingContent, streamingThoughtSteps, isStreaming, loadingConversationId, scrollToBottom]);
+
+  const clearTurnPreview = () => {
+    setIsAiLoading(false);
+    setIsStreaming(false);
+    setStreamingContent('');
+    setStreamingReasoning('');
+    setStreamingThoughtSteps([]);
+    setStreamingReasoningOpen(null);
+  };
 
   // Only a real conversation switch clears interactions. Adding the question to
   // messages must NOT immediately erase the answer controls (v0.4.47 regression).
@@ -1196,12 +1316,14 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
       aiRunIdRef.current++;
       aiRunningRef.current = false;
       aiRequestIdRef.current = '';
+      turnIdRef.current = '';
+      lastUserTextRef.current = '';
+      setErrorMessage('');
+      setReconnectRequestId('');
       const oldReader = agentReaderRef.current;
       agentReaderRef.current = null;
       if (oldReader) void closeSseReader(oldReader, 'stale-run');
-      setIsAiLoading(false);
-      setIsStreaming(false);
-      setStreamingContent('');
+      clearTurnPreview();
       agentPlanRef.current = null;
       setAgentPlan(null);
       commandApprovals.clear();
@@ -1261,20 +1383,6 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
   useEffect(() => { loadSkills(); }, [loadSkills]);
   useEffect(() => { onSkillsChange(); }, [skills, onSkillsChange]);
 
-  // Monitoring
-  const [isMonitoring, setIsMonitoring] = useState(false);
-  const monitoringRef = useRef<{ active: boolean; timer: NodeJS.Timeout | null }>({
-    active: false, timer: null
-  });
-
-  const stopMonitoring = useCallback(() => {
-    setIsMonitoring(false);
-    monitoringRef.current.active = false;
-    if (monitoringRef.current.timer) clearTimeout(monitoringRef.current.timer);
-    if (socket) socket.emit('data', '\x03');
-    addMessage({ role: 'system', content: '【已中断】' });
-  }, [socket]);
-
   const handleSaveSkill = async (filename: string, content: string) => {
     try {
       const res = await fetch('/api/skills', {
@@ -1294,618 +1402,568 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
     } catch { return false; }
   };
 
-  //  Agent Mode
-  const handleAgentMode = async (userText: string, requestMessages: Message[], runId: number, signal: AbortSignal) => {
-    // 必须在聊天传输裁剪前从完整消息恢复正式流程。
-    const workflowRunContext = findLatestWorkflowExecutionContext(requestMessages);
-    stoppedByUserRef.current = false;
-    setIsStreaming(true);
-    setStreamingReasoning('');
-    setStreamingContent('');
-    setAiStatus(workflowRunContext ? '正在恢复流程进度…' : '正在连接 TRACE Agent…');
-
-    // 后台运行（detached）要凭 conversationId 回写对话存档：新对话先落库拿 id 再发请求，
-    // 否则用户在任务中途切走时服务端无法归属这次运行
+  const openAgentRequest = async (
+    requestMessages: Message[],
+    workflowRunContext: ReturnType<typeof findLatestWorkflowExecutionContext>,
+    turnId: string,
+    signal: AbortSignal,
+    dshImages?: InlineImageAttachment[],
+  ) => {
     const ensuredConversationId = activeConversationId
       || (onEnsureConversation ? await onEnsureConversation(requestMessages).catch(() => null) : null)
       || undefined;
+    // 正式流程上下文单独传输，长流程仍可读取 RUN/run.json 续跑。
+    // Compress only large multi-turn conversations; small JSON bodies are
+    // safer uncompressed through Apache/Baota reverse proxies.
+    const persistedAgentSettings = loadAgentSettings();
+    const clientTimeZone = (() => {
+      try { return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined; } catch { return undefined; }
+    })();
+    const reqPayload = {
+      profile: loadAIProfile(sessionId),
+      messages: prepareMessagesForAiTransport(requestMessages).map(m => ({ role: m.role, content: m.content })),
+      mode: 'agent' as const,
+      showInTerminal: !!aiClusterControl,
+      summary: conversationSummary || undefined,
+      agentConfig: {
+        engine: IS_COMPETITION_EDITION || isPublicWeb() ? 'native' : persistedAgentSettings.engine,
+        planningPolicy: persistedAgentSettings.planningPolicy,
+        confirmationPolicy: persistedAgentSettings.confirmationPolicy,
+        pathPolicy: persistedAgentSettings.pathPolicy,
+        maxCommands: persistedAgentSettings.maxCommands,
+        maxSteps: persistedAgentSettings.maxSteps,
+        planReview: persistedAgentSettings.planReview,
+        answerPolish: persistedAgentSettings.answerPolish,
+        dshReasoningEffort: persistedAgentSettings.dshReasoningEffort,
+        dshTodoReminder: persistedAgentSettings.dshTodoReminder,
+      },
+      ...(Array.isArray(dshImages) && dshImages.length > 0 ? { dshImages } : {}),
+      ...(clientTimeZone ? { timeZone: clientTimeZone } : {}),
+      resumePlan: agentPlanRef.current || undefined,
+      workflowRunContext: workflowRunContext || undefined,
+      locale,
+      workspace: agentWorkspace || undefined,
+      workspaces: agentWorkspaces.length > 0 ? agentWorkspaces : undefined,
+      conversationId: ensuredConversationId,
+      conversationContextId: conversationContextId || undefined,
+    };
+    const { body: reqBody, headers } = await prepareAiRequestBody(reqPayload);
+    // 多集群标签页：显式指定本会话，避免被 cookie 里的其他会话劫持
+    const reqHeaders = {
+      ...headers,
+      ...(sessionId ? { 'X-SSH-Session-Id': sessionId } : {}),
+      'X-TRACE-Turn-Id': turnId,
+    };
 
-    let fullText = '';
-    let fullReasoning = '';
-    let lastPreviewUpdateAt = 0;
-    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
-    let readerCloseReason: SseReaderCloseReason = 'completed';
-
-    let fetchTimedOut = false;
-    const FETCH_TIMEOUT_MS = 930_000;
-    // 与服务端 Agent 的 15 分钟硬上限对齐，多步骤任务不再被前端提前中止。
-    const STREAM_IDLE_MS = 90_000; // 90s 无任何数据判定断流（服务端 15s 心跳，90s 无消息即异常）
-
-    try {
-      console.log('[AI] Agent fetch start, runId=%d, msgCount=%d', runId, requestMessages.length);
-      // 正式流程上下文单独传输，不依赖最近 18 条窗口；长流程仍可读取 RUN/run.json 续跑。
-      // Compress only large multi-turn conversations; small JSON bodies are
-      // safer uncompressed through Apache/Baota reverse proxies.
-      const persistedAgentSettings = loadAgentSettings();
-      const reqPayload = {
-        profile: loadAIProfile(sessionId),
-        messages: prepareMessagesForAiTransport(requestMessages).map(m => ({ role: m.role, content: m.content })),
-        mode: 'agent' as const,
-        showInTerminal: !!aiClusterControl,
-        summary: conversationSummary || undefined,
-        agentConfig: {
-          engine: IS_COMPETITION_EDITION || isPublicWeb() ? 'native' : persistedAgentSettings.engine,
-          planningPolicy: persistedAgentSettings.planningPolicy,
-          confirmationPolicy: persistedAgentSettings.confirmationPolicy,
-          pathPolicy: persistedAgentSettings.pathPolicy,
-          maxCommands: persistedAgentSettings.maxCommands,
-          maxSteps: persistedAgentSettings.maxSteps,
-          planReview: persistedAgentSettings.planReview,
-          answerPolish: persistedAgentSettings.answerPolish,
-        },
-        resumePlan: agentPlanRef.current || undefined,
-        workflowRunContext: workflowRunContext || undefined,
-        locale,
-        workspace: agentWorkspace || undefined,
-        workspaces: agentWorkspaces.length > 0 ? agentWorkspaces : undefined,
-        conversationId: ensuredConversationId,
-        conversationContextId: conversationContextId || undefined,
-      };
-      const { body: reqBody, headers } = await prepareAiRequestBody(reqPayload);
-      // 多集群标签页：显式指定本会话，避免被 cookie 里的其他会话劫持
-      const reqHeaders = sessionId ? { ...headers, 'X-SSH-Session-Id': sessionId } : headers;
-
-      // Retryable fetch — handles transient ECONNRESET due to TCP race conditions
-      // between the browser's connection pool and the server's socket lifecycle.
-      let response: Response | undefined;
-      let lastFetchErr: any;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
-        try {
-          response = await fetch('/api/ai/stream', {
-            method: 'POST',
-            headers: reqHeaders,
-            body: reqBody,
-            signal,
-          });
-          break; // success
-        } catch (err: any) {
-          lastFetchErr = err;
-          // Only retry on network errors (TypeError), not on AbortError or HTTP errors
-          if (attempt < 2 && err.name === 'TypeError' && !signal.aborted) {
-            console.log('[AI] Fetch attempt %d failed with %s, retrying…', attempt + 1, err.message || err.name);
-            await new Promise(r => setTimeout(r, (attempt + 1) * 400));
-            continue;
-          }
-          throw err;
-        }
-      }
-      if (!response) throw lastFetchErr;
-
-      if (!response.ok) {
-        let errMsg = `HTTP ${response.status}`;
-        try { const err = await response.json(); errMsg = err.error || errMsg; } catch {}
-        throw new Error(errMsg);
-      }
-
-      onRunActivity?.();
-      reader = response.body!.getReader();
-      agentReaderRef.current = reader;
-      const decoder = new TextDecoder();
-      let buffer = '';
-      const fetchClock = new AgentTurnClock();
-
-      while (true) {
-        // Check user-initiated stop (handleStop increments aiRunIdRef)
-        if (!isCurrentAiRun(aiRunIdRef.current, runId)) {
-          readerCloseReason = 'stale-run';
-          break;
-        }
-        // 总时长上限
-        const fetchState = fetchClock.snapshot();
-        if ((!fetchState.waitingHuman && fetchState.activeMs > FETCH_TIMEOUT_MS) || fetchState.wallMs > 46 * 60_000) {
-          fetchTimedOut = true;
-          readerCloseReason = 'timeout';
-          break;
-        }
-        // 流空闲检测：服务端静默时 read() 会永久阻塞，90s 无数据判定断流
-        let readResult: ReadableStreamReadResult<Uint8Array>;
-        let readTimer: ReturnType<typeof setTimeout> | undefined;
-        try {
-          readResult = await Promise.race([
-            reader.read(),
-            new Promise<never>((_, reject) =>
-              { readTimer = setTimeout(() => reject(new Error('__stream_idle__')), STREAM_IDLE_MS); }),
-          ]);
-        } catch (idleErr: any) {
-          if (idleErr?.message === '__stream_idle__') {
-            fetchTimedOut = true;
-            readerCloseReason = 'timeout';
-            break;
-          }
-          throw idleErr;
-        } finally { if (readTimer) clearTimeout(readTimer); }
-        const { done, value } = readResult;
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed.startsWith('data: ')) continue;
-
-          try {
-            const event = JSON.parse(trimmed.slice(6));
-            fetchClock.observe(event);
-            if (typeof event.requestId === 'string' && event.requestId) aiRequestIdRef.current = event.requestId;
-
-            switch (event.type) {
-              case 'status':
-                if (event.message) setAiStatus(String(event.message));
-                break;
-              case 'compacted': {
-                // 服务端上下文自动压缩：早期消息已被摘要替换。轻提示，不改变布局。
-                const compactedCount = Number(event.count) || 0;
-                if (compactedCount > 0) {
-                  addMessage({
-                    role: 'system',
-                    content: isEnglish
-                      ? `[🗜️ Context compacted] ${compactedCount} earlier messages were compressed into a summary to fit the model context.`
-                      : `[🗜️ 上下文压缩] 早期 ${compactedCount} 条消息已压缩为摘要，以适配模型上下文长度。`,
-                  });
-                }
-                break;
-              }
-              case 'content':
-                fullText += event.content;
-                if (Date.now() - lastPreviewUpdateAt >= 100) {
-                  lastPreviewUpdateAt = Date.now();
-                  setStreamingContent(fullText);
-                }
-                setAiStatus('AI 正在组织结果…');
-                break;
-              case 'reasoning':
-                fullReasoning += event.content || '';
-                if (Date.now() - lastPreviewUpdateAt >= 100) {
-                  lastPreviewUpdateAt = Date.now();
-                  setStreamingReasoning(fullReasoning);
-                }
-                setAiStatus(workflowRunContext ? '流程执行器正在核对当前步骤…' : 'AI 正在推理和规划…');
-                break;
-              case 'tool_call':
-                setAiStatus(event.name === 'run_command' ? t('AI 正在执行计算资源命令…') : (isEnglish ? `AI is using ${event.name || 'a tool'}…` : `AI 正在使用 ${event.name || '工具'}…`));
-                // 保留“显示 AI 正在运行什么代码”的能力：run_command 在聊天中显示命令
-                if (event.name === 'run_command') {
-                  const args = typeof event.args === 'string' ? event.args : JSON.stringify(event.args);
-                  const command = (event.args as { command?: string })?.command || args;
-                  addMessage({ role: 'system', content: `[AI 执行命令] ${command}` });
-                } else if (event.name !== 'ask_user') {
-                  addMessage({
-                    role: 'system',
-                    content: `[🔧 ${event.name}] ${typeof event.args === 'string' ? event.args : JSON.stringify(event.args)}`,
-                  });
-                }
-                break;
-              case 'tool_result':
-                // 命令类工具的输出保留在上下文但不在 UI 中直接展示
-                if (event.name === 'run_command') {
-                  addMessage({
-                    role: 'system',
-                    content: `[命令输出]\n${event.result || ''}`,
-                  });
-                } else if (event.name !== 'ask_user') {
-                  addMessage({
-                    role: 'system',
-                    content: `[📋 ${event.name}] ${event.result || ''}`,
-                  });
-                }
-                break;
-              case 'step':
-                // Step indicator: show for first few steps only
-                if (event.step && event.step <= 3) {
-                  addMessage({ role: 'system', content: `[Agent step ${event.step}]` });
-                }
-                break;
-              case 'plan': {
-                const plan = event.plan;
-                persistAgentPlan(plan || null);
-                const steps = Array.isArray(plan?.steps)
-                  ? plan.steps.map((step: any) => `${step.id}. ${step.title}（验证：${step.verification}）`).join('\n')
-                  : '';
-                addMessage({ role: 'system', content: `[Agent 计划]\n目标：${plan?.goal || userText}\n${steps}` });
-                break;
-              }
-              case 'plan_update': {
-                const previousStep = Array.isArray(agentPlanRef.current?.steps)
-                  ? agentPlanRef.current.steps.find((item: any) => String(item.id) === String(event.stepId))
-                  : null;
-                if (event.plan) persistAgentPlan(event.plan);
-                const step = Array.isArray(event.plan?.steps)
-                  ? event.plan.steps.find((item: any) => String(item.id) === String(event.stepId))
-                  : null;
-                if (step && (previousStep?.status !== step.status || step.summary !== previousStep?.summary)) {
-                  const detail = step.summary ? `：${step.summary}` : '';
-                  addMessage({ role: 'system', content: `[计划进度] ${step.id}. ${step.title} → ${step.status}${detail}` });
-                }
-                break;
-              }
-              case 'ask': {
-                const question = String(event.question || (isEnglish ? 'Please confirm the next step.' : '请确认下一步。'));
-                if (fullText.trim()) addMessage({ role: 'assistant', content: fullText.trim() });
-                fullText = '';
-                setStreamingContent('');
-                userQuestions.handleEvent(event);
-                setAiStatus(isEnglish ? 'Waiting for your answer…' : '正在等待你回答…');
-                addMessage({ role: 'assistant', content: formatUserQuestionMessage(question, event.options, isEnglish, event.optionDetails, event.questions) });
-                break;
-              }
-              case 'ask_resolved':
-                userQuestions.handleEvent(event);
-                break;
-              case 'confirm': {
-                commandApprovals.handleEvent(event);
-                break;
-              }
-              case 'confirm_resolved':
-                commandApprovals.handleEvent(event);
-                break;
-              case 'plan_review': {
-                planReviews.handleEvent(event);
-                setAiStatus(isEnglish ? 'Waiting for plan approval…' : '等待你审批计划…');
-                break;
-              }
-              case 'plan_review_resolved': {
-                planReviews.handleEvent(event);
-                if (event.action === 'approve' || event.action === 'edit') {
-                  setAiStatus(isEnglish ? 'Plan approved, continuing…' : '计划已批准，继续执行…');
-                }
-                break;
-              }
-              case 'steer_applied':
-                setSteerNotice(isEnglish ? 'Steer delivered — the AI is responding to it.' : '插话已注入，AI 正在响应你的最新指示。');
-                break;
-              case 'steer_unconsumed':
-                setSteerNotice(isEnglish ? 'The turn ended before the steer was consumed; it is saved in the conversation.' : '本轮在插话生效前已结束，内容已存入对话，下一轮生效。');
-                break;
-              case 'ask_done':
-                // Agent finished after asking. Clear streaming preview first
-                // so the final message doesn't visually duplicate.
-                aiRunningRef.current = false;
-                if (isCurrentAiRun(aiRunIdRef.current, runId)) setIsAiLoading(false);
-                setStreamingContent('');
-                setAiStatus(isEnglish ? 'Waiting for your answer…' : '正在等待你回答…');
-                if (fullText.trim()) {
-                  addMessage({ role: 'assistant', content: fullText.trim() });
-                }
-                fullText = '';
-                break;
-              case 'done': {
-                const isAskDone = event.content === '__ASK__';
-                commandApprovals.clear();
-                if (!isAskDone) userQuestions.clear();
-                planReviews.clear();
-                setSteerNotice('');
-                aiRunningRef.current = false;
-                if (isCurrentAiRun(aiRunIdRef.current, runId)) setIsAiLoading(false);
-                setStreamingContent('');
-                setStreamingReasoning('');
-                setAiStatus(isAskDone
-                  ? (isEnglish ? 'Waiting for your answer…' : '正在等待你回答…')
-                  : (isEnglish ? 'Agent turn ended' : 'Agent 本轮已结束'));
-                const finalText = resolveAgentDoneText(event.authoritative ? '' : fullText, event.content);
-                const thoughtSteps = fullReasoning.trim()
-                  ? [{ step: 1, content: fullReasoning.trim() }]
-                  : undefined;
-                if (finalText) {
-                  addMessage({ role: 'assistant', content: finalText, ...(thoughtSteps ? { thoughtSteps } : {}) });
-                } else if (isAgentDoneCancelled(fullText, event.content)) {
-                  addMessage({ role: 'system', content: '[🛑 Agent cancelled]' });
-                }
-                if (agentPlanRef.current?.status === 'cancelled'
-                  || (Array.isArray(agentPlanRef.current?.steps) && agentPlanRef.current.steps.every((step: any) => step.status === 'done' || step.status === 'skipped'))) {
-                  if (!agentPlanRef.current?.brief) persistAgentPlan(null);
-                }
-                fullText = '';
-                fullReasoning = '';
-                break;
-              }
-              case 'ssh_dead':
-                addMessage({ role: 'system', content: '⚠️ SSH 会话已断开，请重新连接（对话已保留）' });
-                setErrorMessage(event.error || 'SSH disconnected');
-                aiRunningRef.current = false;
-                if (isCurrentAiRun(aiRunIdRef.current, runId)) setIsAiLoading(false);
-                setIsStreaming(false);
-                setAiStatus('SSH 主连接已断开');
-                break;
-              case 'workflow_run_missing': {
-                // 集群上的 RUN 目录/run.json 已被清理或移动：写入解绑标记（隐藏行），
-                // 之后 findLatestWorkflowExecutionContext 不再把本对话绑回这个死运行，
-                // 用户的新指令直接按普通对话处理，不再每轮重复同一个报错。
-                const goneRunDir = String(event.runDir || '');
-                const note = isEnglish
-                  ? `⚠️ The workflow run state no longer exists on the cluster (run.json under ${goneRunDir} is missing — the directory was probably cleaned up or moved). This conversation has left workflow execution mode; new messages will run as a normal chat.`
-                  : `⚠️ 流程运行状态在集群上已不存在（${goneRunDir} 下的 run.json 丢失，目录可能已被清理或移动）。本对话已退出流程执行模式，之后的消息将按普通对话处理。`;
-                addMessage({ role: 'system', content: `${formatWorkflowRunDetached(goneRunDir)}\n${note}` });
-                aiRunningRef.current = false;
-                if (isCurrentAiRun(aiRunIdRef.current, runId)) setIsAiLoading(false);
-                setIsStreaming(false);
-                setStreamingContent('');
-                setAiStatus(isEnglish ? 'Workflow run detached' : '已退出流程执行模式');
-                break;
-              }
-              case 'error':
-                commandApprovals.clear();
-                userQuestions.clear();
-                planReviews.clear();
-                setSteerNotice('');
-                addMessage({ role: 'system', content: `[❌ Error] ${event.error}` });
-                setErrorMessage(String(event.error || 'AI 请求出错'));
-                // 错误事件本身就是本轮的终止状态。不等待供应商/服务端
-                // 再额外关闭连接，避免界面继续显示“生成中”。
-                aiRunningRef.current = false;
-                if (isCurrentAiRun(aiRunIdRef.current, runId)) setIsAiLoading(false);
-                setIsStreaming(false);
-                setStreamingContent('');
-                setStreamingReasoning('');
-                setAiStatus('AI 本轮已结束');
-                break;
-            }
-          } catch {
-            // Skip malformed SSE lines
-          }
-        }
-      }
-
-      // If the SSE stream closed cleanly before a terminal 'done' event arrived
-      // (e.g. reverse proxy idle close), preserve the streamed reply instead of discarding it.
-      if (fullText.trim() && fullText !== '__ASK__' && fullText !== '__CANCELLED__' && isCurrentAiRun(aiRunIdRef.current, runId)) {
-        const thoughtSteps = fullReasoning.trim() ? [{ step: 1, content: fullReasoning.trim() }] : undefined;
-        addMessage({
-          role: 'assistant',
-          content: fetchTimedOut
-            ? `${fullText.trim()}\n\n${isEnglish ? '*(Connection interrupted; reply may be incomplete.)*' : '*(连接中断，回答可能不完整)*'}`
-            : fullText.trim(),
-          ...(thoughtSteps ? { thoughtSteps } : {}),
+    // Retryable fetch — handles transient ECONNRESET due to TCP race conditions
+    // between the browser's connection pool and the server's socket lifecycle.
+    let response: Response | undefined;
+    let lastFetchErr: any;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      try {
+        response = await fetch('/api/ai/stream', {
+          method: 'POST',
+          headers: reqHeaders,
+          body: reqBody,
+          signal,
         });
-        fullText = '';
-        fullReasoning = '';
-      }
-      // Release reader lock so the browser can reuse the TCP connection.
-      // Do not cancel on normal EOF: that can turn a clean SSE finish into a
-      // client-side abort and poison the next POST behind nginx.
-      await closeSseReader(reader, readerCloseReason);
-      if (fetchTimedOut && !stoppedByUserRef.current) {
-        addMessage({ role: 'system', content: '[⏱️ AI request timeout or connection lost, please retry]' });
-        setErrorMessage('AI 请求超时或连接中断，可点击重试');
-      }
-    } catch (err: any) {
-      await closeSseReader(reader, 'error');
-      if (fetchTimedOut) {
-        if (!stoppedByUserRef.current) {
-          addMessage({ role: 'system', content: '[⏱️ AI request timeout or connection lost, please retry]' });
-          setErrorMessage('AI 请求超时或连接中断，可点击重试');
+        break; // success
+      } catch (err: any) {
+        lastFetchErr = err;
+        // Only retry on network errors (TypeError), not on AbortError or HTTP errors
+        if (attempt < 2 && err.name === 'TypeError' && !signal.aborted) {
+          console.log('[AI] Fetch attempt %d failed with %s, retrying…', attempt + 1, err.message || err.name);
+          await new Promise(r => setTimeout(r, (attempt + 1) * 400));
+          continue;
         }
-      } else if (err.name !== 'AbortError') {
-        // Only show non-abort errors (AbortError is from user stop, no need to show)
-        addMessage({ role: 'system', content: `[✗ Agent error] ${err.message || String(err)}` });
-        setErrorMessage(err.message || String(err));
+        throw err;
       }
-      stoppedByUserRef.current = false;
-    } finally {
-      if (isCurrentAiRun(aiRunIdRef.current, runId)) {
-        agentReaderRef.current = null;
-        setIsStreaming(false);
-        setStreamingContent('');
-        setStreamingReasoning('');
-      }
+    }
+    if (!response) throw lastFetchErr;
+
+    if (!response.ok) {
+      let errMsg = `HTTP ${response.status}`;
+      try { const err = await response.json(); errMsg = err.error || errMsg; } catch {}
+      throw new Error(errMsg);
+    }
+
+    return response;
+  };
+
+  // A replayed completion can precede the background archive write. Never replace
+  // a live answer with an older snapshot or a different turn's conversation.
+  const syncAttachedResult = async (conversationId: string, runId: number, finalText: string) => {
+    for (const waitMs of [200, 600, 1200]) {
+      await new Promise(resolve => setTimeout(resolve, waitMs));
+      if (!isCurrentAiRun(aiRunIdRef.current, runId)) return;
+      try {
+        const res = await fetch(`/api/conversations/${encodeURIComponent(conversationId)}`, {
+          credentials: 'include',
+          headers: sessionId ? { 'X-SSH-Session-Id': sessionId } : {},
+        });
+        const data = await res.json();
+        if (!isCurrentAiRun(aiRunIdRef.current, runId)) return;
+        if (data?.success && Array.isArray(data.conversation?.messages)) {
+          const loaded: Message[] = data.conversation.messages.filter(
+            (m: any) => m && ['system', 'user', 'assistant'].includes(m.role) && typeof m.content === 'string',
+          );
+          if (loaded.at(-1)?.role === 'assistant' && loaded.at(-1)?.content === finalText) {
+            if (loaded.length > messagesRef.current.length) onMessagesChange(loaded);
+            return;
+          }
+        }
+      } catch { /* The SSE result is already visible. */ }
     }
   };
 
-  // ─── 后台运行接续 ────────────────────────────────────────────────
-  // 回到一个仍在后台运行的对话时，attach 到服务端缓冲流：先重放脱连期间
-  // 的事件，再实时接收后续；终态后服务端关闭连接。
-  const attachToRun = async (requestId: string, runId: number) => {
-    stoppedByUserRef.current = false;
+  const consumeAgentStream = async (
+    response: Response, runId: number, userText: string, replaying: boolean,
+    workflowRunContext: ReturnType<typeof findLatestWorkflowExecutionContext>,
+  ) => {
+    const isCurrent = () => isCurrentAiRun(aiRunIdRef.current, runId);
+    if (!isCurrent()) {
+      await response.body?.cancel().catch(() => {});
+      return;
+    }
+    if (!response.body) throw new InterruptedAgentStream('missing stream');
+    const reader = response.body.getReader();
+    agentReaderRef.current = reader;
+    // Replayed traces may span hundreds of events. Consume only as many copies
+    // as were already displayed in this turn, preserving real repeated calls.
+    const previous = new Map<string, number>();
+    if (replaying) {
+      for (let i = messagesRef.current.length - 1; i >= 0; i--) {
+        const item = messagesRef.current[i];
+        if (item.role === 'user') break;
+        const key = item.role + ':' + item.content;
+        previous.set(key, (previous.get(key) || 0) + 1);
+      }
+    }
+    const appendEventMessage = (message: Message) => {
+      if (previous.size) {
+        const key = message.role + ':' + message.content;
+        const count = previous.get(key) || 0;
+        if (count > 0) {
+          if (count === 1) previous.delete(key);
+          else previous.set(key, count - 1);
+          return;
+        }
+      }
+      addMessage(message);
+    };
+    const turnBuf = createStreamTurnBuffer();
+    let previewFlushTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastPreviewFlushAt = 0;
+    const flushPreviewNow = () => {
+      if (previewFlushTimer) {
+        clearTimeout(previewFlushTimer);
+        previewFlushTimer = null;
+      }
+      if (!isCurrentAiRun(aiRunIdRef.current, runId)) return;
+      lastPreviewFlushAt = Date.now();
+      setStreamingContent(turnBuf.getContent());
+      const steps = turnBuf.getThoughtSteps({ trim: false });
+      setStreamingThoughtSteps(steps);
+      setStreamingReasoning(steps.map(s => s.content).join('\n\n'));
+    };
+    const schedulePreviewFlush = () => {
+      const elapsed = Date.now() - lastPreviewFlushAt;
+      if (elapsed >= 50) {
+        flushPreviewNow();
+      } else if (!previewFlushTimer) {
+        previewFlushTimer = setTimeout(() => {
+          previewFlushTimer = null;
+          flushPreviewNow();
+        }, Math.max(16, 50 - elapsed));
+      }
+    };
+    const clearPreviewTimer = () => {
+      if (previewFlushTimer) {
+        clearTimeout(previewFlushTimer);
+        previewFlushTimer = null;
+      }
+    };
+    let completed = false;
+    try {
+      for await (const event of readAgentEvents(reader, isCurrent)) {
+        if (!isCurrent()) return;
+        if (typeof event.requestId === 'string' && event.requestId) aiRequestIdRef.current = event.requestId;
+
+        switch (event.type) {
+          case 'status':
+            if (event.message) setAiStatus(String(event.message));
+            break;
+          case 'compacted': {
+            // 服务端或 DSH 0.3.0 上下文自动压缩：早期消息已被摘要替换；DSH 0.3.0 额外附带 token 与摘要预览。
+            const compactedCount = Number(event.count) || 0;
+            const tokens = typeof event.tokens === 'number' && event.tokens > 0 ? event.tokens : 0;
+            const summaryText = typeof event.summary === 'string' ? event.summary.trim() : '';
+            const modelName = typeof event.model === 'string' && event.model ? event.model : '';
+            if (compactedCount > 0 || summaryText) {
+              const extraMeta = [
+                tokens > 0 ? `~${tokens.toLocaleString()} tokens` : '',
+                modelName ? (isEnglish ? `via ${modelName}` : `摘要模型 ${modelName}`) : '',
+              ].filter(Boolean).join(' · ');
+              const headline = compactedCount > 0
+                ? (isEnglish
+                  ? `[🗜️ Context compacted] ${compactedCount} earlier messages were compressed into a summary to fit the model context.${extraMeta ? ` (${extraMeta})` : ''}`
+                  : `[🗜️ 上下文压缩] 早期 ${compactedCount} 条消息已压缩为摘要，以适配模型上下文长度。${extraMeta ? `（${extraMeta}）` : ''}`)
+                : (isEnglish
+                  ? `[🗜️ Context compacted] Earlier history compressed into a summary.${extraMeta ? ` (${extraMeta})` : ''}`
+                  : `[🗜️ 上下文压缩] 早期对话已压缩为摘要。${extraMeta ? `（${extraMeta}）` : ''}`);
+              appendEventMessage({
+                role: 'system',
+                content: summaryText ? `${headline}\n\n${summaryText.slice(0, 1600)}` : headline,
+              });
+            }
+            break;
+          }
+          case 'dsh_todo': {
+            const todos = Array.isArray(event.todos) ? event.todos : [];
+            if (todos.length > 0) {
+              const lines = todos.map((item: any) => {
+                const icon = item.status === 'completed' ? '✓' : item.status === 'in_progress' ? '▸' : '○';
+                return `${icon} ${String(item.content || '')}`;
+              }).join('\n');
+              appendEventMessage({
+                role: 'system',
+                content: `[📋 ${isEnglish ? 'DSH Todo' : 'DSH 任务清单'}]\n${lines}`,
+              });
+            }
+            break;
+          }
+          case 'dsh_goal': {
+            const goal = event.goal;
+            if (goal && typeof goal === 'object') {
+              const roundInfo = typeof goal.roundsStarted === 'number' && typeof goal.maxGoalRounds === 'number'
+                ? ` (${goal.roundsStarted}/${goal.maxGoalRounds})`
+                : '';
+              appendEventMessage({
+                role: 'system',
+                content: `[🎯 ${isEnglish ? 'DSH Goal' : 'DSH 多轮目标'} · ${String(goal.phase || event.operation || 'active')}${roundInfo}] ${String(goal.objective || '')}`,
+              });
+            }
+            break;
+          }
+          case 'dsh_subagent': {
+            const idTail = typeof event.childSessionId === 'string' ? event.childSessionId.slice(-8) : '';
+            if (event.status === 'started') {
+              appendEventMessage({
+                role: 'system',
+                content: isEnglish
+                  ? `[🤖 Subagent started] Delegated subtask to child session ${idTail}`
+                  : `[🤖 子智能体启动] 已派发子任务并行处理（${idTail}）`,
+              });
+            } else {
+              const outcomeText = event.outcome === 'ok'
+                ? (isEnglish ? 'completed' : '已完成')
+                : String(event.stopReason || 'stopped');
+              const preview = typeof event.preview === 'string' && event.preview ? `\n${event.preview}` : '';
+              appendEventMessage({
+                role: 'system',
+                content: isEnglish
+                  ? `[🤖 Subagent ${outcomeText}] Child ${idTail}${preview}`
+                  : `[🤖 子智能体${outcomeText}] 会话 ${idTail}${preview}`,
+              });
+            }
+            break;
+          }
+          case 'ptc_subcall': {
+            if (event.phase === 'end') {
+              const name = String(event.name || 'tool');
+              const summary = typeof event.result === 'string' ? event.result.slice(0, 600) : '';
+              appendEventMessage({
+                role: 'system',
+                content: `[⚙️ PTC ${name}] ${summary || (event.failed ? 'failed' : 'ok')}`,
+              });
+            }
+            break;
+          }
+          case 'content':
+            turnBuf.appendContent(typeof event.content === 'string' ? event.content : '');
+            schedulePreviewFlush();
+            setAiStatus('AI 正在组织结果…');
+            break;
+          case 'reasoning':
+            turnBuf.appendReasoning(
+              typeof event.content === 'string' ? event.content : '',
+              typeof event.step === 'number' ? event.step : undefined,
+            );
+            schedulePreviewFlush();
+            setAiStatus(workflowRunContext ? '流程执行器正在核对当前步骤…' : 'AI 正在推理和规划…');
+            break;
+          case 'tool_call':
+            turnBuf.markToolBoundary();
+            flushPreviewNow();
+            setAiStatus(event.name === 'run_command' ? t('AI 正在执行计算资源命令…') : (isEnglish ? `AI is using ${event.name || 'a tool'}…` : `AI 正在使用 ${event.name || '工具'}…`));
+            // 保留“显示 AI 正在运行什么代码”的能力：run_command 在聊天中显示命令
+            if (event.name === 'run_command') {
+              const args = typeof event.args === 'string' ? event.args : JSON.stringify(event.args);
+              const command = (event.args as { command?: string })?.command || args;
+              appendEventMessage({ role: 'system', content: `[AI 执行命令] ${command}` });
+            } else if (event.name !== 'ask_user') {
+              appendEventMessage({
+                role: 'system',
+                content: `[🔧 ${event.name}] ${typeof event.args === 'string' ? event.args : JSON.stringify(event.args)}`,
+              });
+            }
+            break;
+          case 'tool_result':
+            if (event.name) setAiStatus(isEnglish ? `Finished ${event.name}, continuing…` : `${event.name} 执行完成，继续处理…`);
+            // 命令类工具的输出保留在上下文但不在 UI 中直接展示
+            if (event.name === 'run_command') {
+              appendEventMessage({
+                role: 'system',
+                content: `[命令输出]\n${event.result || ''}`,
+              });
+            } else if (event.name !== 'ask_user') {
+              appendEventMessage({
+                role: 'system',
+                content: `[📋 ${event.name}] ${event.result || ''}`,
+              });
+            }
+            break;
+          case 'step':
+            turnBuf.markStepBoundary();
+            flushPreviewNow();
+            // Step indicator: show for first few steps only
+            if (event.step && event.step <= 3) {
+              appendEventMessage({ role: 'system', content: `[Agent step ${event.step}]` });
+            }
+            break;
+          case 'plan': {
+            const plan = event.plan;
+            persistAgentPlan(plan || null);
+            const steps = Array.isArray(plan?.steps)
+              ? plan.steps.map((step: any) => `${step.id}. ${step.title}（验证：${step.verification}）`).join('\n')
+              : '';
+            appendEventMessage({ role: 'system', content: `[Agent 计划]\n目标：${plan?.goal || userText}\n${steps}` });
+            break;
+          }
+          case 'plan_update': {
+            const previousStep = Array.isArray(agentPlanRef.current?.steps)
+              ? agentPlanRef.current.steps.find((item: any) => String(item.id) === String(event.stepId))
+              : null;
+            if (event.plan) persistAgentPlan(event.plan);
+            const step = Array.isArray(event.plan?.steps)
+              ? event.plan.steps.find((item: any) => String(item.id) === String(event.stepId))
+              : null;
+            if (step && (previousStep?.status !== step.status || step.summary !== previousStep?.summary)) {
+              const detail = step.summary ? `：${step.summary}` : '';
+              appendEventMessage({ role: 'system', content: `[计划进度] ${step.id}. ${step.title} → ${step.status}${detail}` });
+            }
+            break;
+          }
+          case 'ask': {
+            clearPreviewTimer();
+            const question = String(event.question || (isEnglish ? 'Please confirm the next step.' : '请确认下一步。'));
+            const askThoughts = turnBuf.getThoughtSteps();
+            const preAskText = turnBuf.getContent().trim();
+            if (preAskText) {
+              appendEventMessage({ role: 'assistant', content: preAskText, ...(askThoughts.length > 0 ? { thoughtSteps: askThoughts } : {}) });
+              turnBuf.resetReasoning();
+            }
+            turnBuf.resetContent();
+            setStreamingContent('');
+            setStreamingReasoning('');
+            setStreamingThoughtSteps([]);
+            userQuestions.handleEvent(event);
+            setAiStatus(isEnglish ? 'Waiting for your answer…' : '正在等待你回答…');
+            const remainingThoughts = turnBuf.getThoughtSteps();
+            turnBuf.resetReasoning();
+            appendEventMessage({
+              role: 'assistant',
+              content: formatUserQuestionMessage(question, event.options, isEnglish, event.optionDetails, event.questions),
+              ...(remainingThoughts.length > 0 ? { thoughtSteps: remainingThoughts } : {}),
+            });
+            break;
+          }
+          case 'ask_resolved':
+            userQuestions.handleEvent(event);
+            break;
+          case 'confirm': {
+            commandApprovals.handleEvent(event);
+            break;
+          }
+          case 'confirm_resolved':
+            commandApprovals.handleEvent(event);
+            break;
+          case 'plan_review': {
+            planReviews.handleEvent(event);
+            setAiStatus(isEnglish ? 'Waiting for plan approval…' : '等待你审批计划…');
+            break;
+          }
+          case 'plan_review_resolved': {
+            planReviews.handleEvent(event);
+            if (event.action === 'approve' || event.action === 'edit') {
+              setAiStatus(isEnglish ? 'Plan approved, continuing…' : '计划已批准，继续执行…');
+            }
+            break;
+          }
+          case 'steer_applied':
+            setSteerNotice(isEnglish ? 'Steer delivered — the AI is responding to it.' : '插话已注入，AI 正在响应你的最新指示。');
+            break;
+          case 'steer_unconsumed':
+            setSteerNotice(isEnglish ? 'The turn ended before the steer was consumed; it is saved in the conversation.' : '本轮在插话生效前已结束，内容已存入对话，下一轮生效。');
+            break;
+          case 'ask_done': {
+            setAiStatus(isEnglish ? 'Waiting for your answer…' : '正在等待你回答…');
+            const askDoneText = turnBuf.getContent().trim();
+            const askDoneThoughts = turnBuf.getThoughtSteps();
+            if (askDoneText) {
+              appendEventMessage({ role: 'assistant', content: askDoneText, ...(askDoneThoughts.length > 0 ? { thoughtSteps: askDoneThoughts } : {}) });
+            }
+            turnBuf.resetAll();
+            break;
+          }
+          case 'done': {
+            const isAskDone = event.content === '__ASK__';
+            commandApprovals.clear();
+            if (!isAskDone) userQuestions.clear();
+            planReviews.clear();
+            setSteerNotice('');
+            setAiStatus(isAskDone
+              ? (isEnglish ? 'Waiting for your answer…' : '正在等待你回答…')
+              : (isEnglish ? 'Agent turn ended' : 'Agent 本轮已结束'));
+            const bufferedText = turnBuf.getContent();
+            const finalText = resolveAgentDoneText(event.authoritative ? '' : bufferedText, event.content);
+            const collectedThoughts = turnBuf.getThoughtSteps();
+            const thoughtSteps = collectedThoughts.length > 0 ? collectedThoughts : undefined;
+            if (finalText) {
+              appendEventMessage({ role: 'assistant', content: finalText, ...(thoughtSteps ? { thoughtSteps } : {}) });
+            } else if (isAgentDoneCancelled(bufferedText, event.content)) {
+              appendEventMessage({ role: 'system', content: '[🛑 Agent cancelled]' });
+            }
+            if (replaying && activeConversationId && !isAskDone && finalText) {
+              void syncAttachedResult(activeConversationId, runId, finalText);
+            }
+            if (agentPlanRef.current?.status === 'cancelled'
+              || (Array.isArray(agentPlanRef.current?.steps) && agentPlanRef.current.steps.every((step: any) => step.status === 'done' || step.status === 'skipped'))) {
+              if (!agentPlanRef.current?.brief) persistAgentPlan(null);
+            }
+            turnBuf.resetAll();
+            break;
+          }
+          case 'ssh_dead':
+            appendEventMessage({ role: 'system', content: '⚠️ SSH 会话已断开，请重新连接（对话已保留）' });
+            setErrorMessage(event.error || 'SSH disconnected');
+            setAiStatus('SSH 主连接已断开');
+            break;
+          case 'workflow_run_missing': {
+            // 集群上的 RUN 目录/run.json 已被清理或移动：写入解绑标记（隐藏行），
+            // 之后 findLatestWorkflowExecutionContext 不再把本对话绑回这个死运行，
+            // 用户的新指令直接按普通对话处理，不再每轮重复同一个报错。
+            const goneRunDir = String(event.runDir || '');
+            const note = isEnglish
+              ? `⚠️ The workflow run state no longer exists on the cluster (run.json under ${goneRunDir} is missing — the directory was probably cleaned up or moved). This conversation has left workflow execution mode; new messages will run as a normal chat.`
+              : `⚠️ 流程运行状态在集群上已不存在（${goneRunDir} 下的 run.json 丢失，目录可能已被清理或移动）。本对话已退出流程执行模式，之后的消息将按普通对话处理。`;
+            appendEventMessage({ role: 'system', content: `${formatWorkflowRunDetached(goneRunDir)}\n${note}` });
+            setAiStatus(isEnglish ? 'Workflow run detached' : '已退出流程执行模式');
+            break;
+          }
+          case 'error':
+            commandApprovals.clear();
+            userQuestions.clear();
+            planReviews.clear();
+            setSteerNotice('');
+            appendEventMessage({ role: 'system', content: `[❌ Error] ${event.error}` });
+            setErrorMessage(String(event.error || 'AI 请求出错'));
+            if (event.code === 'already_running' && event.requestId) setReconnectRequestId(event.requestId);
+            setAiStatus('AI 本轮已结束');
+            break;
+        }
+      }
+      completed = true;
+    } catch (error) {
+      // Only expose a preview as an incomplete reply when no replay is possible.
+      if (isCurrent() && !aiRequestIdRef.current && turnBuf.getContent().trim()) {
+        const note = isEnglish ? 'Connection interrupted. This reply may be incomplete.' : '连接中断，回答可能不完整。';
+        addMessage({ role: 'assistant', content: `${turnBuf.getContent()}\n\n*(${note})*` });
+      }
+      throw error;
+    } finally {
+      clearPreviewTimer();
+      if (agentReaderRef.current === reader) agentReaderRef.current = null;
+      await closeSseReader(reader, completed ? 'completed' : 'error');
+    }
+  };
+
+  const runAgentTurn = async (requestMessages: Message[], replayRequestId = '', dshImages?: InlineImageAttachment[]) => {
+    if (aiRunningRef.current) return;
+    const runId = ++aiRunIdRef.current;
+    const isCurrent = () => isCurrentAiRun(aiRunIdRef.current, runId);
+    const controller = new AbortController();
+    abortRef.current = controller;
     aiRunningRef.current = true;
+    aiRequestIdRef.current = replayRequestId;
+    turnIdRef.current = replayRequestId ? '' : uuidv4();
+    const workflowRunContext = findLatestWorkflowExecutionContext(requestMessages);
+    const userText = latestUserMessage(requestMessages)?.content || '';
+    setErrorMessage('');
+    setReconnectRequestId('');
+    setSteerNotice('');
     setIsAiLoading(true);
     setIsStreaming(true);
     setStreamingReasoning('');
+    setStreamingThoughtSteps([]);
+    setStreamingReasoningOpen(null);
     setStreamingContent('');
-    setAiStatus('正在恢复后台任务…');
-    let fullText = '';
-    let fullReasoning = '';
-    let lastPreviewUpdateAt = 0;
-    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
-    try {
+    setAiStatus(replayRequestId ? '正在恢复后台任务…' : workflowRunContext ? '正在恢复流程进度…' : '正在连接 TRACE Agent…');
+
+    const attach = async (requestId: string) => {
       const response = await fetch(`/api/ai/stream/attach?requestId=${encodeURIComponent(requestId)}`, {
         headers: sessionId ? { 'X-SSH-Session-Id': sessionId } : {},
+        signal: controller.signal,
       });
-      if (!response.ok || !response.body) {
-        // attach 失败（非 2xx/无流）：必须清理运行标记，否则界面永远停在"生成中"。
-        aiRunningRef.current = false;
-        if (isCurrentAiRun(aiRunIdRef.current, runId)) {
-          setIsAiLoading(false);
-          setIsStreaming(false);
-          setAiStatus('后台任务接续失败，可重试');
-          setErrorMessage(`后台任务接续失败（HTTP ${response.status}），可重试`);
-        }
+      if (response.status === 404) {
+        if (!isCurrent()) return;
+        commandApprovals.clear();
+        userQuestions.clear();
+        planReviews.clear();
+        lastUserTextRef.current = '';
+        setErrorMessage(isEnglish ? 'This run has expired. Reopen the conversation to check saved results.' : '任务的实时记录已过期，请重新打开对话查看已保存的结果。');
         return;
       }
-      reader = response.body.getReader();
-      agentReaderRef.current = reader;
-      aiRequestIdRef.current = requestId;
-      const decoder = new TextDecoder();
-      let buffer = '';
-      while (true) {
-        if (!isCurrentAiRun(aiRunIdRef.current, runId)) break;
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-        for (const line of lines) {
-          const trimmedLine = line.trim();
-          if (!trimmedLine.startsWith('data: ')) continue;
-          try {
-            const event = JSON.parse(trimmedLine.slice(6));
-            switch (event.type) {
-              case 'confirm':
-              case 'confirm_resolved':
-                commandApprovals.handleEvent(event);
-                break;
-              case 'plan':
-              case 'plan_update':
-                if (event.plan) persistAgentPlan(event.plan);
-                break;
-              case 'plan_review':
-                planReviews.handleEvent(event);
-                setAiStatus(isEnglish ? 'Waiting for plan approval…' : '等待你审批计划…');
-                break;
-              case 'plan_review_resolved':
-                planReviews.handleEvent(event);
-                break;
-              case 'steer_applied':
-                setSteerNotice(isEnglish ? 'Steer delivered — the AI is responding to it.' : '插话已注入，AI 正在响应你的最新指示。');
-                break;
-              case 'steer_unconsumed':
-                setSteerNotice(isEnglish ? 'The turn ended before the steer was consumed; it is saved in the conversation.' : '本轮在插话生效前已结束，内容已存入对话，下一轮生效。');
-                break;
-              case 'ask': {
-                if (fullText.trim()) addMessage({ role: 'assistant', content: fullText.trim() });
-                fullText = '';
-                setStreamingContent('');
-                userQuestions.handleEvent(event);
-                const formattedAsk = formatUserQuestionMessage(String(event.question || ''), event.options, isEnglish, event.optionDetails, event.questions);
-                if (messagesRef.current.at(-1)?.content !== formattedAsk) {
-                  addMessage({ role: 'assistant', content: formattedAsk });
-                }
-                setAiStatus(isEnglish ? 'Waiting for your answer…' : '正在等待你回答…');
-                break;
-              }
-              case 'ask_resolved':
-                userQuestions.handleEvent(event);
-                break;
-              case 'status':
-                if (event.message) setAiStatus(String(event.message));
-                break;
-              case 'content':
-                fullText += event.content;
-                if (Date.now() - lastPreviewUpdateAt >= 100) {
-                  lastPreviewUpdateAt = Date.now();
-                  setStreamingContent(fullText);
-                }
-                setAiStatus('AI 正在组织结果…');
-                break;
-              case 'reasoning':
-                fullReasoning += event.content || '';
-                if (Date.now() - lastPreviewUpdateAt >= 100) {
-                  lastPreviewUpdateAt = Date.now();
-                  setStreamingReasoning(fullReasoning);
-                }
-                setAiStatus('AI 正在推理和规划…');
-                break;
-              case 'tool_call':
-                setAiStatus(event.name === 'run_command' ? t('AI 正在执行计算资源命令…') : (isEnglish ? `AI is using ${event.name || 'a tool'}…` : `AI 正在使用 ${event.name || '工具'}…`));
-                break;
-              case 'tool_result':
-                if (event.name) {
-                  setAiStatus(isEnglish ? `Finished ${event.name}, continuing…` : `${event.name} 执行完成，继续处理…`);
-                }
-                break;
-              case 'done': {
-                const isAskDone = event.content === '__ASK__';
-                commandApprovals.clear();
-                if (!isAskDone) userQuestions.clear();
-                planReviews.clear();
-                setSteerNotice('');
-                aiRunningRef.current = false;
-                aiRequestIdRef.current = '';
-                if (isCurrentAiRun(aiRunIdRef.current, runId)) setIsAiLoading(false);
-                setIsStreaming(false);
-                setStreamingContent('');
-                setStreamingReasoning('');
-                // 服务端已改为先落盘再结束流；这里拉取最新存档（必要时短重试 1 次），
-                // 仅当服务端记录不少于本地时覆盖，避免旧缓存盖掉答复；拉取失败才退回本地追加。
-                const fallbackText = resolveAgentDoneText(event.authoritative ? '' : fullText, event.content);
-                const fallbackThoughts = fullReasoning.trim() ? [{ step: 1, content: fullReasoning.trim() }] : undefined;
-                const convId = activeConversationId;
-                const beforeCount = messagesRef.current.length;
-                onRunActivity?.();
-                void (async () => {
-                  if (convId) {
-                    for (const waitMs of [120, 450]) {
-                      await new Promise(r => setTimeout(r, waitMs));
-                      if (!isCurrentAiRun(aiRunIdRef.current, runId)) return;
-                      try {
-                        const res = await fetch(`/api/conversations/${convId}`, {
-                          credentials: 'include' as RequestCredentials,
-                          headers: sessionId ? { 'X-SSH-Session-Id': sessionId } : {},
-                        });
-                        const data = await res.json();
-                        if (!isCurrentAiRun(aiRunIdRef.current, runId)) return;
-                        if (data?.success && Array.isArray(data.conversation?.messages)) {
-                          const loaded: Message[] = data.conversation.messages.filter(
-                            (m: any) => m && ['system', 'user', 'assistant'].includes(m.role) && typeof m.content === 'string',
-                          );
-                          if (loaded.length > beforeCount || (loaded.length >= beforeCount && loaded.at(-1)?.role === 'assistant')) {
-                            onMessagesChange(loaded);
-                            return;
-                          }
-                        }
-                      } catch { /* fall through to retry / local append */ }
-                    }
-                  }
-                  if (!isCurrentAiRun(aiRunIdRef.current, runId)) return;
-                  if (fallbackText && messagesRef.current.at(-1)?.content !== fallbackText) {
-                    addMessage({ role: 'assistant', content: fallbackText, ...(fallbackThoughts ? { thoughtSteps: fallbackThoughts } : {}) });
-                  }
-                })();
-                setAiStatus(isAskDone
-                  ? (isEnglish ? 'Waiting for your answer…' : '正在等待你回答…')
-                  : (isEnglish ? 'Agent turn ended' : 'Agent 本轮已结束'));
-                break;
-              }
-              case 'error':
-                commandApprovals.clear();
-                userQuestions.clear();
-                planReviews.clear();
-                setSteerNotice('');
-                aiRunningRef.current = false;
-                aiRequestIdRef.current = '';
-                if (isCurrentAiRun(aiRunIdRef.current, runId)) setIsAiLoading(false);
-                setIsStreaming(false);
-                setStreamingContent('');
-                addMessage({ role: 'system', content: `[❌ Error] ${event.error}` });
-                break;
-              case 'workflow_run_missing': {
-                const goneRunDir = String(event.runDir || '');
-                const note = isEnglish
-                  ? `⚠️ The workflow run state no longer exists on the cluster (run.json under ${goneRunDir} is missing). This conversation has left workflow execution mode.`
-                  : `⚠️ 流程运行状态在集群上已不存在（${goneRunDir} 下的 run.json 丢失）。本对话已退出流程执行模式，之后的消息将按普通对话处理。`;
-                addMessage({ role: 'system', content: `${formatWorkflowRunDetached(goneRunDir)}\n${note}` });
-                aiRunningRef.current = false;
-                if (isCurrentAiRun(aiRunIdRef.current, runId)) setIsAiLoading(false);
-                setIsStreaming(false);
-                break;
-              }
-              default:
-                break;
-            }
-          } catch { /* skip malformed SSE lines */ }
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      await consumeAgentStream(response, runId, userText, true, workflowRunContext);
+    };
+    try {
+      if (replayRequestId) {
+        await attach(replayRequestId);
+      } else {
+        const response = await openAgentRequest(requestMessages, workflowRunContext, turnIdRef.current, controller.signal, dshImages);
+        if (isCurrent()) onRunActivity?.();
+        try {
+          await consumeAgentStream(response, runId, userText, false, workflowRunContext);
+        } catch (error) {
+          if (!isCurrent() || !(error instanceof InterruptedAgentStream) || !aiRequestIdRef.current) throw error;
+          setAiStatus(isEnglish ? 'Reconnecting to the running task…' : '连接中断，正在接续原任务…');
+          // GET replays this exact run. A new POST could repeat completed actions.
+          await attach(aiRequestIdRef.current);
         }
       }
-    } catch { /* attach 失败静默：对话存档里已有/将有结果 */ }
-    if (reader) {
-      if (agentReaderRef.current === reader) agentReaderRef.current = null;
-      await closeSseReader(reader, 'completed');
-    }
-    if (isCurrentAiRun(aiRunIdRef.current, runId)) {
-      aiRunningRef.current = false;
-      setIsAiLoading(false);
-      setIsStreaming(false);
-      setStreamingContent('');
+    } catch (error) {
+      if (!isCurrent() || controller.signal.aborted) return;
+      if (aiRequestIdRef.current) {
+        setReconnectRequestId(aiRequestIdRef.current);
+        setErrorMessage(isEnglish ? 'Connection lost. Reconnect to check the original task.' : '连接中断，请重新连接查看原任务进度。');
+      } else {
+        const message = error instanceof InterruptedAgentStream
+          ? (isEnglish ? 'The stream closed before completion.' : '连接在任务完成前中断，请检查任务状态。')
+          : error instanceof Error ? error.message : String(error);
+        addMessage({ role: 'system', content: `[✗ Agent error] ${message}` });
+        setErrorMessage(message);
+      }
+    } finally {
+      if (isCurrent()) {
+        aiRunningRef.current = false;
+        aiRequestIdRef.current = '';
+        turnIdRef.current = '';
+        abortRef.current = null;
+        clearTurnPreview();
+      }
+      onRunActivity?.();
     }
   };
 
@@ -1913,6 +1971,8 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
   useEffect(() => {
     if ((!activeConversationId && !conversationContextId) || aiRunningRef.current) return;
     let cancelled = false;
+    const observedRun = aiRunIdRef.current;
+    const canRestore = () => !cancelled && !aiRunningRef.current && aiRunIdRef.current === observedRun;
     void (async () => {
       try {
         const qs = new URLSearchParams();
@@ -1923,10 +1983,9 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
           headers: sessionId ? { 'X-SSH-Session-Id': sessionId } : {},
         });
         const data = await res.json();
-        if (cancelled || !data?.success) return;
+        if (!canRestore() || !data?.success) return;
         if (data.running && data.requestId) {
-          const runId = ++aiRunIdRef.current;
-          await attachToRun(String(data.requestId), runId);
+          await runAgentTurn(messagesRef.current, String(data.requestId));
           return;
         }
         if (data.completedRecently) {
@@ -1936,7 +1995,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
               headers: sessionId ? { 'X-SSH-Session-Id': sessionId } : {},
             });
             const convData = await convRes.json();
-            if (!cancelled && convData?.success && Array.isArray(convData.conversation?.messages)) {
+            if (canRestore() && convData?.success && Array.isArray(convData.conversation?.messages)) {
               const loaded: Message[] = convData.conversation.messages.filter(
                 (m: any) => m && ['system', 'user', 'assistant'].includes(m.role) && typeof m.content === 'string',
               );
@@ -1946,8 +2005,17 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
             }
           } else if (typeof data.terminalContent === 'string' && data.terminalContent.trim()) {
             const text = data.terminalContent.trim();
-            if (messagesRef.current.at(-1)?.content !== text) {
-              addMessage({ role: 'assistant', content: text });
+            const recoveredThoughts = Array.isArray(data.terminalThoughtSteps)
+              ? data.terminalThoughtSteps.filter((s: any) => s && typeof s.content === 'string' && s.content.trim())
+              : undefined;
+            if (data.terminal === 'error') {
+              setErrorMessage(text);
+            } else if (text !== '__CANCELLED__' && text !== '__ASK__' && messagesRef.current.at(-1)?.content !== text) {
+              addMessage({
+                role: 'assistant',
+                content: text,
+                ...(recoveredThoughts && recoveredThoughts.length > 0 ? { thoughtSteps: recoveredThoughts } : {}),
+              });
             }
           }
         }
@@ -1957,80 +2025,25 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeConversationId, conversationContextId]);
 
-  // Clear stream on new submit
-
   const submitToAI = async (
     userText: string,
-    options: { appendUserMessage: boolean } = { appendUserMessage: true },
+    options: { appendUserMessage: boolean; dshImages?: InlineImageAttachment[] } = { appendUserMessage: true },
   ) => {
     const trimmed = userText.trim();
     if (!trimmed) return;
-    lastUserTextRef.current = trimmed; // 供断流后的"重试"使用
-    userQuestions.clear(); // Only a new task (not a reply to a live question) clears the question.
+    // Only the explicit Stop action can interrupt a running turn.
     if (aiRunningRef.current) {
-      // Cleanly tear down the in-flight request BEFORE starting a new one.
-      // Must await reader.cancel() so the TCP RST is fully processed by the
-      // browser before the next fetch opens a new connection; otherwise the
-      // browser's connection pool can get confused and ECONNRESET the new POST.
-      aiRunningRef.current = false;
-      aiRunIdRef.current += 1;
-      // 同一对话里以新指令取代旧运行：先等待服务端中止完成，避免新 /api/ai/stream 撞 409 already_running
-      if (aiRequestIdRef.current) {
-        const abortId = aiRequestIdRef.current;
-        aiRequestIdRef.current = '';
-        await fetch('/api/ai/abort', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ requestId: abortId }),
-          signal: AbortSignal.timeout(2_000),
-        }).catch(() => {});
-      }
-      const prevReader = agentReaderRef.current;
-      agentReaderRef.current = null;
-      if (prevReader) {
-        await closeSseReader(prevReader, 'stale-run');
-      }
-      abortRef.current?.abort();
-      setErrorMessage('');
-      // Let the browser's TCP stack process the connection teardown.
-      await new Promise(r => setTimeout(r, 80));
+      setInputValue(previous => previous || trimmed);
+      setSteerNotice(isEnglish ? 'A task is running. Send your message to that task or stop it first.' : '当前任务正在运行，可发送补充说明或先停止任务。');
+      return;
     }
-
-    aiRunningRef.current = true;
-    const runId = ++aiRunIdRef.current;
-    setIsAiLoading(true);
-    setAiStatus('AI 正在准备…');
-    setErrorMessage('');
-    setSteerNotice('');
-    // Fresh AbortController per request — never reuse a stale one.
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    const requestMessages = buildOutgoingMessages(
-      messagesRef.current,
-      trimmed,
-      options.appendUserMessage,
-    );
-
-    if (options.appendUserMessage) {
-      addMessage({ role: 'user', content: trimmed });
-    }
-
-    try {
-      await handleAgentMode(trimmed, requestMessages, runId, controller.signal);
-    } catch (err: any) {
-      console.error('[AIChat] Submit error:', err);
-      const msg = err.message || String(err);
-      setErrorMessage(msg);
-      addMessage({ role: 'system', content: `Error: ${msg}` });
-    } finally {
-      if (isCurrentAiRun(aiRunIdRef.current, runId)) {
-        aiRunningRef.current = false;
-        setIsAiLoading(false);
-        setIsStreaming(false);
-      }
-      onRunActivity?.();
-    }
+    lastUserTextRef.current = trimmed;
+    userQuestions.clear();
+    commandApprovals.clear();
+    planReviews.clear();
+    const requestMessages = buildOutgoingMessages(messagesRef.current, trimmed, options.appendUserMessage);
+    if (options.appendUserMessage) addMessage({ role: 'user', content: trimmed });
+    await runAgentTurn(requestMessages, '', options.dshImages);
   };
 
   const chatInputRef = useRef<HTMLTextAreaElement>(null);
@@ -2073,16 +2086,20 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
     el.style.height = `${Math.min(el.scrollHeight, 192)}px`;
   };
 
-  /**
-   * 中途插话：AI 运行中向 /api/ai/steer 投递，不打断当前 SSE。
-   * 返回：
-   * - 'delivered'：已投递到当前运行
-   * - 'unsupported'：当前引擎（如 DSH/LangGraph）或审批挂起阶段暂不支持插话（绝不误中止当前运行！）
-   * - 'not_running'：运行已结束/不可达，调用方可作为新一轮发送
-   */
-  const steerActiveRun = async (text: string): Promise<'delivered' | 'unsupported' | 'not_running'> => {
+  // A failed steer is ambiguous. Keep the draft, attachments and original stream
+  // intact until the server confirms delivery to this particular run.
+  const steerActiveRun = async (text: string) => {
     const requestId = aiRequestIdRef.current;
-    if (!requestId) return 'not_running';
+    const runId = aiRunIdRef.current;
+    if (!requestId) {
+      setSteerNotice(isEnglish ? 'Connecting to the task. Send again when it is ready.' : '正在连接任务，请在连接后再次发送。');
+      return;
+    }
+    if (sendingSteerRef.current === runId) return;
+    sendingSteerRef.current = runId;
+    const unverified = isEnglish
+      ? 'Message delivery could not be verified. Your draft is still here.'
+      : '暂时无法确认插话是否送达，已保留输入内容。';
     try {
       const response = await fetch('/api/ai/steer', {
         method: 'POST',
@@ -2091,23 +2108,24 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
         signal: AbortSignal.timeout(10_000),
       });
       const receipt = await response.json().catch(() => null);
-      if (response.status === 409) {
-        setSteerNotice(
-          receipt?.error
-            || (isEnglish
-              ? 'Current engine/phase does not support mid-run steering; wait for completion or click Stop.'
-              : '当前引擎/阶段暂不支持中途插话，请等待本步完成或先点击停止。'),
-        );
-        return 'unsupported';
+      if (!isCurrentAiRun(aiRunIdRef.current, runId)) return;
+      if (!response.ok || !receipt?.success) {
+        setSteerNotice(receipt?.error || unverified);
+        return;
       }
-      if (!response.ok || !receipt?.success) return 'not_running';
+      setInputValue(current => current === inputValue ? '' : current);
+      setAttachments(current => current.filter(file => !attachments.some(sent => sent.id === file.id)));
+      if (chatInputRef.current?.value === inputValue) resetChatInputHeight();
       addMessage({ role: 'user', content: text });
-      setSteerNotice(receipt.delivered === 'question'
-        ? (isEnglish ? 'Your message was delivered as the answer to the pending question.' : '插话已作为当前问题的回答送达。')
-        : (isEnglish ? 'Noted — the AI will respond after its current step.' : '已插话，AI 将在当前步骤后响应。'));
-      return 'delivered';
+      if (aiRunningRef.current) {
+        setSteerNotice(receipt.delivered === 'question'
+          ? (isEnglish ? 'Your message was delivered as the answer to the pending question.' : '插话已作为当前问题的回答送达。')
+          : (isEnglish ? 'Noted — the AI will respond after its current step.' : '已插话，AI 将在当前步骤后响应。'));
+      }
     } catch {
-      return 'not_running';
+      if (isCurrentAiRun(aiRunIdRef.current, runId)) setSteerNotice(unverified);
+    } finally {
+      if (sendingSteerRef.current === runId) sendingSteerRef.current = null;
     }
   };
 
@@ -2118,8 +2136,17 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
       setShowSettings(true);
       return;
     }
-    // 附件路径随消息文本一起发给 AI（只发路径引用，不发文件内容）
+    // 附件路径随消息文本一起发给 AI；若为图片附件，同时收集内联图像供 DSH 0.3.0 视觉通道直读
     const userText = appendAttachmentRefs(baseText, attachments, isEnglish);
+    const dshImages = attachments
+      .map(item => item.inlineImage)
+      .filter((img): img is InlineImageAttachment => Boolean(img))
+      .slice(0, 4);
+    if (pendingAsk && userQuestions.busy) return;
+    if (!pendingAsk && aiRunningRef.current) {
+      await steerActiveRun(userText);
+      return;
+    }
     if (pendingAsk?.fields?.length) {
       if (pendingAsk.fields.length > 1) {
         setDeferredQuestionKey('');
@@ -2136,17 +2163,8 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
     resetChatInputHeight();
     setInputValue('');
     if (attachments.length > 0) setAttachments([]);
-    if (await answerLiveQuestion(userText)) return;
-    // AI 运行中：插话改向而不是中止当前任务；若引擎暂不支持插话（409），恢复输入框内容且不破坏当前流。
-    if (aiRunningRef.current && aiRequestIdRef.current) {
-      const steerOutcome = await steerActiveRun(userText);
-      if (steerOutcome === 'delivered') return;
-      if (steerOutcome === 'unsupported') {
-        setInputValue(baseText);
-        return;
-      }
-    }
-    await submitToAI(userText, { appendUserMessage: true });
+    if (pendingAsk?.id && await answerLiveQuestion(userText)) return;
+    await submitToAI(userText, { appendUserMessage: true, ...(dshImages.length > 0 ? { dshImages } : {}) });
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -2183,8 +2201,9 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
   }, [inputValue, activeTab]);
 
   useEffect(() => {
-    // 只有属于本标签（本集群）的触发才响应；切换标签时其他标签的触发互不干扰
+    // 只有属于本标签（本集群）且匹配当前对话上下文的触发才响应；切换/保活隐藏标签互不干扰
     if (!triggerAI || triggerAI.tabId !== sessionId) return;
+    if (triggerAI.contextId && triggerAI.contextId !== conversationContextId) return;
     if (triggerAI.count !== lastTriggerRef.current.agent) {
       lastTriggerRef.current.agent = triggerAI.count;
       const msg = latestUserMessage(messagesRef.current);
@@ -2198,6 +2217,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
   useEffect(() => {
     if (!socket) return;
     const handler = async (payload: { type?: string; conversationId?: string; jobId?: string; eventId?: string; preview?: string }) => {
+      const observedRun = aiRunIdRef.current;
       const convId = payload?.conversationId;
       if (!convId || !activeConversationId || convId !== activeConversationId) return;
       const dedupKey = `${payload.eventId || payload.jobId || ''}:${convId}`;
@@ -2209,13 +2229,14 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
           headers: sessionId ? { 'X-SSH-Session-Id': sessionId } : {},
         });
         const data = await res.json();
+        if (aiRunIdRef.current !== observedRun || aiRunningRef.current) return;
         if (!data?.success || !Array.isArray(data.conversation?.messages)) return;
         // 服务端存档就是客户端保存时的 {role, content, thoughtSteps?} 形状（同 App.tsx 加载对话），
         // 这里只做防御性过滤，保证不破坏当前渲染
         const loaded: Message[] = data.conversation.messages.filter(
           (m: any) => m && (m.role === 'system' || m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string',
         );
-        onMessagesChange(loaded);
+        if (loaded.length >= messagesRef.current.length) onMessagesChange(loaded);
       } catch (e) {
         console.error('[ai:resumed] 刷新对话失败', e);
       }
@@ -2225,30 +2246,45 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
   }, [socket, activeConversationId, sessionId, onMessagesChange]);
 
   const handleStop = () => {
+    const requestId = aiRequestIdRef.current;
+    const turnId = turnIdRef.current;
     aiRunningRef.current = false;
-    aiRunIdRef.current += 1;
+    const stopId = ++aiRunIdRef.current;
     abortRef.current?.abort();
+    abortRef.current = null;
     void closeSseReader(agentReaderRef.current, 'stale-run');
     agentReaderRef.current = null;
-    // 显式停止：中止服务端任务（仅断开连接现在会转后台，所以停止必须显式发出）
-    if (aiRequestIdRef.current) {
+    aiRequestIdRef.current = '';
+    turnIdRef.current = '';
+    // Closing the client stream detaches a task. Cancel the exact server turn,
+    // even before the first SSE event, without interrupting the user's terminal.
+    if (requestId || turnId) {
       void fetch('/api/ai/abort', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ requestId: aiRequestIdRef.current }),
-      }).catch(() => {});
-      aiRequestIdRef.current = '';
+        body: JSON.stringify(requestId ? { requestId } : { turnId }),
+        signal: AbortSignal.timeout(10_000),
+      }).then(async response => {
+        if (response.status !== 404 && (!response.ok || !(await response.json()).success)) throw new Error();
+        if (!isCurrentAiRun(aiRunIdRef.current, stopId)) return;
+        if (response.status === 404) {
+          setSteerNotice(isEnglish ? 'The task had already ended.' : '任务已结束。');
+        } else {
+          addMessage({ role: 'system', content: isEnglish ? '[Agent stopped]' : '[Agent 已停止]' });
+        }
+      }).catch(() => {
+        if (!isCurrentAiRun(aiRunIdRef.current, stopId)) return;
+        lastUserTextRef.current = '';
+        setReconnectRequestId(requestId);
+        setErrorMessage(isEnglish ? 'Stop was not confirmed. Check the task status.' : '暂时无法确认任务是否已停止，请核对任务状态。');
+      }).finally(() => onRunActivity?.());
     }
-    stoppedByUserRef.current = true;
     commandApprovals.clear();
     userQuestions.clear();
     planReviews.clear();
     setSteerNotice('');
-    setIsAiLoading(false);
-    setIsStreaming(false);
+    clearTurnPreview();
     setAiStatus('AI 已停止');
-    stopMonitoring();
-    addMessage({ role: 'system', content: '[Agent stopped]' });
   };
 
   const handleInputChange = (val: string) => {
@@ -2488,15 +2524,41 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
                   maxCommands={agentMaxCommands}
                   maxSteps={agentMaxSteps}
                   planReview={agentPlanReview}
-          answerPolish={agentAnswerPolish}
+                  answerPolish={agentAnswerPolish}
+                  dshReasoningEffort={dshReasoningEffort}
+                  dshTodoReminder={dshTodoReminder}
+                  dshVersion={dshRuntimeVersion}
                   onPlanningPolicyChange={setAgentPlanningPolicy}
                   onConfirmationPolicyChange={setAgentConfirmationPolicy}
                   onPathPolicyChange={setAgentPathPolicy}
                   onMaxCommandsChange={setAgentMaxCommands}
                   onMaxStepsChange={setAgentMaxSteps}
                   onPlanReviewChange={setAgentPlanReview}
-          onAnswerPolishChange={setAgentAnswerPolish}
+                  onAnswerPolishChange={setAgentAnswerPolish}
+                  onDshReasoningEffortChange={setDshReasoningEffort}
+                  onDshTodoReminderChange={setDshTodoReminder}
                 />
+                {!isPublicWeb() && (
+                  <div className="rounded-lg border border-scholar-700 bg-scholar-950/60 p-3 space-y-2" data-testid="settings-update-card">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-semibold text-scholar-100">软件版本与在线更新</p>
+                        <p className="text-[10px] text-scholar-400">支持 GitHub Releases 差量增量在线升级与自定义更新源</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowSettings(false);
+                          window.dispatchEvent(new CustomEvent('trace_lab-open-update-center'));
+                        }}
+                        className="btn-primary !px-2.5 !py-1 text-xs whitespace-nowrap"
+                        data-testid="settings-open-update-btn"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" /> 检查更新
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
               <div className="shrink-0 border-t border-scholar-700 p-4">
                 {aiSettingsError && <p role="alert" className="mb-2 text-sm text-[var(--color-danger)]">{aiSettingsError}</p>}
@@ -2576,14 +2638,19 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
               maxCommands={agentMaxCommands}
               maxSteps={agentMaxSteps}
               planReview={agentPlanReview}
-          answerPolish={agentAnswerPolish}
+              answerPolish={agentAnswerPolish}
+              dshReasoningEffort={dshReasoningEffort}
+              dshTodoReminder={dshTodoReminder}
+              dshVersion={dshRuntimeVersion}
               onPlanningPolicyChange={setAgentPlanningPolicy}
               onConfirmationPolicyChange={setAgentConfirmationPolicy}
               onPathPolicyChange={setAgentPathPolicy}
               onMaxCommandsChange={setAgentMaxCommands}
               onMaxStepsChange={setAgentMaxSteps}
               onPlanReviewChange={setAgentPlanReview}
-          onAnswerPolishChange={setAgentAnswerPolish}
+              onAnswerPolishChange={setAgentAnswerPolish}
+              onDshReasoningEffortChange={setDshReasoningEffort}
+              onDshTodoReminderChange={setDshTodoReminder}
             />
             </details>
             <button type="submit" disabled={savingAiSettings} className="btn-primary w-full">
@@ -2603,7 +2670,12 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
             <div className="mx-3 mt-2 p-2 bg-[rgb(var(--danger-rgb)/0.08)] border border-[rgb(var(--danger-rgb)/0.3)] rounded-lg flex items-start gap-2 text-[var(--color-danger)] text-xs shrink-0">
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
               <div className="flex-1">{errorMessage}</div>
-              {lastUserTextRef.current && !isAiLoading && (
+              {reconnectRequestId && !isAiLoading ? (
+                <button type="button" onClick={() => void runAgentTurn(messagesRef.current, reconnectRequestId)}
+                  className="text-xs text-accent hover:underline shrink-0 font-medium">
+                  {isEnglish ? 'Reconnect' : '重新连接'}
+                </button>
+              ) : lastUserTextRef.current && !isAiLoading && (
                 <button
                   onClick={() => {
                     setErrorMessage('');
@@ -2742,18 +2814,55 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
 
             <div className="space-y-1 [overflow-anchor:none]">
             {/* Streaming preview */}
-            {(isStreaming && !pendingAsk && !pendingPlanReview) && (
+            {(isStreaming && !pendingAsk && !pendingPlanReview) && (() => {
+              const hasStreamingThoughts = streamingThoughtSteps.length > 0 || Boolean(streamingReasoning.trim());
+              const liveSteps = streamingThoughtSteps.length > 0
+                ? streamingThoughtSteps
+                : (streamingReasoning.trim() ? [{ step: 1, content: streamingReasoning }] : []);
+              const isActivelyThinking = hasStreamingThoughts && !streamingContent.trim();
+              const isThinkingPanelOpen = streamingReasoningOpen ?? isActivelyThinking;
+              return (
               <div className="flex flex-col items-start mb-3">
-                <div data-streaming-bubble="true" className="p-2.5 rounded-lg max-w-[95%] bg-scholar-800 text-scholar-100 border border-scholar-700/60">
-                  {streamingReasoning && (
-                    <details className="mb-2">
-                      <summary className="flex items-center gap-1.5 text-[11px] text-accent mb-1 cursor-pointer select-none">
-                        <Brain className="w-3 h-3" /> 思考过程（点击展开）
-                      </summary>
-                      <div data-user-content="true" className="bg-scholar-900/60 border border-scholar-600/50 rounded p-2 text-[11px] text-scholar-300 max-h-60 overflow-y-auto whitespace-pre-wrap break-words">
-                        {streamingReasoning}
-                      </div>
-                    </details>
+                <div data-streaming-bubble="true" className="p-2.5 rounded-lg max-w-[95%] w-full bg-scholar-800 text-scholar-100 border border-scholar-700/60">
+                  {hasStreamingThoughts && (
+                    <div data-streaming-reasoning="true" className="mb-2.5 rounded-lg border border-scholar-700/70 bg-scholar-950/35 px-2.5 py-2">
+                      <button
+                        type="button"
+                        onClick={() => setStreamingReasoningOpen(!isThinkingPanelOpen)}
+                        className="flex w-full items-center gap-1.5 text-left text-[11px] text-accent hover:text-scholar-100 select-none"
+                      >
+                        {isThinkingPanelOpen ? <ChevronDown className="w-3.5 h-3.5 shrink-0" /> : <ChevronRight className="w-3.5 h-3.5 shrink-0" />}
+                        <Brain className={`w-3.5 h-3.5 shrink-0 ${isActivelyThinking ? 'animate-pulse' : ''}`} />
+                        <span className="font-medium">
+                          {isActivelyThinking
+                            ? (isEnglish ? `Thinking · Step ${liveSteps.length}` : `正在思考 · 第 ${liveSteps.length} 步`)
+                            : (isEnglish ? `Reasoning · ${liveSteps.length} ${liveSteps.length === 1 ? 'step' : 'steps'}` : `思考过程 · 共 ${liveSteps.length} 步`)}
+                        </span>
+                        <span className="ml-auto text-[10px] text-scholar-400">
+                          {isThinkingPanelOpen
+                            ? (isEnglish ? 'Collapse' : '收起')
+                            : (isEnglish ? 'Expand' : '点击展开')}
+                        </span>
+                      </button>
+                      {isThinkingPanelOpen && (
+                        <div
+                          ref={streamingReasoningBoxRef}
+                          data-user-content="true"
+                          className="mt-2 max-h-64 overflow-y-auto space-y-2 pr-1"
+                        >
+                          {liveSteps.map((stepItem, idx) => (
+                            <div key={stepItem.step ?? idx} className="bg-scholar-900/65 border border-scholar-700/60 rounded-md p-2 text-[11px] leading-relaxed text-scholar-300 whitespace-pre-wrap break-words">
+                              {liveSteps.length > 1 && (
+                                <div className="text-[10px] text-accent/85 mb-1 font-medium">
+                                  {isEnglish ? `Step ${idx + 1}` : `第 ${idx + 1} 步`}
+                                </div>
+                              )}
+                              {stepItem.content}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   )}
                   {streamingContent && (
                     <div data-user-content="true"><MarkdownMessage content={streamingContent} onOpenWebPanel={handleOpenWebPanel} sessionId={sessionId} workspace={agentWorkspace || undefined} /></div>
@@ -2764,7 +2873,8 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
                   </div>
                 </div>
               </div>
-            )}
+              );
+            })()}
 
             {/* Loading indicator (non-streaming) */}
             {isAiLoading && !isStreaming && !pendingAsk && !pendingPlanReview && (
@@ -2939,9 +3049,63 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
                   >
                     <option value="auto">智能选择（原生推荐）</option>
                     <option value="native">TRACE 原生智能体</option>
-                    <option value="dsh">DSH 智能体</option>
+                    <option value="dsh">{dshRuntimeVersion ? `DSH 智能体 (v${dshRuntimeVersion})` : 'DSH 智能体'}</option>
                     <option value="langgraph">LangGraph 智能体</option>
                   </select>
+                  {agentEngine === 'dsh' && clusterSessionId && savedAiProfile.provider === 'deepseek' && (
+                    <div className="inline-flex flex-wrap items-center gap-1" data-testid="dsh-030-quick-tools">
+                      <select
+                        aria-label="DSH 推理深度"
+                        data-testid="dsh-reasoning-effort-select"
+                        value={dshReasoningEffort}
+                        disabled={isStreaming}
+                        onChange={e => handleQuickDshEffortChange(e.target.value as DshReasoningEffort)}
+                        title="DSH 0.3.0 推理深度"
+                        className="rounded-md border border-scholar-700 bg-scholar-900/80 px-1.5 py-0.5 text-[10px] text-scholar-200 focus:border-accent focus:outline-none disabled:opacity-50"
+                      >
+                        <option value="high">推理: 高</option>
+                        <option value="max">推理: 极致</option>
+                        <option value="low">推理: 低</option>
+                        <option value="off">推理: 关</option>
+                      </select>
+                      <button
+                        type="button"
+                        disabled={isStreaming || isChatInputDisabled}
+                        onClick={() => void submitToAI('/compact', { appendUserMessage: true })}
+                        title="执行 DSH 0.3.0 原生 /compact 压缩早期上下文并生成摘要"
+                        className="rounded-md border border-scholar-700/80 bg-scholar-900/70 px-1.5 py-0.5 text-[10px] text-scholar-300 hover:border-accent/50 hover:text-accent transition-colors disabled:opacity-40"
+                      >
+                        /compact 压缩
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isStreaming || isChatInputDisabled}
+                        onClick={() => {
+                          setInputValue(prev => (prev.trim().startsWith('/goal') ? prev : `/goal ${prev.trim()}`));
+                          requestAnimationFrame(() => { autoResizeChatInput(); chatInputRef.current?.focus(); });
+                        }}
+                        title="使用 DSH 0.3.0 原生 /goal 启动多轮目标自主推进"
+                        className="rounded-md border border-scholar-700/80 bg-scholar-900/70 px-1.5 py-0.5 text-[10px] text-scholar-300 hover:border-accent/50 hover:text-accent transition-colors disabled:opacity-40"
+                      >
+                        /goal 目标
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isStreaming || isChatInputDisabled}
+                        onClick={() => {
+                          const prefix = isEnglish
+                            ? 'Use the built-in office skill and document_* tools to handle this document (Word/PPT/Excel/PDF): '
+                            : '请使用内置 office 技能与 document_* 工具处理文档（Word/PPT/Excel/PDF）：';
+                          setInputValue(prev => (prev.trim() ? `${prefix}${prev.trim()}` : prefix));
+                          requestAnimationFrame(() => { autoResizeChatInput(); chatInputRef.current?.focus(); });
+                        }}
+                        title="调用 DSH 0.3.0 内置 /office 技能与 document_* 工具处理 Word/PPT/Excel/PDF"
+                        className="rounded-md border border-scholar-700/80 bg-scholar-900/70 px-1.5 py-0.5 text-[10px] text-scholar-300 hover:border-accent/50 hover:text-accent transition-colors disabled:opacity-40"
+                      >
+                        /office 文档
+                      </button>
+                    </div>
+                  )}
                   {agentEngine === 'dsh' && (!clusterSessionId || savedAiProfile.provider !== 'deepseek') && (
                     <span className="text-[10px] text-[var(--color-warn)]">
                       {!clusterSessionId
@@ -3047,7 +3211,15 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
             )}
             {/* 输入区：参照 OpenMAIC composer 的处理——聚焦时给一条 accent 描边 + 轻微上浮 + 分层投影，
                 让"当前唯一该被注意的控件"有明确的 focused state */}
-            <form onSubmit={handleSubmit} className="flex items-end gap-2 rounded-xl border border-scholar-600/70 bg-scholar-950/70 p-2 shadow-[0_1px_2px_rgb(var(--scrim-rgb)/0.18)] transition-all duration-150 focus-within:-translate-y-px focus-within:border-accent/70 focus-within:shadow-[0_0_0_1px_rgb(var(--accent-rgb)/0.45),0_1px_2px_rgb(var(--scrim-rgb)/0.18),0_10px_30px_-12px_rgb(var(--accent-rgb)/0.30)]">
+            <form
+              onSubmit={handleSubmit}
+              onClick={e => {
+                if (e.target === e.currentTarget && !isChatInputDisabled) {
+                  chatInputRef.current?.focus();
+                }
+              }}
+              className="flex items-end gap-2 rounded-xl border border-scholar-600/70 bg-scholar-950/70 p-2 shadow-[0_1px_2px_rgb(var(--scrim-rgb)/0.18)] transition-all duration-150 focus-within:-translate-y-px focus-within:border-accent/70 focus-within:shadow-[0_0_0_1px_rgb(var(--accent-rgb)/0.45),0_1px_2px_rgb(var(--scrim-rgb)/0.18),0_10px_30px_-12px_rgb(var(--accent-rgb)/0.30)]"
+            >
               <input
                 ref={attachmentInputRef}
                 type="file"
@@ -3082,7 +3254,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
                 }}
                 placeholder={(pendingAsk?.fields?.length ?? 0) > 1 ? (isEnglish ? 'Answer the questions above…' : '请在上方逐项选择并提交回答…') : workspaceLayout ? (isEnglish ? 'Describe your task…' : '输入研究问题或任务描述…') : '输入任务描述...'}
                 aria-label={isEnglish ? 'Task message' : '任务消息'}
-                className="flex-1 bg-transparent border-0 rounded-md px-2 py-2 text-sm leading-5 resize-none overflow-y-auto max-h-48 focus:outline-none"
+                className="flex-1 min-h-[36px] bg-transparent border-0 rounded-md px-2 py-2 text-sm leading-5 text-scholar-50 resize-none overflow-y-auto max-h-48 focus:outline-none"
                 disabled={isChatInputDisabled}
               />
               {isAiLoading ? (

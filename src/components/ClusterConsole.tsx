@@ -3,6 +3,7 @@ import { Activity, ArrowUpRight, Cpu, HardDrive, Loader2, LogOut, Plus, RefreshC
 import ClusterTabStrip, { type ClusterTabItem } from './ClusterTabStrip';
 import type { AllClusterJobsEntry } from '../hooks/useAllClusterJobs';
 import type { ComputeConnectionState } from './ComputeBackendDrawer';
+import { safeConfirm } from '../services/safeConfirm';
 
 export interface RunningTaskBrief {
   id: string;
@@ -144,7 +145,7 @@ export default function ClusterConsole({
               type="button"
               onClick={() => {
                 const label = tabs.find(t => t.id === activeId)?.label || activeId;
-                if (window.confirm(`确定退出并移除集群「${label}」连接吗？已提交的调度器作业不受影响。`)) {
+                if (safeConfirm(`确定退出并移除集群「${label}」连接吗？已提交的调度器作业不受影响。`)) {
                   onCloseTab(activeId);
                 }
               }}

@@ -1,9 +1,9 @@
-// dsh 0.2.x sdk profile 的 stdio JSON-RPC 客户端：
+// dsh 0.3.x sdk profile 的 stdio JSON-RPC 客户端：
 // - 传输：子进程 stdin/stdout 上的换行分隔 JSON-RPC 2.0（@deepseek-ai/dsh-sdk-protocol）。
-// - 请求/应答按 id 配对；session.event / session.status / subagent.* 通知分发给订阅者。
+// - 请求/应答按 id 配对；session.event / session.status / session.query.completed / subagent.* 通知分发给订阅者。
+// - 支持 0.3.0-rc.1 的 session/query（原生斜杠命令 /compact、/goal 与普通对话统一入口）、
+//   内联图片块（SdkEncodedImageBlock）、逐条时区（timeZone）、推理深度（reasoningEffort）与 resume permissionMode。
 // - 进程退出/流关闭：拒绝所有挂起请求，触发 onExit（恰好一次），后续写请求立即失败。
-// 注意：协议没有 session 级 cancel（initialize/prompt/resume/wait/working-directory/shutdown
-// 是全部方法）；停止一个 turn 只能靠 shutdown 整个运行时，由 sidecar 监管重启。
 
 import { spawn, type ChildProcess } from 'node:child_process';
 
@@ -27,6 +27,41 @@ export interface DshSdkSessionEvent {
 }
 
 export type DshSdkSessionStatus = 'idle' | 'running';
+
+export type DshReasoningEffort = 'off' | 'low' | 'high' | 'max';
+
+export interface DshEncodedImageBlock {
+  type: 'image';
+  data: string;
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+  name?: string;
+}
+
+export interface DshQueryCompleted {
+  sessionId: string;
+  commandId: string;
+  finalResponse: string;
+  finishReason: string;
+}
+
+export interface DshSubagentStarted {
+  parentSessionId: string;
+  childSessionId: string;
+}
+
+export interface DshSubagentFinished {
+  provider: string;
+  agentId: string;
+  parentSessionId: string;
+  childSessionId: string;
+  status: 'ok' | 'error';
+  stopReason: string;
+  lastAssistantMessage?: any[];
+}
+
+export type DshSessionQueryResult =
+  | { kind: 'prompt'; messageId: string }
+  | { kind: 'command'; execution: { commandId: string; name?: string; result?: { kind?: string; text?: string } } };
 
 export interface DshSdkClientOptions {
   /** 单请求默认超时（initialize 单独给足启动时间）；wait 长轮询不受此限。 */
@@ -64,6 +99,9 @@ export class DshSdkClient {
   private exitNotified = false;
   private readonly sessionEventSubs = new Set<(n: DshSdkSessionEvent) => void>();
   private readonly sessionStatusSubs = new Set<(n: { sessionId: string; status: DshSdkSessionStatus }) => void>();
+  private readonly queryCompletedSubs = new Set<(n: DshQueryCompleted) => void>();
+  private readonly subagentStartedSubs = new Set<(n: DshSubagentStarted) => void>();
+  private readonly subagentFinishedSubs = new Set<(n: DshSubagentFinished) => void>();
   private readonly notificationSubs = new Set<(method: string, params: any) => void>();
   private readonly exitSubs = new Set<(code: number | null, signal: NodeJS.Signals | null) => void>();
   private readonly lastStatus = new Map<string, DshSdkSessionStatus>();
@@ -148,6 +186,43 @@ export class DshSdkClient {
         }
         return;
       }
+      if (msg.method === 'session.query.completed') {
+        const note: DshQueryCompleted = {
+          sessionId: String(params?.sessionId ?? ''),
+          commandId: String(params?.commandId ?? ''),
+          finalResponse: String(params?.finalResponse ?? ''),
+          finishReason: String(params?.finishReason ?? 'completed'),
+        };
+        for (const cb of [...this.queryCompletedSubs]) {
+          try { cb(note); } catch (err) { console.warn('[dsh-sdk] session.query.completed 订阅回调异常（已忽略）: %s', err instanceof Error ? err.message : String(err)); }
+        }
+        return;
+      }
+      if (msg.method === 'subagent.started') {
+        const note: DshSubagentStarted = {
+          parentSessionId: String(params?.parentSessionId ?? ''),
+          childSessionId: String(params?.childSessionId ?? ''),
+        };
+        for (const cb of [...this.subagentStartedSubs]) {
+          try { cb(note); } catch (err) { console.warn('[dsh-sdk] subagent.started 订阅回调异常（已忽略）: %s', err instanceof Error ? err.message : String(err)); }
+        }
+        return;
+      }
+      if (msg.method === 'subagent.finished') {
+        const note: DshSubagentFinished = {
+          provider: String(params?.provider ?? ''),
+          agentId: String(params?.agentId ?? ''),
+          parentSessionId: String(params?.parentSessionId ?? ''),
+          childSessionId: String(params?.childSessionId ?? ''),
+          status: params?.status === 'ok' ? 'ok' : 'error',
+          stopReason: String(params?.stopReason ?? ''),
+          ...(Array.isArray(params?.lastAssistantMessage) ? { lastAssistantMessage: params.lastAssistantMessage } : {}),
+        };
+        for (const cb of [...this.subagentFinishedSubs]) {
+          try { cb(note); } catch (err) { console.warn('[dsh-sdk] subagent.finished 订阅回调异常（已忽略）: %s', err instanceof Error ? err.message : String(err)); }
+        }
+        return;
+      }
       for (const cb of [...this.notificationSubs]) {
         try { cb(msg.method, params); } catch (err) { console.warn('[dsh-sdk] 通知订阅回调异常（已忽略）: %s', err instanceof Error ? err.message : String(err)); }
       }
@@ -193,22 +268,43 @@ export class DshSdkClient {
     });
   }
 
-  /** 进程级握手：配置 provider/model 路由并返回运行时身份。 */
-  initialize(params: { cwd: string; provider: string; model: string; reasoningEffort?: string }, timeoutMs?: number): Promise<{ serverInfo: DshSdkServerInfo }> {
+  /** 进程级握手：配置 provider/model/reasoningEffort/maxTokens 路由并返回运行时身份。 */
+  initialize(
+    params: { cwd: string; provider: string; model: string; reasoningEffort?: DshReasoningEffort | string; maxTokens?: number },
+    timeoutMs?: number,
+  ): Promise<{ serverInfo: DshSdkServerInfo }> {
     return this.request('initialize', params, timeoutMs ?? 120_000);
   }
 
-  /** 投递一轮用户输入；未知 sessionId 会惰性创建会话。 */
-  async prompt(params: { sessionId: string; text: string }): Promise<{ messageId: string }> {
+  /** 投递一轮用户输入（支持 0.3.0 内联图片块与时区）；未知 sessionId 会惰性创建会话。 */
+  async prompt(params: { sessionId: string; text: string; images?: DshEncodedImageBlock[]; timeZone?: string }): Promise<{ messageId: string }> {
+    const contentBlocks: Array<{ type: 'text'; text: string } | DshEncodedImageBlock> = [
+      { type: 'text', text: params.text },
+      ...(Array.isArray(params.images) ? params.images : []),
+    ];
     return await this.request('session/prompt', {
       sessionId: params.sessionId,
-      contentBlocks: [{ type: 'text', text: params.text }],
+      contentBlocks,
+      ...(params.timeZone ? { timeZone: params.timeZone } : {}),
     });
   }
 
-  /** 恢复持久化会话（幂等由服务端保证：已打开/不存在都会报错，调用方按文案归类）。 */
-  async resume(sessionId: string): Promise<void> {
-    await this.request('session/resume', { sessionId });
+  /** 0.3.0-rc.1 统一查询入口：自动识别原生斜杠命令（/compact、/goal 等）或普通多模态对话。 */
+  async query(params: { sessionId: string; text: string; images?: DshEncodedImageBlock[]; timeZone?: string }): Promise<DshSessionQueryResult> {
+    const contentBlocks: Array<{ type: 'text'; text: string } | DshEncodedImageBlock> = [
+      { type: 'text', text: params.text },
+      ...(Array.isArray(params.images) ? params.images : []),
+    ];
+    return await this.request('session/query', {
+      sessionId: params.sessionId,
+      contentBlocks,
+      ...(params.timeZone ? { timeZone: params.timeZone } : {}),
+    });
+  }
+
+  /** 恢复持久化会话（支持 0.3.0 可选 permissionMode 覆盖）。 */
+  async resume(sessionId: string, permissionMode?: string): Promise<void> {
+    await this.request('session/resume', permissionMode ? { sessionId, permissionMode } : { sessionId });
   }
 
   /** 长轮询等会话（含子代理）转入 idle；无超时——调用方自行 race。 */
@@ -240,11 +336,16 @@ export class DshSdkClient {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const outcome = await Promise.race([
-        this.wait(sessionId).then(() => 'idle' as const, (err: unknown) => {
+        this.wait(sessionId).then(() => {
+          this.lastStatus.set(sessionId, 'idle');
+          return 'idle' as const;
+        }, (err: unknown) => {
           const message = err instanceof Error ? err.message : String(err);
-          if (/unknown SDK session/i.test(message)) return 'unknown' as const;
+          // 会话未知、已被外部销毁（disposed）或服务端正在关闭时，绝不能误判成正常 idle。
+          if (/unknown SDK session|disposed|shutting down/i.test(message)) return 'unknown' as const;
           if (/^(dsh_process_exit|DSH_SDK_RPC_TIMEOUT)/.test(message)) throw err;
           // agent 故障等其余拒绝 = 回合已终结（事件流已携带失败原因），按 idle 处理。
+          this.lastStatus.set(sessionId, 'idle');
           return 'idle' as const;
         }),
         new Promise<'timeout'>(resolve => {
@@ -271,6 +372,21 @@ export class DshSdkClient {
   onSessionStatus(cb: (n: { sessionId: string; status: DshSdkSessionStatus }) => void): () => void {
     this.sessionStatusSubs.add(cb);
     return () => { this.sessionStatusSubs.delete(cb); };
+  }
+
+  onQueryCompleted(cb: (n: DshQueryCompleted) => void): () => void {
+    this.queryCompletedSubs.add(cb);
+    return () => { this.queryCompletedSubs.delete(cb); };
+  }
+
+  onSubagentStarted(cb: (n: DshSubagentStarted) => void): () => void {
+    this.subagentStartedSubs.add(cb);
+    return () => { this.subagentStartedSubs.delete(cb); };
+  }
+
+  onSubagentFinished(cb: (n: DshSubagentFinished) => void): () => void {
+    this.subagentFinishedSubs.add(cb);
+    return () => { this.subagentFinishedSubs.delete(cb); };
   }
 
   onNotification(cb: (method: string, params: any) => void): () => void {

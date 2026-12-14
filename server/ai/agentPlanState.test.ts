@@ -40,4 +40,21 @@ describe('AgentPlanState', () => {
     expect(state.activeStep()?.id).toBe('1');
     expect(state.get()?.steps[0].evidence).toContain('输出: DONE');
   });
+
+  it('allows a waiting step to transition directly to done or failed after job verification', () => {
+    const state = new AgentPlanState();
+    state.restore({
+      goal: '等待作业 77026909 完成',
+      steps: [
+        { id: '1', title: '比对作业', verification: '检查 BAM', status: 'waiting' },
+        { id: '2', title: '下游质控', verification: '检查指标', status: 'waiting' },
+      ],
+      createdAt: 1,
+      updatedAt: 2,
+    });
+    state.update('1', 'done', { summary: '作业 77026909 DONE，BAM 校验通过' }, 10);
+    expect(state.get()?.steps[0].status).toBe('done');
+    state.update('2', 'failed', { summary: 'QC 指标未达标' }, 11);
+    expect(state.get()?.steps[1].status).toBe('failed');
+  });
 });

@@ -1,0 +1,1 @@
+{"version":3,"file":"google-ai-ultra.d.ts","sourceRoot":"","sources":["../../src/providers/google-ai-ultra.ts"],"names":[],"mappings":"AAEA,OAAO,KAAK,EAAE,mBAAmB,EAAE,MAAM,kCAAkC,CAAC;AAE5E,OAAO,EAAkB,KAAK,QAAQ,EAAE,MAAM,cAAc,CAAC;AAG7D,YAAY,EAAE,mBAAmB,EAAE,CAAC;AAEpC;;;GAGG;AACH,wBAAgB,qBAAqB,CAAC,MAAM,EAAE,mBAAmB,GAAG,QAAQ,CAAC,qBAAqB,CAAC,CAiBlG"}

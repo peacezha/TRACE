@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from "react";
 import { isPublicWeb } from '../services/publicWeb';
-import { Terminal as TerminalIcon, Loader2, AlertCircle, KeyRound, Eye, EyeOff, ShieldCheck, Settings, Trash2, Users, ChevronDown, Check, X } from "lucide-react";
+import { Terminal as TerminalIcon, Loader2, AlertCircle, KeyRound, Eye, EyeOff, ShieldCheck, Settings, Trash2, Users, ChevronDown, Check, X, SlidersHorizontal } from "lucide-react";
 import { motion } from "motion/react";
 import {
  generateTOTP,
@@ -20,11 +20,30 @@ import {
  findMatchingLoginProfile,
  type LoginProfile,
 } from "../services/loginProfiles";
+import {
+ createDefaultClusterJobConfig,
+ formatClusterJobConfigSummary,
+ hasCustomClusterJobSettings,
+ type ClusterJobConfig,
+} from "../../shared/clusterJobConfig";
+import {
+ fetchClusterJobConfigApi,
+ getLocalClusterJobConfig,
+ saveLocalClusterJobConfig,
+} from "../services/clusterJobConfig";
+import ClusterJobConfigEditor from "./ClusterJobConfigEditor";
 import { useI18n } from '../i18n';
 import { TRACE_DISPLAY_NAME, IS_COMPETITION_EDITION } from '../edition';
 
 interface LoginFormProps {
- onLogin: (info: { host: string; port: string; username: string; password: string; verificationCode: string }) => Promise<string | null | void>;
+ onLogin: (info: {
+  host: string;
+  port: string;
+  username: string;
+  password: string;
+  verificationCode: string;
+  jobConfig?: ClusterJobConfig;
+ }) => Promise<string | null | void>;
  isLoggingIn: boolean;
  loginError: string;
  /** 嵌入模式（添加集群弹窗）：去掉全屏背景与居中容器，避免样式错位 */
@@ -54,6 +73,16 @@ export default function LoginForm({ onLogin, isLoggingIn, loginError, embedded =
  const [profiles, setProfiles] = useState<LoginProfile[]>([]);
  const [selectedProfileId, setSelectedProfileId] = useState("");
  const [profileOpen, setProfileOpen] = useState(false);
+ const [jobConfig, setJobConfig] = useState<ClusterJobConfig>(() => {
+  if (isPublicWeb() || storageOnly) return createDefaultClusterJobConfig();
+  const savedHost = localStorage.getItem("ssh_host") || "";
+  const savedPort = localStorage.getItem("ssh_port") || "22";
+  const savedUser = localStorage.getItem("ssh_username") || "";
+  return getLocalClusterJobConfig({ host: savedHost, port: savedPort, username: savedUser })
+    ?? createDefaultClusterJobConfig();
+ });
+ const [showJobConfig, setShowJobConfig] = useState(false);
+ const jobConfigEditedRef = useRef(false);
  const totpIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
  const countdownRef = useRef<ReturnType<typeof setInterval> | null>(null);
  const userEditedCode = useRef(false);
@@ -158,6 +187,36 @@ export default function LoginForm({ onLogin, isLoggingIn, loginError, embedded =
  if (countdownRef.current) clearInterval(countdownRef.current);
  };
  }, []);
+
+ // 切换集群主机/端口/账号时，自动加载该集群上次记忆的任务配置（本地即时切换 + 后台异步补齐探测队列画像）
+ useEffect(() => {
+  if (storageOnly) return;
+  jobConfigEditedRef.current = false;
+  const trimmedHost = host.trim();
+  const trimmedUser = username.trim();
+  const trimmedPort = port.trim() || '22';
+  const localSaved = getLocalClusterJobConfig({ host: trimmedHost, port: trimmedPort, username: trimmedUser });
+  setJobConfig(localSaved ?? createDefaultClusterJobConfig());
+  if (!trimmedHost || !trimmedUser || isPublicWeb()) return;
+
+  let cancelled = false;
+  const timer = setTimeout(() => {
+   void fetchClusterJobConfigApi({
+    identity: { host: trimmedHost, port: trimmedPort, username: trimmedUser },
+   }).then(res => {
+    if (cancelled || jobConfigEditedRef.current || !res.ok) return;
+    if (res.exists) {
+     setJobConfig(res.config);
+     saveLocalClusterJobConfig({ host: trimmedHost, port: trimmedPort, username: trimmedUser }, res.config);
+    }
+   }).catch(() => {});
+  }, 220);
+
+  return () => {
+   cancelled = true;
+   clearTimeout(timer);
+  };
+ }, [host, port, username, storageOnly]);
 
  // 选择已保存账号：回填主机/端口/用户名/密码/秘钥
  const handleSelectProfile = async (id: string) => {
@@ -271,7 +330,18 @@ export default function LoginForm({ onLogin, isLoggingIn, loginError, embedded =
  } catch { /* 生成失败则用当前值 */ }
  }
 
- const err = await onLogin({ host, port, username, password, verificationCode: codeToUse });
+ if (!storageOnly && !isPublicWeb() && host.trim() && username.trim()) {
+  saveLocalClusterJobConfig({ host, port, username }, jobConfig);
+ }
+
+ const err = await onLogin({
+  host,
+  port,
+  username,
+  password,
+  verificationCode: codeToUse,
+  ...(storageOnly ? {} : { jobConfig }),
+ });
  // 登录成功：把凭据（密码+TOTP 种子）同步到服务端内存暂存，
  // 供集群直连互传时自动应答 Password:/Verification code:（不落盘，重启失效）
  if (!err && !isPublicWeb()) {
@@ -312,7 +382,7 @@ export default function LoginForm({ onLogin, isLoggingIn, loginError, embedded =
  <motion.div
  initial={{ opacity: 0, y: 20 }}
  animate={{ opacity: 1, y: 0 }}
- className={`w-full max-w-md bg-scholar-900 border border-scholar-700/60 rounded-lg shadow-lg ${embedded ? 'mx-auto' : 'my-auto'}`}
+ className={`w-full ${showJobConfig ? 'max-w-lg' : 'max-w-md'} transition-[max-width] duration-200 bg-scholar-900 border border-scholar-700/60 rounded-lg shadow-lg ${embedded ? 'mx-auto' : 'my-auto'}`}
  >
  {/* 添加集群使用紧凑标题；首次登录页保留完整品牌。 */}
  {embedded ? (
@@ -535,6 +605,48 @@ export default function LoginForm({ onLogin, isLoggingIn, loginError, embedded =
  </div>
  )}
  </div>
+
+ {/* 按集群优化的任务配置（可折叠，按主机+账号独立记忆） */}
+ {!storageOnly && (
+ <div className="rounded-lg border border-scholar-700/80 bg-scholar-950/50">
+ <button
+  type="button"
+  onClick={() => setShowJobConfig(open => !open)}
+  aria-expanded={showJobConfig}
+  className="w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-scholar-800/40 rounded-lg transition-colors"
+ >
+  <div className="flex items-center gap-2 min-w-0">
+   <SlidersHorizontal className="w-3.5 h-3.5 text-accent shrink-0" />
+   <span className="text-xs font-medium text-scholar-200 shrink-0">集群任务配置</span>
+   <span
+    className={`truncate rounded px-1.5 py-0.5 text-[10px] font-medium ${
+     hasCustomClusterJobSettings(jobConfig)
+      ? 'bg-accent/15 text-accent'
+      : 'bg-scholar-800 text-scholar-400'
+    }`}
+   >
+    {formatClusterJobConfigSummary(jobConfig)}
+   </span>
+  </div>
+  <ChevronDown className={`w-3.5 h-3.5 text-scholar-400 shrink-0 transition-transform ${showJobConfig ? 'rotate-180' : ''}`} />
+ </button>
+ {showJobConfig && (
+  <div className="px-3 pb-3 pt-2 border-t border-scholar-700/60">
+   <p className="mb-2.5 text-[11px] leading-4 text-scholar-400">
+    按当前集群（主机 + 账号）独立保存，登录后自动注入 AI 作业提交、流程脚本与调度器监控。
+   </p>
+   <ClusterJobConfigEditor
+    compact
+    value={jobConfig}
+    onChange={next => {
+     jobConfigEditedRef.current = true;
+     setJobConfig(next);
+    }}
+   />
+  </div>
+ )}
+ </div>
+ )}
 
  {/* Remember Me */}
  <label className="flex items-center gap-2 cursor-pointer select-none text-sm text-scholar-300 hover:text-scholar-100 transition-colors">

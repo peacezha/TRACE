@@ -1,0 +1,70 @@
+.db-explorer {
+  container-type: inline-size;
+  color: var(--color-scholar-50);
+  font-size: 12px;
+  scroll-margin-top: 124px;
+  font-variant-numeric: tabular-nums;
+  --line: var(--color-scholar-700);
+  --paper: var(--color-scholar-900);
+  --track: var(--color-scholar-800);
+}
+.db-grid { display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@container (width < 620px) { .db-grid { grid-template-columns: minmax(0, 1fr); } }
+@container (width >= 1160px) { .db-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.db-explorer button { cursor: pointer; }
+.db-explorer :is(button,select):focus-visible { outline: 2px solid var(--color-scholar-100); outline-offset: -2px; }
+.db-topics, .db-pane header, .db-selection, .db-chart-key {
+  display: flex; align-items: center; gap: 5px 9px; flex-wrap: wrap;
+}
+.db-topics { margin: 0 0 12px; gap: 4px; }
+.db-topics button, .db-pane header button, .db-selection button, .db-pane h3 {
+  display: inline-flex; align-items: center; gap: 5px; padding: 5px 8px; border-radius: 6px;
+}
+.db-topics button:hover, .db-pane header button:hover, .db-selection button:hover { background: var(--track); }
+.db-topics button[aria-pressed=true] { background: var(--color-scholar-100); color: var(--paper); }
+.db-topics b { font-weight: 600; font-size: 11px; }
+.db-pane {
+  display: flex; flex-direction: column; min-width: 0; padding: 14px;
+  background: var(--paper); border: 1px solid var(--line); border-radius: 12px;
+  --tint: color-mix(in srgb, var(--topic-color) 11%, var(--paper));
+}
+[data-theme='dark'] .db-pane { --tint: color-mix(in srgb, var(--topic-color) 26%, var(--paper)); }
+.db-pane header { margin-bottom: 10px; }
+.db-pane h3 { padding: 0; font-size: 14px; font-weight: 650; }
+.db-pane h3 svg { color: var(--topic-color); }
+[data-theme='dark'] .db-pane h3 svg { color: color-mix(in srgb, var(--topic-color), white 40%); }
+.db-pane header button, .db-selection button { margin-left: auto; padding: 4px 6px; background: var(--tint); }
+.db-pane h4, .db-select select { font-weight: 600; padding: 5px 8px; overflow-wrap: anywhere; }
+.db-select { position: relative; }
+.db-select select {
+  appearance: none; width: 100%; max-width: 100%; padding-right: 26px; cursor: pointer;
+  background: var(--paper); border: 1px solid var(--line); border-radius: 6px; text-overflow: ellipsis;
+}
+.db-select svg { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); pointer-events: none; }
+.db-chart-key, .db-note { justify-content: space-between; margin: 7px 0; color: var(--color-scholar-200); font-size: 11px; }
+.db-bars, .db-years { display: flex; gap: 2px; }
+.db-bars { flex-direction: column; max-height: 280px; overflow: auto; }
+.db-bars button, .db-years button {
+  border-radius: 5px; padding: 5px; display: grid; gap: 8px; align-items: center; flex-shrink: 0;
+  grid-template-columns: minmax(0, 34%) minmax(20px, 1fr) minmax(24px, auto);
+}
+.db-label { text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.db-bars strong { text-align: right; }
+.db-track { display: block; height: 10px; border-radius: 3px; background: var(--track); position: relative; }
+.db-track > span { display: block; height: 100%; background: var(--topic-color); border-radius: 3px; }
+.db-bars button.db-range { grid-template-columns: minmax(0, 1fr) auto; gap: 4px; }
+.db-range .db-track { height: 9px; margin-right: 3px; grid-column: 1 / -1; grid-row: 2; }
+.db-range strong { font-weight: 500; font-size: 11px; }
+.db-range .db-track > span { position: absolute; }
+.db-years { overflow-x: auto; justify-content: safe center; }
+.db-years button { display: flex; flex: 1 0 36px; max-width: 75px; flex-direction: column-reverse; font-size: 11px; gap: 3px; }
+.db-years .db-track { display: flex; align-items: flex-end; height: 76px; width: 75%; max-width: 34px; }
+.db-years .db-track > span { width: 100%; border-radius: 3px 3px 0 0; }
+.db-preview { text-align: left; margin-top: auto; padding: 10px 4px 0; }
+.db-preview strong, .db-preview span { display: block; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.db-preview strong { border-top: 1px solid var(--line); padding-top: 9px; }
+.db-preview span, .db-pane header > span { color: var(--color-scholar-200); font-size: 11px; }
+.db-preview:hover strong { text-decoration: underline; }
+.db-selection { padding-top: 8px; border-top: 1px solid var(--line); margin-top: 8px; overflow-wrap: anywhere; }
+.db-pane button:is(:hover, [aria-pressed=true]):not(.db-preview) { background: var(--tint); }
+.db-pane button[aria-pressed=true] { box-shadow: inset 0 0 0 1px var(--topic-color); }

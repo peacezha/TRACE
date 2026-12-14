@@ -91,7 +91,7 @@ export default function McpExplorer({
 }: McpExplorerProps) {
   const [servers, setServers] = useState<McpServerSummary[]>([]);
   const [loadingServers, setLoadingServers] = useState(true);
-  const [selectedServerId, setSelectedServerId] = useState<string>('askwheat');
+  const [selectedServerId, setSelectedServerId] = useState<string>('');
   const [toolsByServer, setToolsByServer] = useState<Record<string, McpToolDef[]>>({});
   const [connecting, setConnecting] = useState(false);
   const [connectError, setConnectError] = useState('');
@@ -120,7 +120,7 @@ export default function McpExplorer({
       const data = await res.json();
       const list: McpServerSummary[] = Array.isArray(data.servers) ? data.servers : [];
       setServers(list);
-      setSelectedServerId(prev => (list.some(s => s.id === prev) ? prev : list[0]?.id || 'askwheat'));
+      setSelectedServerId(prev => (list.some(s => s.id === prev) ? prev : list[0]?.id || ''));
     } catch (err) {
       setConnectError(err instanceof Error ? err.message : '加载 MCP 服务列表失败');
     } finally {
@@ -372,9 +372,9 @@ export default function McpExplorer({
               <Plug className="h-4 w-4" />
             </span>
             <div>
-              <h2 className="text-sm font-semibold text-scholar-50">MCP 数据与工具工作台</h2>
+              <h2 className="text-sm font-semibold text-scholar-50">自定义 MCP 扩展工作台</h2>
               <p className="text-[11px] text-scholar-400">
-                内置 askWheat（小麦基因组/育种 81 个实时工具），支持添加任意 HTTP MCP 服务并在 AI 问答中自动调用
+                TRACE Lab 已内置 70+ 独立分物种生信数据库；此处可按需接入你的实验室私有或任意外部 HTTP MCP 服务，并在 AI 问答中自动调用
               </p>
             </div>
           </div>
@@ -388,7 +388,7 @@ export default function McpExplorer({
                 }}
                 className="btn-ghost !px-2.5 !py-1 text-xs"
               >
-                <Globe className="h-3.5 w-3.5 text-accent" /> 打开 {activeServer.id === 'askwheat' ? 'askWheat 官网' : '主页'}
+                <Globe className="h-3.5 w-3.5 text-accent" /> 打开主页
               </button>
             )}
             <button
@@ -460,6 +460,10 @@ export default function McpExplorer({
             <span className="flex items-center gap-1.5 text-xs text-scholar-400">
               <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" /> 加载 MCP 服务…
             </span>
+          ) : servers.length === 0 ? (
+            <div className="w-full rounded-lg border border-dashed border-scholar-700 bg-scholar-900/40 px-3.5 py-4 text-xs text-scholar-400">
+              当前尚未添加自定义 MCP 服务。点击右上角 <span className="font-medium text-scholar-200">「添加 MCP 服务」</span> 可接入任意兼容 Streamable HTTP 协议的实验室工具或第三方生信 MCP 服务；日常多物种检索请直接使用上方 <span className="font-medium text-scholar-200">「多物种数据库」</span> 页签。
+            </div>
           ) : (
             servers.map(srv => {
               const selected = activeServer?.id === srv.id;

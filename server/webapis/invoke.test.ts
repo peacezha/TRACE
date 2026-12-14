@@ -5,7 +5,7 @@ import {
   searchWebApis,
   WEB_API_MAX_TEXT_CHARS,
 } from './invoke';
-import { getWebApiEndpoint, getWebApiService } from './registry';
+import { getWebApiEndpoint, getWebApiService, WEB_API_SERVICES } from './registry';
 
 function jsonResponse(data: unknown, init: ResponseInit = {}): Response {
   return new Response(JSON.stringify(data), {
@@ -133,6 +133,32 @@ describe('invokeWebApi', () => {
     expect(server).toMatchObject({ ok: false, status: 503, error: { code: 'http_server_error' } });
   });
 
+  it('does not start a pre-cancelled request and distinguishes cancellation from a timeout', async () => {
+    const cancelled = new AbortController();
+    cancelled.abort();
+    const first = await invokeWebApi('uniprot', 'entry', { accession: 'test' }, { signal: cancelled.signal });
+    expect(first).toMatchObject({ ok: false, error: { code: 'cancelled' } });
+    expect(fetch).not.toHaveBeenCalled();
+
+    vi.mocked(fetch).mockImplementation(() => new Promise(() => {}));
+    const timedOut = await invokeWebApi('uniprot', 'entry', { accession: 'test' }, { timeoutMs: 20 });
+    expect(timedOut).toMatchObject({ ok: false, error: { code: 'timeout' } });
+    expect(vi.mocked(fetch).mock.calls[0][1]?.signal?.aborted).toBe(true);
+  });
+
+  it('cancels a stalled response body after the response headers have arrived', async () => {
+    const controller = new AbortController();
+    const cancel = vi.fn();
+    const body = new ReadableStream({ cancel });
+    vi.mocked(fetch).mockResolvedValue(new Response(body));
+    const request = invokeWebApi('uniprot', 'entry', { accession: 'test' }, { signal: controller.signal });
+    await vi.waitFor(() => expect(body.locked).toBe(true));
+    controller.abort();
+    expect(await request).toMatchObject({ ok: false, status: 200, error: { code: 'cancelled' } });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(body.locked).toBe(false);
+  });
+
   it('maps aborts to timeout and DNS failures to network_error', async () => {
     (fetch as any).mockRejectedValue(Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' }));
     const timeout = await invokeWebApi('uniprot', 'entry', { accession: 'P69905' });
@@ -170,6 +196,11 @@ describe('searchWebApis', () => {
 
   it('returns an empty list for unmatched queries and caps empty queries', () => {
     expect(searchWebApis('zzzz-no-such-thing').services).toEqual([]);
-    expect(searchWebApis('', 10).services.length).toBe(10);
+    const page = searchWebApis('', 10);
+    expect(page.services).toHaveLength(10);
+    expect(page.total).toBe(WEB_API_SERVICES.length);
+    const articles = searchWebApis('literature', 1);
+    expect(articles.services).toHaveLength(1);
+    expect(articles.total).toBe(WEB_API_SERVICES.filter(item => item.category === 'literature').length);
   });
 });

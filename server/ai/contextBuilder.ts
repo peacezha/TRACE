@@ -3,7 +3,7 @@ import { SkillOrchestrator } from './skillOrchestrator';
 import { SkillGraphBuilder } from './skillGraph';
 import { buildBibleChunks, loadOrRefreshSkillIndex } from './skillIndex';
 import { buildSkillAndDataRoutingBlock } from './skillRouter';
-import { TokenBudgetManager, estimateTokens } from './tokenBudget';
+import { TokenBudgetManager, clipByTokens, estimateTokens } from './tokenBudget';
 import { formatMemoryForAI } from './memoryOrchestrator';
 import { formatPlanForAI } from './agentPlanner';
 import { fileRecognizer } from './fileRecognizer';
@@ -33,6 +33,7 @@ export interface SmartContextInput {
   clusterSnapshot?: ClusterSnapshot;
   structuredMemory?: StructuredMemory;
   taskPlan?: TaskPlan;
+  activePlanHints?: string[];
   model?: string;
   locale?: 'zh-CN' | 'en-US';
   observations?: string;
@@ -53,13 +54,6 @@ export interface SmartContextInput {
   onCompacted?: (info: { count: number; summaryChars: number }) => void;
   /** 等待压缩结果的最长时间；超时回退截断，后台完成的摘要写入缓存供下轮使用。 */
   compactionTimeoutMs?: number;
-}
-
-function clipByTokens(text: string, maxTokens: number): string {
-  if (!text) return '';
-  if (estimateTokens(text) <= maxTokens) return text;
-  const chars = Math.floor(maxTokens * 3.5);
-  return text.slice(0, chars) + '\n...[truncated]';
 }
 
 function formatSkillPack(pack: SkillKnowledgePack): string {
@@ -96,6 +90,73 @@ function formatSkillPack(pack: SkillKnowledgePack): string {
   return parts.join('\n\n');
 }
 
+const MAX_TURN_TOOL_SUMMARY_CHARS = 1600;
+const NOISE_SYSTEM_PREFIXES = [
+  '[Agent step ',
+  '[TRACE_AGENT_PLAN]',
+  '[计划进度]',
+  '[📋 ',
+  '[AI 已在后台完成]',
+];
+
+function summarizeHistoricalTraceEntry(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (NOISE_SYSTEM_PREFIXES.some(prefix => trimmed.startsWith(prefix))) return null;
+  if (trimmed.startsWith('[AI 执行命令]')) {
+    const cmd = trimmed.slice('[AI 执行命令]'.length).trim().replace(/\s+/g, ' ');
+    return cmd ? `- cmd: ${cmd.slice(0, 240)}` : null;
+  }
+  if (trimmed.startsWith('[命令输出]')) {
+    const out = trimmed.slice('[命令输出]'.length).trim();
+    if (!out) return null;
+    const compact = out.length > 420 ? `${out.slice(0, 260)} ... ${out.slice(-140)}` : out;
+    return `- output: ${compact.replace(/\r\n/g, '\n')}`;
+  }
+  if (trimmed.startsWith('[🔧 ')) {
+    const compact = trimmed.slice(4).trim().replace(/\s+/g, ' ');
+    return compact ? `- tool: ${compact.slice(0, 200)}` : null;
+  }
+  return `- note: ${trimmed.slice(0, 220)}`;
+}
+
+function buildCompactToolFootnote(traces: string[]): string {
+  const items = traces
+    .map(summarizeHistoricalTraceEntry)
+    .filter((item): item is string => Boolean(item));
+  if (items.length === 0) return '';
+  // 保留每轮最新的关键执行痕迹并严格限长，避免把原始 [本轮工具执行记录]/[AI 执行命令]
+  // 模板塞进 assistant 角色前缀，诱发模型在纯文本里仿写假工具日志。
+  const kept: string[] = [];
+  let used = 0;
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const line = items[i];
+    if (used + line.length + 1 > MAX_TURN_TOOL_SUMMARY_CHARS && kept.length > 0) break;
+    kept.push(line);
+    used += line.length + 1;
+  }
+  kept.reverse();
+  const omitted = items.length - kept.length;
+  const header = omitted > 0
+    ? `[Historical tool context (${omitted} earlier items omitted; read-only summary — call real tools for new actions)]`
+    : '[Historical tool context (read-only summary — call real tools for new actions)]';
+  return `${header}\n${kept.join('\n')}`;
+}
+
+function stripLegacyFabricatedTracePrefix(content: string): string {
+  const trimmed = content.trim();
+  if (!trimmed.startsWith('[本轮工具执行记录]')) return trimmed;
+  // 若历史存档中曾混入模型仿写的假工具日志，剥离开头假日志块，避免继续污染后续轮次。
+  const splitIdx = trimmed.search(/\n\n(?=[^[\-\s])/);
+  if (splitIdx > 0) {
+    const tail = trimmed.slice(splitIdx).trim();
+    if (tail && !tail.startsWith('[AI 执行命令]') && !tail.startsWith('[命令输出]')) {
+      return tail;
+    }
+  }
+  return '[Earlier unverified assistant output omitted]';
+}
+
 export async function buildSmartContext(input: SmartContextInput): Promise<AIMessage[]> {
   const model = input.model ?? 'deepseek-v4-pro';
   const mode = input.mode ?? 'chat';
@@ -107,11 +168,14 @@ export async function buildSmartContext(input: SmartContextInput): Promise<AIMes
   const budget = new TokenBudgetManager(model);
   const usableWindow = budget.available();
   const isCompactWindow = usableWindow <= 32_000;
+  // 超大窗口模型（如 deepseek-flash 1M / Gemini 1M）若不设实用上限，会把 500KB+ 历史终端日志全量塞进每轮，
+  // 严重拖慢首包并稀释推理注意力；收敛到 ~48K tokens 既保持深层连续性又能及时触发增量摘要压缩。
+  const MAX_PRACTICAL_CONVERSATION_TOKENS = 48_000;
   budget.setLimits('cluster', 2000, isCompactWindow ? 4000 : 12000);
   budget.setLimits('skills', 3000, isCompactWindow ? 6000 : 20000);
   budget.setLimits('memory', 1500, isCompactWindow ? 3000 : 8000);
   budget.setLimits('observations', 1000, isCompactWindow ? 2000 : 6000);
-  budget.setLimits('conversation', 12000, Math.max(30000, Math.floor(usableWindow * 0.78)));
+  budget.setLimits('conversation', 12000, Math.min(MAX_PRACTICAL_CONVERSATION_TOKENS, Math.max(30000, Math.floor(usableWindow * 0.78))));
 
   // 2. Build skill knowledge pack
   const skillsDir = appPath('skills');
@@ -133,7 +197,7 @@ export async function buildSmartContext(input: SmartContextInput): Promise<AIMes
 
   const planHints = input.taskPlan?.phases
     .find(p => p.id === input.taskPlan?.currentPhase)
-    ?.linkedSkills ?? [];
+    ?.linkedSkills ?? input.activePlanHints ?? [];
 
   const memoryHints = input.structuredMemory?.keyFacts?.map(f => f.fact) ?? [];
 
@@ -259,7 +323,7 @@ export async function buildSmartContext(input: SmartContextInput): Promise<AIMes
   //   assistant message (or emit a dedicated assistant execution record) so role attribution
   //   stays clean across multi-turn conversations.
   const convTokens = Math.max(
-    budget.request('conversation', Math.max(50000, budget.available())),
+    budget.request('conversation', Math.min(MAX_PRACTICAL_CONVERSATION_TOKENS, Math.max(48000, budget.available()))),
     Math.min(12000, Math.floor(usableWindow * 0.45)),
   );
   const merged: AIMessage[] = [];
@@ -276,9 +340,9 @@ export async function buildSmartContext(input: SmartContextInput): Promise<AIMes
   };
   const flushTracesToAssistant = () => {
     if (pendingAssistantTraces.length === 0) return;
-    const traceBlock = `[本轮工具执行记录]\n${pendingAssistantTraces.join('\n')}`;
+    const footnote = buildCompactToolFootnote(pendingAssistantTraces);
     pendingAssistantTraces.length = 0;
-    pushMerged('assistant', traceBlock);
+    if (footnote) pushMerged('assistant', footnote);
   };
 
   for (const msg of input.messages) {
@@ -294,12 +358,13 @@ export async function buildSmartContext(input: SmartContextInput): Promise<AIMes
       continue;
     }
     if (msg.role === 'assistant') {
+      const cleanAssistant = stripLegacyFabricatedTracePrefix(content);
       if (pendingAssistantTraces.length > 0) {
-        const traceBlock = `[本轮工具执行记录]\n${pendingAssistantTraces.join('\n')}`;
+        const footnote = buildCompactToolFootnote(pendingAssistantTraces);
         pendingAssistantTraces.length = 0;
-        pushMerged('assistant', `${traceBlock}\n\n${content}`);
+        pushMerged('assistant', footnote ? `${cleanAssistant}\n\n${footnote}` : cleanAssistant);
       } else {
-        pushMerged('assistant', content);
+        pushMerged('assistant', cleanAssistant);
       }
       continue;
     }

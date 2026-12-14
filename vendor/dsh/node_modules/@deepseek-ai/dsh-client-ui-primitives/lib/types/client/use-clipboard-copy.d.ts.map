@@ -1,0 +1,1 @@
+{"version":3,"file":"use-clipboard-copy.d.ts","sourceRoot":"","sources":["../../../src/client/use-clipboard-copy.ts"],"names":[],"mappings":"AAIA,wDAAwD;AACxD,MAAM,WAAW,kBAAkB;IACjC,6DAA6D;IAC7D,QAAQ,CAAC,MAAM,EAAE,OAAO,CAAA;IACxB,qFAAqF;IACrF,QAAQ,CAAC,MAAM,EAAE,MAAM,IAAI,CAAA;CAC5B;AAED;;;;GAIG;AACH,wBAAgB,gBAAgB,CAAC,IAAI,EAAE,MAAM,GAAG,kBAAkB,CA0BjE"}

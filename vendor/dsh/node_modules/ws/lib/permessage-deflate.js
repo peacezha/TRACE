@@ -13,6 +13,7 @@ const kTotalLength = Symbol('total-length');
 const kCallback = Symbol('callback');
 const kBuffers = Symbol('buffers');
 const kError = Symbol('error');
+const windowBitsRegex = /^(?:[89]|1[0-5])$/;
 
 //
 // We limit zlib concurrency, which prevents severe memory fragmentation
@@ -108,7 +109,7 @@ class PerMessageDeflate {
   /**
    * Accept an extension negotiation offer/response.
    *
-   * @param {Array} configurations The extension negotiation offers/reponse
+   * @param {Array} configurations The extension negotiation offers/response
    * @return {Object} Accepted configuration
    * @public
    */
@@ -239,7 +240,7 @@ class PerMessageDeflate {
   /**
    * Normalize parameters.
    *
-   * @param {Array} configurations The extension negotiation offers/reponse
+   * @param {Array} configurations The extension negotiation offers/response
    * @return {Array} The offers/response with normalized parameters
    * @private
    */
@@ -256,26 +257,24 @@ class PerMessageDeflate {
 
         if (key === 'client_max_window_bits') {
           if (value !== true) {
-            const num = +value;
-            if (!Number.isInteger(num) || num < 8 || num > 15) {
+            if (!windowBitsRegex.test(value)) {
               throw new TypeError(
                 `Invalid value for parameter "${key}": ${value}`
               );
             }
-            value = num;
+            value = +value;
           } else if (!this._isServer) {
             throw new TypeError(
               `Invalid value for parameter "${key}": ${value}`
             );
           }
         } else if (key === 'server_max_window_bits') {
-          const num = +value;
-          if (!Number.isInteger(num) || num < 8 || num > 15) {
+          if (!windowBitsRegex.test(value)) {
             throw new TypeError(
               `Invalid value for parameter "${key}": ${value}`
             );
           }
-          value = num;
+          value = +value;
         } else if (
           key === 'client_no_context_takeover' ||
           key === 'server_no_context_takeover'
@@ -374,10 +373,20 @@ class PerMessageDeflate {
         return;
       }
 
-      const data = bufferUtil.concat(
-        this._inflate[kBuffers],
-        this._inflate[kTotalLength]
-      );
+      //
+      // The decompressed payload of non final fragments is copied into
+      // standalone, unpooled buffers to prevent unnecessary memory from being
+      // retained. As an example consider a fragment payload that is a complete
+      // raw deflate stream with BFINAL set, followed by one extra byte as in
+      // https://github.com/websockets/ws/pull/1840#issuecomment-791581713.
+      // Assume that once decompressed, the result is a small buffer. That
+      // buffer is a view into the inflate stream output buffer that is retained
+      // for the lifetime of the view. Because the inflate stream closes
+      // automatically afterward, repeated payloads like this allocate new
+      // inflate streams and output buffers each time and pin them as well.
+      //
+      const concat = fin ? bufferUtil.concat : bufferUtil.concatSlow;
+      const data = concat(this._inflate[kBuffers], this._inflate[kTotalLength]);
 
       if (this._inflate._readableState.endEmitted) {
         this._inflate.close();

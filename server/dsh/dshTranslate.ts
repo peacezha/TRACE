@@ -17,6 +17,8 @@ export interface TranslateState {
   accumulatedText: string;
   /** 最近一条 assistant/message 的快照正文（给 done.content 兜底） */
   lastAssistantText: string;
+  /** 最近一次 compaction/summary 产出的摘要正文（供 /compact 原生指令结束时展示） */
+  lastCompactionSummary?: string;
   /** tool/call 的 callId → name，供 tool/result 找回工具名 */
   toolNames: Map<string, string>;
   toolArguments: Map<string, unknown>;
@@ -123,15 +125,168 @@ export function createTranslator(hooks: TranslatorHooks): DshTranslator {
           if (typeof data?.step === 'number') send({ type: 'step', step: data.step });
           return;
         }
+        case 'compaction/start': {
+          send({
+            type: 'status',
+            phase: 'working',
+            message: zh ? 'DSH 正在压缩早期上下文并生成摘要…' : 'DSH is compacting earlier context into a summary…',
+          });
+          return;
+        }
+        case 'compaction/summary': {
+          const summary = textOf(data?.summary, '\n').trim();
+          if (summary) state.lastCompactionSummary = summary;
+          const count = Array.isArray(data?.shadowedSeqs) ? data.shadowedSeqs.length : 0;
+          const tokens = typeof data?.shadowedTokenCount === 'number' ? data.shadowedTokenCount : undefined;
+          const model = typeof data?.model === 'string' ? data.model : undefined;
+          send({
+            type: 'compacted',
+            count,
+            ...(tokens !== undefined ? { tokens } : {}),
+            ...(model ? { model } : {}),
+            ...(summary ? { summary } : {}),
+          });
+          return;
+        }
+        case 'compaction/end': {
+          if (typeof data?.error === 'string' && data.error) {
+            send({
+              type: 'status',
+              phase: 'working',
+              message: zh
+                ? `上下文压缩未完成：${redactDshSensitiveText(data.error)}`
+                : `Context compaction failed: ${redactDshSensitiveText(data.error)}`,
+            });
+          } else {
+            send({
+              type: 'status',
+              phase: 'working',
+              message: zh ? '上下文压缩已完成，正在继续…' : 'Context compaction completed; continuing…',
+            });
+          }
+          return;
+        }
+        case 'llm/retry': {
+          const retry = typeof data?.retry === 'number' ? data.retry : 1;
+          const maxRetries = typeof data?.maxRetries === 'number' ? data.maxRetries : undefined;
+          const delaySec = typeof data?.delayMs === 'number' ? Math.max(1, Math.round(data.delayMs / 1000)) : 2;
+          const code = typeof data?.failure?.code === 'string' ? redactDshSensitiveText(data.failure.code) : '';
+          send({
+            type: 'status',
+            phase: 'working',
+            message: zh
+              ? `模型请求临时波动${code ? `（${code}）` : ''}，${delaySec}s 后进行第 ${retry}${maxRetries ? `/${maxRetries}` : ''} 次自动重试…`
+              : `Transient model error${code ? ` (${code})` : ''}; retrying (${retry}${maxRetries ? `/${maxRetries}` : ''}) in ${delaySec}s…`,
+          });
+          return;
+        }
+        case 'llm/retry-started': {
+          const retry = typeof data?.retry === 'number' ? data.retry : 1;
+          send({
+            type: 'status',
+            phase: 'working',
+            message: zh ? `正在执行第 ${retry} 次模型重试…` : `Running retry attempt #${retry}…`,
+          });
+          return;
+        }
+        case 'todo/write': {
+          const todos = Array.isArray(data?.todos)
+            ? data.todos
+                .filter((item: any) => item && typeof item.content === 'string')
+                .map((item: any) => ({
+                  content: String(item.content),
+                  status: item.status === 'completed' || item.status === 'in_progress' ? item.status : 'pending',
+                }))
+            : [];
+          send({ type: 'dsh_todo', todos });
+          const done = todos.filter((item: any) => item.status === 'completed').length;
+          if (todos.length > 0) {
+            send({
+              type: 'status',
+              phase: 'working',
+              message: zh
+                ? `DSH 任务清单已更新（${done}/${todos.length} 已完成）`
+                : `DSH todo list updated (${done}/${todos.length} completed)`,
+            });
+          }
+          return;
+        }
+        case 'goal/change': {
+          const op = typeof data?.operation === 'string' ? data.operation : 'update';
+          const goal = data?.goal || data?.cleared;
+          if (goal && typeof goal === 'object') {
+            send({
+              type: 'dsh_goal',
+              operation: op,
+              goal: {
+                objective: typeof goal.objective === 'string' ? goal.objective : '',
+                phase: typeof goal.phase === 'string' ? goal.phase : op,
+                roundsStarted: typeof goal.roundsStarted === 'number' ? goal.roundsStarted : undefined,
+                maxGoalRounds: typeof goal.maxGoalRounds === 'number' ? goal.maxGoalRounds : undefined,
+              },
+            });
+            const phase = typeof goal.phase === 'string' ? goal.phase : op;
+            const roundLabel = typeof goal.roundsStarted === 'number' && typeof goal.maxGoalRounds === 'number'
+              ? ` (${goal.roundsStarted}/${goal.maxGoalRounds})`
+              : '';
+            send({
+              type: 'status',
+              phase: 'working',
+              message: zh
+                ? `DSH 目标模式 [${phase}]${roundLabel}：${String(goal.objective || '').slice(0, 60)}`
+                : `DSH Goal [${phase}]${roundLabel}: ${String(goal.objective || '').slice(0, 60)}`,
+            });
+          }
+          return;
+        }
+        case 'tool/ptc-dispatch-start': {
+          const name = typeof data?.name === 'string' && data.name ? data.name : 'tool';
+          send({
+            type: 'ptc_subcall',
+            phase: 'start',
+            name,
+            args: data?.arguments,
+          });
+          return;
+        }
+        case 'tool/ptc-dispatch': {
+          const name = typeof data?.name === 'string' && data.name ? data.name : 'tool';
+          const failed = Boolean(data?.isError);
+          const resultText = textOf(data?.content, '\n');
+          send({
+            type: 'ptc_subcall',
+            phase: 'end',
+            name,
+            args: data?.arguments,
+            result: failed ? `[error] ${resultText}` : resultText,
+            failed,
+          });
+          return;
+        }
+        case 'command/run': {
+          const cmdName = typeof data?.name === 'string' ? data.name : '';
+          if (cmdName) {
+            send({
+              type: 'status',
+              phase: 'working',
+              message: zh ? `正在执行 DSH 原生指令 /${cmdName}…` : `Running DSH native command /${cmdName}…`,
+            });
+          }
+          return;
+        }
         case 'turn/end': {
           const kind = data?.reason?.kind;
           if (kind === 'error') {
             const failure = data.reason.error || {};
-            const code = typeof failure.code === 'string' && failure.code ? failure.code : 'UNKNOWN';
+            const code = typeof failure.code === 'string' && failure.code ? redactDshSensitiveText(failure.code) : 'UNKNOWN';
             const detail = redactDshSensitiveText(failure.message || 'dsh 未提供详细错误信息');
             // 同步写服务端日志：此类错误只发前端的话，排查（如 QUOTA 余额不足）时无迹可查
             console.error('[dsh] 引擎执行失败（%s）: %s', code, detail);
-            send({ type: 'error', error: zh ? `dsh 引擎执行失败（${code}）：${detail}` : `DSH execution failed (${code}): ${detail}` });
+            const error = zh ? `dsh 引擎执行失败（${code}）：${detail}` : `DSH execution failed (${code}): ${detail}`;
+            const hint = code !== 'HTTP_404' ? '' : zh
+              ? '\n请检查模型名称和 AI 接口地址。DSH 需要 Anthropic Messages 接口。若自定义网关只支持 Chat Completions，可在“配置 AI”中切换到“TRACE 原生智能体”。'
+              : '\nCheck the model name and API address. DSH requires the Anthropic Messages API. For a Chat Completions-only gateway, select the native TRACE agent in AI settings.';
+            send({ type: 'error', error: error + hint });
             return;
           }
           if (kind === 'aborted') {

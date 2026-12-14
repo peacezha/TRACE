@@ -20,10 +20,10 @@ import { isClarificationRequest, normalizeQuestionAnswer, clarificationInstructi
 import { questionOptionDetails } from '../../shared/userQuestionMessage';
 import { getQuestionLoopGuard } from '../ai/questionLoopGuard';
 import { classifyCommandRisk } from '../ai/commandSafety';
-import { ensureSidecar, getSidecarClient } from './dshSidecar';
-import type { DshSdkClient } from './dshSdkClient';
+import { acquireSidecarLease, ensureSidecar, getSidecarClient } from './dshSidecar';
+import type { DshEncodedImageBlock, DshReasoningEffort, DshSdkClient } from './dshSdkClient';
 import { createTranslateState, createTranslator } from './dshTranslate';
-import { normalizeDeepSeekBaseUrl, redactDshSensitiveText } from './dshConfigSafety';
+import { dshDeepSeekEnvironment, normalizeDeepSeekBaseUrl, redactDshSensitiveText } from './dshConfigSafety';
 import { writeFileAtomic0600 } from './fileUtils';
 import { addBindings, extractSubmittedJobIds, initJobAgentBindings, isSubmissionCommand } from './jobAgentBindings';
 import type { ApprovalDecision } from '../ai/commandApprovals';
@@ -60,6 +60,14 @@ export interface DshAgentOptions {
   routingGuide?: string;
   /** 与内置 Agent 相同的命令/文件确认策略。 */
   confirmationPolicy?: DshConfirmationPolicy;
+  /** 0.3.0-rc.1 推理深度档位（off / low / high / max）。 */
+  reasoningEffort?: DshReasoningEffort;
+  /** 0.3.0-rc.1 待办清单未更新自动提醒。 */
+  todoReminder?: boolean;
+  /** 0.3.0-rc.1 内联多模态图片块（直接交由 DSH 视觉适配器处理）。 */
+  images?: DshEncodedImageBlock[];
+  /** 0.3.0-rc.1 用户时区（UTC 或 IANA Area/Location，如 Asia/Shanghai）。 */
+  timeZone?: string;
   dataRoot: string;
   pluginSourceDir: string;
   skillDirs: string[];
@@ -108,6 +116,23 @@ function newSessionId(): string {
   return `trace_lab-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
 }
 
+/** 识别应直通 DSH 0.3.0 session/query 的原生斜杠指令（/compact、/goal）。 */
+export function isDshNativeSlashCommand(text: string): boolean {
+  const trimmed = text.trim();
+  return /^\/(?:compact|goal)(?:\s|$)/i.test(trimmed);
+}
+
+/** 校验并回退为 IANA Area/Location 或 UTC 时区（避免向 DSH 0.3.0 传非法时区名报错）。 */
+function resolveSafeTimeZone(requested?: string): string | undefined {
+  const candidate = (requested || (() => {
+    try { return Intl.DateTimeFormat().resolvedOptions().timeZone; } catch { return ''; }
+  })() || '').trim();
+  if (!candidate) return undefined;
+  if (candidate === 'UTC') return 'UTC';
+  if (/^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)+$/.test(candidate)) return candidate;
+  return undefined;
+}
+
 /**
  * 冷恢复映射会话：session/resume 恢复持久化会话；已在本进程打开视为成功；
  * 不存在/不可读则返回 undefined 让调用方建新会话。
@@ -133,23 +158,26 @@ export async function runDshAgent(opts: DshAgentOptions): Promise<DshAgentOutcom
     requestId: opts.requestId,
   });
 
-  const extraEnv: Record<string, string | undefined> = {};
-  if (opts.profile.provider === 'deepseek' && opts.profile.apiKey) {
-    extraEnv.DEEPSEEK_API_KEY = opts.profile.apiKey;
+  // 无集群时交给原生引擎处理，不校验用不到的 DSH 接口。
+  if (!opts.sshSessionId) {
+    console.warn('[dsh] 无活动集群会话，回退 legacy 引擎');
+    return 'fallback';
+  }
+
+  let extraEnv: Record<string, string> = {};
+  if (opts.profile.provider === 'deepseek') {
     try {
-      extraEnv.DEEPSEEK_BASE_URL = normalizeDeepSeekBaseUrl(opts.profile.baseUrl);
+      const endpoint = normalizeDeepSeekBaseUrl(opts.profile.baseUrl);
+      const env = dshDeepSeekEnvironment(endpoint, opts.profile.apiKey);
+      if (!env) throw new Error(zh
+        ? '请在“配置 AI”中填写当前自定义网关的 API Key。'
+        : 'Enter an API key for the current custom gateway in AI settings.');
+      extraEnv = env;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       opts.send({ type: 'error', error: redactDshSensitiveText(message), requestId: opts.requestId });
       return 'completed';
     }
-  }
-
-  // 无集群会话时 dsh 桥工具（run_command 走集群）不可用：不发 error 事件，回退
-  // legacy 引擎由调用方重跑本轮，避免把"requires an active SSH session"硬错误抛给用户。
-  if (!opts.sshSessionId) {
-    console.warn('[dsh] 无活动集群会话，回退 legacy 引擎');
-    return 'fallback';
   }
 
   const sidecar = await ensureSidecar({
@@ -159,6 +187,8 @@ export async function runDshAgent(opts: DshAgentOptions): Promise<DshAgentOutcom
     provider: 'deepseek-official',
     model: opts.profile.model,
     traceBaseUrl: opts.traceBaseUrl,
+    reasoningEffort: opts.reasoningEffort,
+    todoReminder: opts.todoReminder,
   });
   if (!sidecar.ok) {
     // sidecar 不可用：不发 error 事件，由调用方无缝回退 legacy 引擎重跑本轮。
@@ -171,11 +201,12 @@ export async function runDshAgent(opts: DshAgentOptions): Promise<DshAgentOutcom
     return 'fallback';
   }
 
+  const releaseLease = typeof acquireSidecarLease === 'function' ? acquireSidecarLease() : () => {};
   try {
     // TRACE 会话 → dsh sessionId 映射落盘（读-改-写），重启后冷恢复上下文。
     // 选了工作区时：cwd 用工作区（dsh 的本地文件/bash 工具落点），映射键带上
-    // 目录哈希——不同工作区是独立的 dsh 会话。
-    const sessionCwd = opts.workspace || opts.dataRoot;
+    // 目录哈希——不同工作区是独立的 dsh 会话。若工作区目录已被删则回退 dataRoot。
+    const sessionCwd = opts.workspace && fs.existsSync(opts.workspace) ? opts.workspace : opts.dataRoot;
     const mapKey = opts.workspace
       ? `${opts.conversationKey}@${createHash('sha1').update(opts.workspace).digest('hex').slice(0, 10)}`
       : opts.conversationKey;
@@ -192,7 +223,20 @@ export async function runDshAgent(opts: DshAgentOptions): Promise<DshAgentOutcom
 
     // 会话目录对齐到当前工作区（未知 sessionId 会被该调用创建；恢复的旧会话
     // 沿用存储目录时，这里把有效目录切回用户本轮选择的工作区）。
-    await client.setWorkingDirectory(sessionId, sessionCwd);
+    // 若复用的旧会话 agent 已被外部销毁，自动降级新建会话恢复，避免第二次追问直接报错。
+    try {
+      await client.setWorkingDirectory(sessionId, sessionCwd);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!isFreshSession && /disposed|unknown SDK session|not found/i.test(msg)) {
+        console.warn('[dsh] 复用会话 %s 不可用（%s），自动新建会话恢复', sessionId, redactDshSensitiveText(msg));
+        sessionId = newSessionId();
+        isFreshSession = true;
+        await client.setWorkingDirectory(sessionId, sessionCwd);
+      } else {
+        throw err;
+      }
+    }
 
     if (sessionId !== mappedSessionId) {
       sessionMap[mapKey] = sessionId;
@@ -228,8 +272,8 @@ export async function runDshAgent(opts: DshAgentOptions): Promise<DshAgentOutcom
       ? '汇报先给出明确状态：已完成并验收、已提交等待作业、执行失败、或结果尚未核验。提交回执不等于分析完成，连接超时不等于集群作业失败。每个 QC 数值必须来自本轮读取的具体文件与字段，注明 reads/片段及过滤前后口径；同一指标的正文、表格、可视化必须一致。不得把生成的报告卡片当作实测证据，不能核实的参数和结论明确标为待确认。恢复前先查作业状态与已有产物，不重复提交仍存活的作业。'
       : 'Lead with an explicit outcome: completed and validated, submitted and awaiting jobs, failed, or not yet verified. A submission receipt does not prove analysis completion; a connection timeout does not prove a cluster job failed. Cite the exact file and field for each QC value read in this turn, distinguishing reads from fragments and pre-filter from post-filter counts. Keep narrative, tables and visualizations consistent. Generated report cards are not measured evidence. Label unverified parameters and conclusions explicitly. Check existing jobs and outputs before recovery; never resubmit a live job.';
     const finalInstruction = zh
-      ? '最后一条回复必须直接给出简短结果总结：完成了什么、证据是什么、还有什么阻碍。不要把内部推理、中间分析或重复思考当作最终答复。'
-      : 'End with a concise result summary: what completed, the evidence and any blocker. Never use internal reasoning, intermediate analysis or repeated thinking as the final answer.';
+      ? '最后一条回复必须直接给出简短结果总结：完成了什么、证据是什么、还有什么阻碍。不要把内部推理、中间分析或重复思考当作最终答复。提交集群作业（bsub/sbatch/qsub/dsub）拿到 Job ID 后，只需核实一次提交状态便立即汇报作业号并结束本轮；TRACE 后台监控会自动跟进并在作业完成后唤醒你，严禁使用 sleep 循环或长命令阻塞等待作业结束。'
+      : 'End with a concise result summary: what completed, the evidence and any blocker. Never use internal reasoning, intermediate analysis or repeated thinking as the final answer. After submitting a scheduler job (bsub/sbatch/qsub/dsub), verify submission once, report the Job ID, and end the turn immediately — TRACE monitors jobs and auto-resumes on completion; never use sleep loops to poll running jobs.';
     const priorTurnsBlock = (() => {
       if (!isFreshSession || !Array.isArray(opts.recentMessages) || opts.recentMessages.length <= 1) return '';
       const prior = opts.recentMessages
@@ -243,21 +287,36 @@ export async function runDshAgent(opts: DshAgentOptions): Promise<DshAgentOutcom
         ? `\n\n以下是切换到 DSH 引擎之前的近期对话上下文（请无缝衔接）：\n${prior}`
         : `\n\nRecent conversation context prior to switching to DSH (continue seamlessly):\n${prior}`;
     })();
-    const text = languageInstruction
-      + '\n' + finalInstruction
-      + '\nQUESTION POLICY: For one or more decisions needed from the user, call ask_user_question with all independent questions together in one request. Give each question a concise header and concrete options with short descriptions. Where there is a justified recommendation for a single-choice decision, put it first, mark its label as 推荐 (or Recommended in English), and explain why in its description. Reuse answers already given. Explain user follow-up questions before requesting a decision. Before asking, present a short public diagnosis with verified evidence, completed actions, remaining blocker and recommended next action, never private reasoning. Use concrete options naming the action and its effect, with a description of each option. Do not replace an explanation or repair plan with a question. Never repeat a question already answered unless a materially new input is missing. A request to explain is not authorization; approvals remain separate. After a valid answer, continue the existing safe task rather than asking the same permission again.'
-      + (isClarificationRequest(opts.userText) ? '\n' + clarificationInstruction(opts.userText) : '')
-      + `\n${zh ? '在流程质控步骤中，必须读取真实指标并按该流程已声明的标准记录 pass/warn/fail，命令执行成功不等于质控通过。fail 时明确提醒“质量不佳，不建议继续下游分析”，列出未达标指标、标准及来源，暂停自动推进，不提交下游作业；仅用户明确确认风险后才能继续，且保留失败记录。warn 只作警告，不误报失败。不得凭空归因为测序深度不足、擅自降低阈值或把失败改成通过。' : 'For workflow QC, read real metrics and record pass/warn/fail against the declared assay-specific criteria; command success is not QC pass. On failure, warn "QC failed: poor quality; downstream analysis is not recommended", cite the failed metrics, criteria and sources, and pause automatic progression without submitting downstream jobs. Continue only after explicit user acknowledgement, retaining the failed QC record. A warning alone is not a failure. Never invent a sequencing-depth explanation, lower scientific cutoffs without approval, or relabel failed QC as passed.'}`
-      + `\n${displayInstruction}`
-      + `\n${autonomyInstruction}`
-      + `\n${evidenceInstruction}`
-      + `\n${zh ? '定量指标必须注明来源、样本、处理阶段和 reads/fragments 单位；表格与正文数值冲突时先复核，不可直接判通过。BAM 完整且比对率高只证明比对阶段结果，不能代替文库复杂度、富集、对照适用性和重复一致性质控。未获得相应指标时不得宣称文库全部合格。样本名不能证明对照适用性；基因组版本和有效基因组大小要用核实过的参考证据，不能套用 hs 或未经验证的组装长度比例。SSUSP、137、Killed 本身不能确定为内存不足；先查 bjobs -l/-s、历史和错误日志，再按当前站点核实的资源政策处理；#BSUB -n 是处理器 slots，不是物理节点数。' : 'For every quantitative metric identify its source, sample, processing stage and reads/fragments unit. Reconcile conflicting table and narrative values before a QC conclusion. A valid BAM and high alignment rate do not establish overall library quality; separately evaluate assay-appropriate complexity, enrichment, control suitability and replicate reproducibility. Missing QC is not a pass. A sample name does not establish control suitability. Verify the genome build and effective genome size; do not use hs or an unverified fraction of assembly length. SSUSP, exit 137 or Killed alone does not establish out-of-memory: inspect scheduler reasons, history and stderr, then follow the verified site resource policy. #BSUB -n specifies processor slots, not physical node count.'}`
-      + `\n${zh ? '审批结果必须精确区分用户主动拒绝、策略自动拦截、超时、取消和通道故障，禁止猜测用户犹豫或点了拒绝。只在收到执行结果并核验状态后说操作已完成。PEND 是待调度，USUSP/SSUSP/PSUSP 是挂起，不等于 RUN；挂起作业可能保留资源，以调度器实测为准。bjobs 中作业消失/not found 不证明 DONE，需 bhist/bacct 或其他终态证据及产物验收。取消待调度作业不会删除已有结果，也不证明某路线的结果全部放弃；说明实际影响和仍存在的产物。未提交执行的命令应称“已尝试请求执行，未执行”，不可称“已经执行”。' : 'Distinguish explicit user rejection, policy denial, expiry, cancellation and transport failure; never speculate about user hesitation. Claim an operation completed only after execution evidence and state verification. PEND is pending; USUSP/SSUSP/PSUSP are suspended, not RUN, and may retain allocations. A job disappearing from bjobs or returning not found does not prove DONE: inspect bhist/bacct or equivalent terminal evidence and validate outputs. Cancelling a pending job does not delete existing outputs or prove all results of a route are abandoned. A blocked command was requested, not executed.'}`
-      + (opts.routingGuide ? `\n\n${opts.routingGuide}` : '')
-      + (opts.summary ? `\n\n${zh ? '对话摘要：' : 'Conversation summary: '}${opts.summary}` : '')
-      + priorTurnsBlock
-      + `\n\n${opts.userText}`;
-    return await runEventLoop(opts, client, sessionId, zh, text);
+    const isNativeSlash = isDshNativeSlashCommand(opts.userText);
+    const text = isNativeSlash
+      ? opts.userText.trim()
+      : isFreshSession
+      ? (
+        languageInstruction
+        + '\n' + finalInstruction
+        + '\nQUESTION POLICY: For one or more decisions needed from the user, call ask_user_question with all independent questions together in one request. Give each question a concise header and concrete options with short descriptions. Where there is a justified recommendation for a single-choice decision, put it first, mark its label as 推荐 (or Recommended in English), and explain why in its description. Reuse answers already given. Explain user follow-up questions before requesting a decision. Before asking, present a short public diagnosis with verified evidence, completed actions, remaining blocker and recommended next action, never private reasoning. Use concrete options naming the action and its effect, with a description of each option. Do not replace an explanation or repair plan with a question. Never repeat a question already answered unless a materially new input is missing. A request to explain is not authorization; approvals remain separate. After a valid answer, continue the existing safe task rather than asking the same permission again.'
+        + (isClarificationRequest(opts.userText) ? '\n' + clarificationInstruction(opts.userText) : '')
+        + `\n${zh ? '在流程质控步骤中，必须读取真实指标并按该流程已声明的标准记录 pass/warn/fail，命令执行成功不等于质控通过。fail 时明确提醒“质量不佳，不建议继续下游分析”，列出未达标指标、标准及来源，暂停自动推进，不提交下游作业；仅用户明确确认风险后才能继续，且保留失败记录。warn 只作警告，不误报失败。不得凭空归因为测序深度不足、擅自降低阈值或把失败改成通过。' : 'For workflow QC, read real metrics and record pass/warn/fail against the declared assay-specific criteria; command success is not QC pass. On failure, warn "QC failed: poor quality; downstream analysis is not recommended", cite the failed metrics, criteria and sources, and pause automatic progression without submitting downstream jobs. Continue only after explicit user acknowledgement, retaining the failed QC record. A warning alone is not a failure. Never invent a sequencing-depth explanation, lower scientific cutoffs without approval, or relabel failed QC as passed.'}`
+        + `\n${displayInstruction}`
+        + `\n${autonomyInstruction}`
+        + `\n${evidenceInstruction}`
+        + `\n${zh ? '定量指标必须注明来源、样本、处理阶段和 reads/fragments 单位；表格与正文数值冲突时先复核，不可直接判通过。BAM 完整且比对率高只证明比对阶段结果，不能代替文库复杂度、富集、对照适用性和重复一致性质控。未获得相应指标时不得宣称文库全部合格。样本名不能证明对照适用性；基因组版本和有效基因组大小要用核实过的参考证据，不能套用 hs 或未经验证的组装长度比例。SSUSP、137、Killed 本身不能确定为内存不足；先查 bjobs -l/-s、历史和错误日志，再按当前站点核实的资源政策处理；#BSUB -n 是处理器 slots，不是物理节点数。' : 'For every quantitative metric identify its source, sample, processing stage and reads/fragments unit. Reconcile conflicting table and narrative values before a QC conclusion. A valid BAM and high alignment rate do not establish overall library quality; separately evaluate assay-appropriate complexity, enrichment, control suitability and replicate reproducibility. Missing QC is not a pass. A sample name does not establish control suitability. Verify the genome build and effective genome size; do not use hs or an unverified fraction of assembly length. SSUSP, exit 137 or Killed alone does not establish out-of-memory: inspect scheduler reasons, history and stderr, then follow the verified site resource policy. #BSUB -n specifies processor slots, not physical node count.'}`
+        + `\n${zh ? '审批结果必须精确区分用户主动拒绝、策略自动拦截、超时、取消和通道故障，禁止猜测用户犹豫或点了拒绝。只在收到执行结果并核验状态后说操作已完成。PEND 是待调度，USUSP/SSUSP/PSUSP 是挂起，不等于 RUN；挂起作业可能保留资源，以调度器实测为准。bjobs 中作业消失/not found 不证明 DONE，需 bhist/bacct 或其他终态证据及产物验收。取消待调度作业不会删除已有结果，也不证明某路线的结果全部放弃；说明实际影响和仍存在的产物。未提交执行的命令应称“已尝试请求执行，未执行”，不可称“已经执行”。' : 'Distinguish explicit user rejection, policy denial, expiry, cancellation and transport failure; never speculate about user hesitation. Claim an operation completed only after execution evidence and state verification. PEND is pending; USUSP/SSUSP/PSUSP are suspended, not RUN, and may retain allocations. A job disappearing from bjobs or returning not found does not prove DONE: inspect bhist/bacct or equivalent terminal evidence and validate outputs. Cancelling a pending job does not delete existing outputs or prove all results of a route are abandoned. A blocked command was requested, not executed.'}`
+        + (opts.routingGuide ? `\n\n${opts.routingGuide}` : '')
+        + (opts.summary ? `\n\n${zh ? '对话摘要：' : 'Conversation summary: '}${opts.summary}` : '')
+        + priorTurnsBlock
+        + `\n\n${opts.userText}`
+      )
+      : (
+        // 复用已有 DSH 会话追问时，会话内已保留首轮完整规则与历史，不再每次重复塞入 3500+ 字策略墙与旧摘要。
+        (zh
+          ? '请继续在当前会话上下文中响应用户追问：用中文直接给出基于真实工具结果的简短结论，保留路径/命令/科学标识符原样；展示图片使用标准 Markdown 语法（![描述](路径)）。若新提交了集群作业，核实一次状态后立即回报作业号并结束本轮，禁止使用 sleep 循环等待作业。'
+          : 'Continue in the current session context: respond concisely in English grounded in real tool outputs, keep paths/commands/scientific identifiers verbatim, and render images with standard Markdown syntax (![desc](path)). If you submit a cluster job, verify once, report the Job ID, and end the turn immediately without sleep-polling.')
+        + (isClarificationRequest(opts.userText) ? '\n' + clarificationInstruction(opts.userText) : '')
+        + (opts.routingGuide ? `\n\n${opts.routingGuide}` : '')
+        + `\n\n${opts.userText}`
+      );
+    return await runEventLoop(opts, client, sessionId, zh, text, isNativeSlash);
   } catch (err) {
     const message = redactDshSensitiveText(err instanceof Error ? err.message : String(err));
     console.error('[dsh] 运行失败: %s', message);
@@ -267,16 +326,28 @@ export async function runDshAgent(opts: DshAgentOptions): Promise<DshAgentOutcom
       requestId: opts.requestId,
     });
     return 'completed';
+  } finally {
+    releaseLease();
   }
 }
 
-function runEventLoop(opts: DshAgentOptions, client: DshSdkClient, sessionId: string, zh: boolean, promptText: string): Promise<DshAgentOutcome> {
+function runEventLoop(
+  opts: DshAgentOptions,
+  client: DshSdkClient,
+  sessionId: string,
+  zh: boolean,
+  promptText: string,
+  isNativeSlash = false,
+): Promise<DshAgentOutcome> {
   return new Promise(resolve => {
     const state = createTranslateState(sessionId);
     let finished = false;
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
     let promptStarted = false;
+    let activeCommandId: string | undefined;
+    let activeCommandFallbackText = '';
     let lastTool = '';
+    let lastEventType = '';
     let explainOnly = isClarificationRequest(opts.userText);
     let blockedQuestions = 0;
     const submittedJobIds = new Set<string>();
@@ -385,6 +456,10 @@ function runEventLoop(opts: DshAgentOptions, client: DshSdkClient, sessionId: st
       opts.requestAbort.removeEventListener('abort', onAbort);
       unregisterInteraction();
       unsubscribeEvents();
+      unsubscribeQueryCompleted();
+      unsubscribeSubagentStarted();
+      unsubscribeSubagentFinished();
+      unsubscribeExit();
       resolve(result);
     };
 
@@ -441,6 +516,13 @@ function runEventLoop(opts: DshAgentOptions, client: DshSdkClient, sessionId: st
           }
         }
         if (event.type === 'done' || event.type === 'error') {
+          // /goal 原生指令可能触发多轮自动推进（中间有多个 turn/end）；交由 session.query.completed 收尾。
+          if (activeCommandId && event.type === 'done') {
+            if (typeof event.content === 'string' && event.content.trim()) {
+              activeCommandFallbackText = event.content;
+            }
+            return;
+          }
           opts.send({ ...event, requestId: opts.requestId });
         } else {
           opts.send(event);
@@ -451,9 +533,104 @@ function runEventLoop(opts: DshAgentOptions, client: DshSdkClient, sessionId: st
 
     const unsubscribeEvents = client.onSessionEvent(({ sessionId: target, event }) => {
       if (finished || target !== sessionId || !promptStarted) return;
+      if (event && typeof event.type === 'string') lastEventType = event.type;
       armIdleTimer();
       translator.translateEvent(event, state);
     });
+
+    const unsubscribeQueryCompleted = typeof client.onQueryCompleted === 'function'
+      ? client.onQueryCompleted(note => {
+          if (finished || note.sessionId !== sessionId) return;
+          if (activeCommandId && note.commandId && note.commandId !== activeCommandId) return;
+          const baseText = (note.finalResponse || '').trim()
+            || activeCommandFallbackText
+            || state.lastAssistantText;
+          const summaryNote = state.lastCompactionSummary && !baseText.includes(state.lastCompactionSummary)
+            ? (zh
+              ? `${baseText ? `${baseText}\n\n` : ''}**上下文压缩摘要：**\n${state.lastCompactionSummary}`
+              : `${baseText ? `${baseText}\n\n` : ''}**Compaction summary:**\n${state.lastCompactionSummary}`)
+            : baseText;
+          const finalText = summaryNote;
+          if (note.finishReason === 'error') {
+            opts.send({
+              type: 'error',
+              error: finalText || (zh ? 'DSH 原生指令执行失败。' : 'DSH native command failed.'),
+              requestId: opts.requestId,
+            });
+          } else {
+            opts.send({
+              type: 'done',
+              content: finalText || (zh ? 'DSH 原生指令已执行完成。' : 'DSH native command completed.'),
+              authoritative: true,
+              requestId: opts.requestId,
+            });
+          }
+          finish('completed');
+        })
+      : () => {};
+
+    const unsubscribeSubagentStarted = typeof client.onSubagentStarted === 'function'
+      ? client.onSubagentStarted(note => {
+          if (finished || !promptStarted || note.parentSessionId !== sessionId) return;
+          armIdleTimer();
+          opts.send({
+            type: 'dsh_subagent',
+            status: 'started',
+            childSessionId: note.childSessionId,
+          });
+          opts.send({
+            type: 'status',
+            phase: 'working',
+            message: zh ? `DSH 已派发子智能体并行处理（${note.childSessionId.slice(-8)}）…` : `DSH spawned subagent (${note.childSessionId.slice(-8)})…`,
+            requestId: opts.requestId,
+          });
+        })
+      : () => {};
+
+    const unsubscribeSubagentFinished = typeof client.onSubagentFinished === 'function'
+      ? client.onSubagentFinished(note => {
+          if (finished || !promptStarted || note.parentSessionId !== sessionId) return;
+          armIdleTimer();
+          const preview = Array.isArray(note.lastAssistantMessage)
+            ? note.lastAssistantMessage
+                .filter((b: any) => b?.type === 'text' && typeof b.text === 'string')
+                .map((b: any) => b.text)
+                .join('\n')
+                .trim()
+                .slice(0, 280)
+            : '';
+          opts.send({
+            type: 'dsh_subagent',
+            status: 'finished',
+            outcome: note.status,
+            stopReason: note.stopReason,
+            provider: note.provider,
+            childSessionId: note.childSessionId,
+            ...(preview ? { preview } : {}),
+          });
+          opts.send({
+            type: 'status',
+            phase: 'working',
+            message: zh
+              ? `子智能体已完成（${note.status === 'ok' ? '成功' : note.stopReason || '异常'}），主智能体汇总中…`
+              : `Subagent finished (${note.status}); main agent synthesizing…`,
+            requestId: opts.requestId,
+          });
+        })
+      : () => {};
+
+    // 若 sidecar 在本轮执行中途意外退出，立即收尾并如实告知用户，避免死等 90s 空闲超时。
+    const unsubscribeExit = typeof client.onExit === 'function'
+      ? client.onExit((code, signal) => {
+          if (finished || !promptStarted) return;
+          console.error('[dsh] sidecar exited mid-turn request=%s session=%s code=%s signal=%s lastTool=%s lastEvent=%s',
+            opts.requestId, sessionId, code ?? 'null', signal ?? 'none', lastTool || '-', lastEventType || '-');
+          sendError(zh
+            ? `DSH 引擎进程在本轮中途退出（code=${code ?? 'null'}）${lastTool ? `，最后工具：${lastTool}` : ''}。结果尚未核验，未自动重跑；已提交的集群作业可能仍在运行，请先核对作业和产物。`
+            : `The DSH engine process exited mid-turn (code=${code ?? 'null'})${lastTool ? `; last tool: ${lastTool}` : ''}. Results are unverified; no automatic rerun was attempted. Submitted cluster jobs may still be running. Check jobs and outputs first.`);
+          finish('completed');
+        })
+      : () => {};
 
     const armIdleTimer = (): void => {
       if (idleTimer) clearTimeout(idleTimer);
@@ -479,12 +656,16 @@ function runEventLoop(opts: DshAgentOptions, client: DshSdkClient, sessionId: st
           return;
         }
         if (probe === 'idle') {
-          // idle 但没看到 turn/end：会话状态与事件流不一致，如实报未核验。
+          // idle 但没看到 turn/end：会话状态与事件流不一致，如实报未核验并记录完整诊断信息。
+          console.warn('[dsh] idle without turn/end request=%s session=%s lastTool=%s lastEvent=%s hasText=%s alive=%s',
+            opts.requestId, sessionId, lastTool || '-', lastEventType || '-', Boolean(state.lastAssistantText || state.accumulatedText), client.isAlive);
           sendError(zh ? 'DSH 会话已转入空闲，但未收到本轮的结束记录；结果尚未核验。请先检查作业状态和输出文件，勿直接重跑。'
             : 'The DSH session became idle, but no end-of-turn record arrived. Results are unverified. Check jobs and output files before rerunning.');
           finish('completed');
           return;
         }
+        console.warn('[dsh] idle probe unknown session request=%s session=%s lastTool=%s lastEvent=%s alive=%s',
+          opts.requestId, sessionId, lastTool || '-', lastEventType || '-', client.isAlive);
         sendError(zh ? 'DSH 会话不存在（sidecar 可能已重启）。结果尚未核验，未自动重跑；已提交的集群作业可能仍在运行，请先核对作业和产物。'
           : 'The DSH session is unknown (the sidecar may have restarted). Results are unverified; no automatic rerun was attempted. Submitted cluster jobs may still be running. Check jobs and outputs first.');
         finish('completed');
@@ -499,10 +680,16 @@ function runEventLoop(opts: DshAgentOptions, client: DshSdkClient, sessionId: st
     const start = async (): Promise<void> => {
       if (finished) return;
       // 防重投：本会话已有任务在执行时，不把新指令排到旧 turn 后面。
-      // 状态来自 session.status 通知缓存；未知（如 sidecar 重启后）时用 wait 竞速探测。
-      let running = client.sessionStatusOf(sessionId) === 'running';
-      if (!running && client.sessionStatusOf(sessionId) === undefined && client.isAlive) {
-        running = await client.probeSession(sessionId, 2_000) === 'running';
+      // 注意：dsh-agent-loop 先发 turn/end 再发 session.status=idle，紧跟的第二次追问可能撞上
+      // 尚未刷新的 cached status='running'；因此只要缓存不是明确 idle，就通过 wait 竞速复核真实状态。
+      const cachedStatus = client.sessionStatusOf(sessionId);
+      let running = cachedStatus === 'running';
+      if (cachedStatus !== 'idle' && client.isAlive) {
+        try {
+          running = await client.probeSession(sessionId, 2_000) === 'running';
+        } catch {
+          // probe 通道异常时保留缓存判断，后续 prompt 会如实报错
+        }
       }
       if (finished) return;
       if (running) {
@@ -512,8 +699,35 @@ function runEventLoop(opts: DshAgentOptions, client: DshSdkClient, sessionId: st
         return;
       }
       promptStarted = true;
+      const timeZone = resolveSafeTimeZone(opts.timeZone);
+      const images = Array.isArray(opts.images) && opts.images.length > 0 ? opts.images : undefined;
       try {
-        await client.prompt({ sessionId, text: promptText });
+        if (isNativeSlash && typeof client.query === 'function') {
+          const queryRes = await client.query({ sessionId, text: promptText, images, timeZone });
+          if (queryRes?.kind === 'command') {
+            activeCommandId = queryRes.execution?.commandId || 'cmd';
+            const cmdText = typeof queryRes.execution?.result?.text === 'string' ? queryRes.execution.result.text.trim() : '';
+            if (cmdText) activeCommandFallbackText = cmdText;
+            // /compact 等同步指令可能在我们收到响应前就已经触发过 session.query.completed；
+            // 若此刻已结束直接返回，否则进入等待（/goal 会继续多轮执行直至 session.query.completed）。
+            if (finished) return;
+            opts.send({
+              type: 'status',
+              phase: 'working',
+              message: zh ? 'DSH 原生指令已受理，正在处理…' : 'DSH native command accepted, working…',
+              requestId: opts.requestId,
+            });
+            armIdleTimer();
+            return;
+          }
+        } else {
+          await client.prompt({
+            sessionId,
+            text: promptText,
+            ...(images ? { images } : {}),
+            ...(timeZone ? { timeZone } : {}),
+          });
+        }
       } catch (err) {
         const detail = redactDshSensitiveText(err instanceof Error ? err.message : String(err));
         sendError(zh ? `DSH 请求应答通信失败：${detail}。本次请求是否已受理尚未核验，未自动重投；请先检查现有任务状态。` : `DSH prompt communication failed: ${detail}. Acceptance is unverified; no automatic retry was attempted. Check the existing task first.`);

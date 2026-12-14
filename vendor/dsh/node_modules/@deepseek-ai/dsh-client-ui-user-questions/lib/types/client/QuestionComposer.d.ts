@@ -1,8 +1,8 @@
 import { type QuestionComposerProps } from './contract/slots.ts';
 /**
- * Split the conventional recommendation suffix without changing the answer value.
- * @param label - Original option label returned if selected.
- * @returns Display label plus recommendation state.
+ * Split the conventional recommendation suffix from an option label.
+ * @param label - Original option label.
+ * @returns Label without the suffix, which is also the submitted answer value, plus recommendation state.
  */
 export declare function parseRecommendedLabel(label: string): {
     label: string;

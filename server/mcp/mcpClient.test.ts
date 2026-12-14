@@ -17,7 +17,7 @@ vi.mock('../paths', () => ({
 
 describe('MCP client protocol', () => {
   it('validates HTTP(S) URLs and rejects metadata endpoints and invalid schemes', () => {
-    expect(validateMcpUrl('https://askwheat.plantdatabases.org/mcp').hostname).toBe('askwheat.plantdatabases.org');
+    expect(validateMcpUrl('https://bio-mcp.example.org/mcp').hostname).toBe('bio-mcp.example.org');
     expect(validateMcpUrl('http://127.0.0.1:8080/mcp').hostname).toBe('127.0.0.1');
     expect(() => validateMcpUrl('file:///etc/passwd')).toThrow();
     expect(() => validateMcpUrl('http://169.254.169.254/latest/meta-data')).toThrow();
@@ -49,7 +49,7 @@ describe('MCP client protocol', () => {
         return new Response(JSON.stringify({
           jsonrpc: '2.0',
           id: body.id,
-          result: { serverInfo: { name: 'askWheat', version: '1.0' }, instructions: 'Use resolve_gene first.' },
+          result: { serverInfo: { name: 'LabBioMCP', version: '1.0' }, instructions: 'Use resolve_gene first.' },
         }), { status: 200, headers: { 'content-type': 'application/json', 'Mcp-Session-Id': 'sid-123' } });
       }
       if (body.method === 'notifications/initialized') {
@@ -76,7 +76,7 @@ describe('MCP client protocol', () => {
       return new Response('{}', { status: 404 });
     }) as unknown as typeof fetch;
 
-    const server = { id: 'askwheat', url: 'https://askwheat.plantdatabases.org/mcp' };
+    const server = { id: 'lab-bio-mcp', url: 'https://bio-mcp.example.org/mcp' };
     const initRes = await initializeMcpServer(server, fetchMock);
     expect(initRes.sessionId).toBe('sid-123');
     expect(initRes.instructions).toContain('resolve_gene');
@@ -98,12 +98,13 @@ describe('MCP registry', () => {
     vi.resetModules();
   });
 
-  it('pre-registers askWheat and supports custom MCP CRUD + bilingual tool search', async () => {
+  it('starts decoupled without hardcoded askWheat and supports custom MCP CRUD + prompt summary', async () => {
     const reg = await import('./mcpRegistry');
     reg.resetMcpRuntimeCacheForTest();
 
     const list = reg.listMcpServerSummaries();
-    expect(list.some(s => s.id === 'askwheat' && s.enabled && s.builtin)).toBe(true);
+    expect(list.some(s => s.id === 'askwheat')).toBe(false);
+    expect(reg.buildMcpPromptSummary()).toBe('');
 
     const custom = reg.upsertMcpServer({
       name: 'My Bio MCP',
@@ -112,14 +113,10 @@ describe('MCP registry', () => {
     });
     expect(custom.id).toBe('my-bio-mcp');
     expect(reg.listMcpServerRecords().some(s => s.id === custom.id)).toBe(true);
+    expect(reg.buildMcpPromptSummary()).toContain('my-bio-mcp');
 
-    // Built-in cannot be deleted, custom can be deleted
-    expect(() => reg.deleteMcpServer('askwheat')).toThrow();
     expect(reg.deleteMcpServer(custom.id)).toBe(true);
     expect(reg.getMcpServerRecord(custom.id)).toBeUndefined();
-
-    // Prompt summary includes askWheat guidance
-    expect(reg.buildMcpPromptSummary()).toContain('askwheat');
-    expect(reg.buildMcpPromptSummary()).toContain('resolve_gene');
+    expect(reg.buildMcpPromptSummary()).toBe('');
   });
 });

@@ -10,17 +10,27 @@ const originalFetch = window.fetch;
 beforeEach(() => { (window as any).tracePublicWeb = true; localStorage.clear(); setPublicCluster('a'); vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 200 }))); });
 afterEach(() => { delete (window as any).tracePublicWeb; setPublicCluster(undefined); vi.unstubAllGlobals(); window.fetch = originalFetch; localStorage.clear(); });
 it('keeps different cluster API keys in memory, not browser persistent storage', async () => {
-  localStorage.setItem('ai_api_key', 'old-plaintext'); await hydrateAIProfile();
+  localStorage.setItem('ai_api_key', 'other-app-key');
+  localStorage.setItem('trace_lab_ai_api_key', 'lab-plaintext');
+  localStorage.setItem('trace_lab_ai_profile', JSON.stringify({ apiKey: 'lab-profile' }));
+  await hydrateAIProfile();
+  expect(loadAIProfile('a').apiKey).toBe('');
   saveAIProfile({ apiKey: 'a-private' }, 'a'); saveAIProfile({ apiKey: 'b-private' }, 'b');
   expect(loadAIProfile('a').apiKey).toBe('a-private'); expect(loadAIProfile('b').apiKey).toBe('b-private');
-  expect(loadAIProfile('new').apiKey).toBe(''); expect(localStorage.length).toBe(0);
+  expect(loadAIProfile('new').apiKey).toBe('');
+  expect({ ...localStorage }).toEqual({ ai_api_key: 'other-app-key' });
 });
 it('never persists or restores SSH passwords and TOTP seeds in the public browser', async () => {
-  localStorage.setItem('trace_lab_totp_secret', 'OLDSEED'); await hydrateTotpStorage();
+  localStorage.setItem('trace_lab_totp_secret', 'OLDSEED');
+  localStorage.setItem('trace_lab_saved_password', 'lab-password');
+  localStorage.setItem('trace_lab_remember_me', '1');
+  localStorage.setItem('trace_totp_secret', 'OTHERSEED');
+  localStorage.setItem('hpclaw_saved_password', 'other-password');
+  await hydrateTotpStorage();
   storeSecret('NEWSEED'); savePassword('secret-password');
   await saveLoginProfile({ host: 'cluster.test', port: '22', username: 'alice', password: 'secret-password', totpSecret: 'NEWSEED', rememberPassword: true, rememberTotp: true });
   expect(getSavedPassword()).toBe(''); expect(getStoredSecret()).toBe(''); expect(await listLoginProfiles()).toEqual([]);
-  expect(localStorage.length).toBe(0);
+  expect({ ...localStorage }).toEqual({ trace_totp_secret: 'OTHERSEED', hpclaw_saved_password: 'other-password' });
 });
 it('routes requests explicitly without overwriting a target belonging to another open tab', async () => {
   const underlying = window.fetch as ReturnType<typeof vi.fn>;

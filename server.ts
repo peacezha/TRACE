@@ -38,20 +38,38 @@ import { formatLoginFailure } from './server/loginDiagnostics';
 import { verifySSHCredentials } from './server/sshAuthenticator';
 import { runAgent, type AgentCtx } from './server/ai/agentRunner';
 import { CommandApprovals } from './server/ai/commandApprovals';
-import { formatQuestionFields } from './shared/userQuestionMessage';
+import { formatQuestionFields, formatUserQuestionMessage } from './shared/userQuestionMessage';
 import { UserQuestions } from './server/ai/userQuestions';
 import { PlanReviews, createPlanReviewId } from './server/ai/planReviews';
 import { SteerQueue } from './server/ai/steerQueue';
 import {
   resolveAccountScheduler,
+  loadSchedulerTag,
+  saveSchedulerTag,
   clearSchedulerTag,
+  parseSchedulerProbe,
+  SCHEDULER_PROBE_COMMAND,
   schedulerTagKey,
   SCHEDULER_LABELS,
+  buildSchedulerPromptSection,
   type SchedulerKind,
 } from './server/cluster/schedulerProfile';
 import {
+  loadClusterJobConfig,
+  saveClusterJobConfig,
+  patchClusterJobConfig,
+  probeClusterCapabilities,
+} from './server/cluster/clusterJobConfigStore';
+import {
+  createDefaultClusterJobConfig,
+  type ClusterJobConfig,
+} from './shared/clusterJobConfig';
+import {
   abortActiveRun,
-  attachRunListener,
+  clientTurnId,
+  findRunByTurn,
+  rememberEarlyStop,
+  stoppedBeforeStart,
   findActiveRunByConversation,
   findLatestRunByConversation,
   finishActiveRun,
@@ -60,8 +78,10 @@ import {
   markRunDetached,
   pushRunEvent,
   registerActiveRun,
-  replayRunEvents,
 } from './server/ai/activeRuns';
+import { executeUntilStopped, openEventStream, replayTurn, turnCallbacks, turnInputHash } from './server/ai/turnExecution';
+import { nextPlanHints, resolveTurnPlan } from './server/ai/agentPlanState';
+import { restoreConversationWindow } from './server/ai/contextHelpers';
 import { classifyWorkflowTurn } from './server/ai/workflowTurnIntent';
 import { AgentTurnClock } from './shared/agentTurnClock';
 import { createRequestWatchdog } from './server/ai/requestWatchdog';
@@ -85,7 +105,7 @@ import {
 import { installSkillFromSource } from './server/ai/skillInstaller';
 import { mergeConversationMemory, type ConversationWithMemory } from './server/ai/conversationMemory';
 import { clusterContext } from './server/ai/clusterContext';
-import { resolveRequestSessionId } from './server/cluster/sessionRequest';
+import { resolveAgentTarget, resolveRequestSessionId } from './server/cluster/sessionRequest';
 import { annotateRuns, collectActiveJobIds, needsAutomaticOutputReview, needsSchedulerStateQuery, parseBjobsStates, reconcileRunsWithScheduler, seedPersistedTerminalStates } from './server/workflows/runAnnotate';
 import { readWorkflowRun, reconcileWorkflowRunWithScheduler, updateWorkflowRun } from './server/workflows/workflowRunService';
 import type { WorkflowRun } from './shared/workflowRun';
@@ -110,8 +130,9 @@ import {
   normalizeWorkflowExecutionContext,
   parseWorkflowExecutionContext,
 } from './shared/workflowExecution';
-import { ClusterConversationStore } from './server/conversations/clusterConversations';
+import { ClusterConversationStore, ConversationStorageError } from './server/conversations/clusterConversations';
 import { LocalConversationStore, filterConversationsByScope } from './server/conversations/localConversations';
+import { mergeConversationMessagesForSave } from './server/conversations/conversationMerge';
 import { registerClusterConversationRoutes } from './server/conversations/registerClusterConversationRoutes';
 import { aggregateConversationLists, type AggregatedConversationSource } from './server/conversations/aggregateConversations';
 import { ensureDemoConversationSeed } from './server/conversations/demoConversationSeed';
@@ -120,23 +141,26 @@ import { SftpFileService } from './server/files/sftpFileService';
 import { QQBot, type QQBotConfig } from './server/bots/qqBot';
 import { getTransferCredentials, setTransferCredentials, totpNow } from './server/transfers/transferCredentials';
 import { decryptSecret, encryptSecret } from './server/secretBox';
-import { selectDshEngine } from './server/dsh/engineRouter';
-import { runDshAgent } from './server/dsh/dshAgentRunner';
+import { selectAgentEngine } from './server/dsh/engineRouter';
+import { isDshNativeSlashCommand, runDshAgent } from './server/dsh/dshAgentRunner';
 import { runLangGraphAgent } from './server/ai/langgraphRunner';
 import { startKimiDeviceAuthorization, pollKimiToken, saveKimiOAuth, clearKimiOAuth, getValidKimiAccessToken } from './server/ai/kimiOAuth';
 import { registerBridgeRoutes } from './server/dsh/bridgeRoutes';
+import { isLocalBridgeRequest } from './server/dsh/bridgeAccess';
 import { registerWebApiRoutes } from './server/webapis/registerWebApiRoutes';
 import { registerMcpRoutes } from './server/mcp/registerMcpRoutes';
+import { registerFigureStudioRoutes } from './server/figure-studio/registerFigureStudioRoutes';
+import { registerSearchFigureRoute } from './server/figure-studio/searchFigure';
 import {
   initBridgeState,
   getBridgeToken,
   getDshSessionBinding,
 } from './server/dsh/bridgeState';
-import { stopSidecar } from './server/dsh/dshSidecar';
+import { getSidecarRuntimeInfo, stopSidecar } from './server/dsh/dshSidecar';
 import { normalizeWorkspace } from './server/dsh/workspace';
 import { maybeResumeAgent } from './server/dsh/dshJobResumer';
 import { addBindings, getBinding, initJobAgentBindings, listBindings, markResumed, rebindClusterJobs, removeBinding } from './server/dsh/jobAgentBindings';
-import { maybeResumeLegacyAgent } from './server/ai/legacyJobResumer';
+import { cancelLegacyJobResumes, maybeResumeLegacyAgent } from './server/ai/legacyJobResumer';
 import { registerLegacyJobBindings } from './server/ai/legacyJobBindings';
 import { createJobEventHandler } from './server/notifications/jobEventHandler';
 import { restoreJobAgentBindings } from './server/notifications/jobBindingRestore';
@@ -158,9 +182,10 @@ const NODE_ENV = process.env.NODE_ENV || 'development';
 const DESKTOP_TOKEN = process.env.TRACE_DESKTOP_TOKEN;
 const SESSION_SECRET = process.env.SESSION_SECRET || 'trace-dev-secret-change-in-production';
 const webAccessConfig = readWebAccessConfig();
-const webAccess = createWebAccess(webAccessConfig, getBridgeToken);
 const APP_EDITION = normalizeTraceEdition(process.env.TRACE_EDITION);
 const IS_COMPETITION_EDITION = APP_EDITION === 'competition';
+const bridgeCredentials = !IS_COMPETITION_EDITION && !PUBLIC_WORKER ? getBridgeToken : undefined;
+const webAccess = createWebAccess(webAccessConfig, bridgeCredentials);
 const publicState = PUBLIC_WORKER ? new ClusterWebState(DATA_ROOT) : undefined;
 if (PUBLIC_WORKER) installPublicFetch();
 
@@ -314,6 +339,7 @@ async function resumeFinishedFormalWorkflowRun(sessionId: string, run: any, jobI
       scheduler: s.cluster.scheduler,
       moduleAvailable: s.cluster.moduleAvailable,
       installers: s.cluster.installers,
+      clusterJobConfig: s.cluster.jobConfig,
       skillsDir: APP_SKILLS_DIR,
       lsfSkillDir: LSF_SKILLS_DIR,
       donauSkillDir: DONAU_SKILLS_DIR,
@@ -490,19 +516,15 @@ formalContinuationTimer.unref?.();
  *  对话按计算目标物理分存：带 sessionId 的集群对话写到该集群的远程库，否则写本地库。 */
 const appendJobResumeConversation = async (
   conversationId: string,
-  messages: Array<{ role: string; content: string }>,
+  messages: Array<{ role: string; content: string; thoughtSteps?: Array<{ step: number; content: string }> }>,
   sessionId?: string,
 ): Promise<boolean> => {
   try {
     let store: AnyConversationStore = localConversationStore;
-    if (sessionId && sessionId !== 'local-workbench' && hasSession(sessionId)) {
+    if (sessionId && sessionId !== 'local-workbench') {
       const s = getSession(sessionId);
-      if (s) {
-        store = new ClusterConversationStore(
-          new SftpFileService(s.cluster.getSftp(), s.home, s.cluster.exec.bind(s.cluster)),
-          s.home,
-        );
-      }
+      if (!s) return false;
+      store = clusterArchives(s);
     }
     const record = await store.get(conversationId);
     if (!record) return false;
@@ -524,7 +546,7 @@ async function readJobResumeConversation(conversationId: string, sessionId: stri
   const s = getSession(sessionId);
   if (!s) return null;
   try {
-    const store = new ClusterConversationStore(new SftpFileService(s.cluster.getSftp(), s.home, s.cluster.exec.bind(s.cluster)), s.home);
+    const store = clusterArchives(s);
     const record = await store.get(conversationId);
     return record ? { messages: record.messages as AIMessage[], summary: record.summary } : null;
   } catch (err) {
@@ -640,6 +662,7 @@ const runLegacyJobResume = (evt: { sessionId: string; jobId: string; status: str
         scheduler: s.cluster.scheduler,
         moduleAvailable: s.cluster.moduleAvailable,
         installers: s.cluster.installers,
+        jobConfig: s.cluster.jobConfig,
       } : undefined;
     },
     loadProfile: loadServerAiProfile,
@@ -677,6 +700,10 @@ const runLegacyJobResume = (evt: { sessionId: string; jobId: string; status: str
         console.warn('[job-bind] legacy 续跑作业绑定登记失败: %s', err instanceof Error ? err.message : String(err));
       }
     },
+    isConversationBusy: ({ conversationId, conversationKey }) => {
+      const ctxPart = conversationKey.includes(':') ? conversationKey.slice(conversationKey.indexOf(':') + 1) : undefined;
+      return Boolean(findActiveRunByConversation(conversationId, ctxPart));
+    },
     jobSubmissionGuard,
   });
 
@@ -687,6 +714,7 @@ const runDshJobResume = (evt: { sessionId: string; jobId: string; status: string
       dataRoot: DATA_ROOT,
       pluginSourceDir: appPath('vendor', 'dsh-plugin'),
       skillDirs: [APP_SKILLS_DIR, USER_SKILLS_DIR, LSF_SKILLS_DIR, DONAU_SKILLS_DIR, path.join(APP_SKILLS_DIR, 'bio'), path.join(APP_SKILLS_DIR, 'hpc'), path.join(APP_SKILLS_DIR, 'scientific-agent-skills')],
+      traceBaseUrl: `http://127.0.0.1:${PORT}`,
       getBinding,
       markResumed,
       exec: (sid, cmd, timeout) => {
@@ -978,7 +1006,7 @@ app.use(workerAuthentication);
 // Desktop mode protects every application API; /healthz and static assets stay public.
 app.use('/api', requireDesktopToken);
 app.use(webAccess.middleware);
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true }));
 // Private working files are just a cache. A successful mutation ACK requires a remote commit.
 app.use((req, res, next) => {
@@ -1027,7 +1055,7 @@ function requireDesktopToken(req: Request, res: Response, next: () => void): voi
     return;
   }
   const token = req.get('X-TRACE-Desktop-Token');
-  if (token !== DESKTOP_TOKEN) {
+  if (token !== DESKTOP_TOKEN && !isLocalBridgeRequest(req, bridgeCredentials)) {
     res.status(403).json({ error: 'Forbidden: invalid desktop token' });
     return;
   }
@@ -1040,6 +1068,7 @@ async function handleLogin(
   req: Request,
   res: Response,
   credentials: ClusterCredentials,
+  incomingJobConfig?: unknown,
 ): Promise<void> {
   const result = await createSession(credentials);
   if (result.success === false) {
@@ -1070,17 +1099,66 @@ async function handleLogin(
     initJobAgentBindings(DATA_ROOT);
     initFormalWorkflowContinuations(DATA_ROOT);
     rebindClusterJobs(result.sessionId, connKey);
-    // 登录后探测一次该账号所在集群的调度器并打标签（后续不再重复查询）；
-    // 探测失败按 none 处理，不阻塞登录。
+    // 按集群账号加载/保存任务配置；登录时明确指定的调度器优先于自动探测，
+    // 并在首次连接或缓存过期时自动探测该集群的真实队列/分区、账号与 CPU/GPU 画像。
+    const accountKey = schedulerTagKey({ username: credentials.username, host: credentials.host, port: credentials.port });
+    let jobConfig: ClusterJobConfig = createDefaultClusterJobConfig();
     try {
-      const tag = await resolveAccountScheduler(
-        { username: credentials.username, host: credentials.host, port: credentials.port },
-        (cmd, timeout) => s.cluster.exec(cmd, timeout),
-      );
-      s.cluster.scheduler = tag.kind;
-      s.cluster.moduleAvailable = tag.hasModule;
-      s.cluster.installers = tag.installers;
+      if (incomingJobConfig && typeof incomingJobConfig === 'object') {
+        jobConfig = await saveClusterJobConfig(accountKey, incomingJobConfig);
+      } else {
+        jobConfig = (await loadClusterJobConfig(accountKey)) ?? createDefaultClusterJobConfig();
+      }
+    } catch { /* 任务配置读取失败不阻塞登录 */ }
+
+    try {
+      if (jobConfig.scheduler && jobConfig.scheduler !== 'auto') {
+        const explicitKind: SchedulerKind = jobConfig.scheduler;
+        const cachedTag = await loadSchedulerTag(accountKey);
+        let hasModule = cachedTag?.hasModule;
+        let installers = cachedTag?.installers;
+        if (hasModule === undefined) {
+          try {
+            const envProbe = parseSchedulerProbe(await s.cluster.exec(SCHEDULER_PROBE_COMMAND, 15_000));
+            hasModule = envProbe.hasModule;
+            installers = envProbe.installers;
+          } catch { /* 探测环境失败不阻塞显式调度器生效 */ }
+        }
+        await saveSchedulerTag(accountKey, { kind: explicitKind, hasModule, installers });
+        s.cluster.scheduler = explicitKind;
+        s.cluster.moduleAvailable = hasModule;
+        s.cluster.installers = installers;
+      } else {
+        const tag = await resolveAccountScheduler(
+          { username: credentials.username, host: credentials.host, port: credentials.port },
+          (cmd, timeout) => s.cluster.exec(cmd, timeout),
+        );
+        s.cluster.scheduler = tag.kind;
+        s.cluster.moduleAvailable = tag.hasModule;
+        s.cluster.installers = tag.installers;
+      }
     } catch { /* 探测失败不阻塞登录 */ }
+
+    try {
+      const effectiveSched = s.cluster.scheduler;
+      if (effectiveSched && effectiveSched !== 'unknown') {
+        const stale = !jobConfig.probed
+          || jobConfig.probed.scheduler !== effectiveSched
+          || !jobConfig.probed.probedAt
+          || (Date.now() - jobConfig.probed.probedAt > 6 * 3600_000);
+        if (stale) {
+          const probed = await probeClusterCapabilities(
+            (cmd, timeout) => s.cluster.exec(cmd, timeout),
+            effectiveSched,
+            { hasModule: s.cluster.moduleAvailable, installers: s.cluster.installers },
+          );
+          jobConfig = await patchClusterJobConfig(accountKey, { probed });
+        }
+      }
+      s.cluster.jobConfig = jobConfig;
+    } catch {
+      s.cluster.jobConfig = jobConfig;
+    }
     restoreFormalWorkflowMonitoring(result.sessionId, s);
     restoreJobAgentBindings(result.sessionId);
     jobWatcher.start(result.sessionId, {
@@ -1097,11 +1175,12 @@ async function handleLogin(
     home: result.home,
     scheduler: s?.cluster.scheduler,
     schedulerLabel: s?.cluster.scheduler ? SCHEDULER_LABELS[s.cluster.scheduler] : undefined,
+    jobConfig: s?.cluster.jobConfig,
   });
 }
 
 app.post('/api/login', async (req, res, next) => {
-  const { host, port, username, password, verificationCode, expectedFingerprint } = req.body || {};
+  const { host, port, username, password, verificationCode, expectedFingerprint, jobConfig } = req.body || {};
   if (!host || !port || !username || !password) {
     res.status(400).json({ success: false, error: '缺少登录信息' });
     return;
@@ -1117,11 +1196,11 @@ app.post('/api/login', async (req, res, next) => {
     password,
     verificationCode: verificationCode || '',
     expectedFingerprint,
-  }).catch(next);
+  }, jobConfig).catch(next);
 });
 
 app.post('/api/desktop/connect', requireDesktopToken, async (req, res, next) => {
-  const { host, port, username, password, verificationCode, expectedFingerprint } = req.body || {};
+  const { host, port, username, password, verificationCode, expectedFingerprint, jobConfig } = req.body || {};
   if (!host || !port || !username || !password) {
     res.status(400).json({ success: false, error: '缺少连接信息' });
     return;
@@ -1133,10 +1212,10 @@ app.post('/api/desktop/connect', requireDesktopToken, async (req, res, next) => 
     password,
     verificationCode: verificationCode || '',
     expectedFingerprint,
-  }).catch(next);
+  }, jobConfig).catch(next);
 });
 
-/** 手动重探调度器：集群后装了调度系统时用。清标签 → 重新探测 → 同步监控会话。 */
+/** 手动重探调度器：集群后装了调度系统时用。清标签 → 重新探测 → 同步监控会话与集群画像。 */
 app.post('/api/cluster/scheduler/redetect', async (req, res) => {
   const sessionId = resolveRequestSessionId({
     cookie: (req.session as any)?.sshSessionId,
@@ -1159,7 +1238,200 @@ app.post('/api/cluster/scheduler/redetect', async (req, res) => {
     s.cluster.moduleAvailable = tag.hasModule;
     s.cluster.installers = tag.installers;
     jobWatcher.setScheduler(sessionId, tag.kind);
-    res.json({ success: true, scheduler: tag.kind, schedulerLabel: SCHEDULER_LABELS[tag.kind] });
+    const probed = await probeClusterCapabilities(
+      (cmd, timeout) => s.cluster.exec(cmd, timeout),
+      tag.kind,
+      { hasModule: tag.hasModule, installers: tag.installers },
+    );
+    s.cluster.jobConfig = await patchClusterJobConfig(key, { scheduler: 'auto', probed });
+    res.json({
+      success: true,
+      scheduler: tag.kind,
+      schedulerLabel: SCHEDULER_LABELS[tag.kind],
+      jobConfig: s.cluster.jobConfig,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || String(err) });
+  }
+});
+
+/** 读取按集群账号持久化的任务优化配置：支持活跃会话直接读取，或登录前按 host/port/username 查询。 */
+app.get('/api/cluster/job-config', async (req, res) => {
+  try {
+    const qHost = typeof req.query.host === 'string' ? req.query.host.trim() : '';
+    const qUser = typeof req.query.username === 'string' ? req.query.username.trim() : '';
+    const qPort = typeof req.query.port === 'string' && req.query.port.trim() ? Number(req.query.port.trim()) : 22;
+
+    if (qHost && qUser) {
+      if (PUBLIC_WORKER && qHost !== process.env.TRACE_PUBLIC_SSH_HOST) {
+        res.status(403).json({ success: false, error: '当前环境禁止查询其他集群配置' });
+        return;
+      }
+      const key = schedulerTagKey({ username: qUser, host: qHost, port: Number.isFinite(qPort) ? qPort : 22 });
+      const saved = await loadClusterJobConfig(key);
+      res.json({
+        success: true,
+        exists: Boolean(saved),
+        config: saved ?? createDefaultClusterJobConfig(),
+      });
+      return;
+    }
+
+    const sessionId = resolveRequestSessionId({
+      cookie: (req.session as any)?.sshSessionId,
+      header: req.get('X-SSH-Session-Id'),
+      auth: undefined,
+    }, hasSession);
+    const s = sessionId ? getSession(sessionId) : undefined;
+    if (!s) {
+      res.json({ success: true, exists: false, config: createDefaultClusterJobConfig() });
+      return;
+    }
+    const key = schedulerTagKey({ username: s.info.username, host: s.info.host, port: s.info.port });
+    const saved = s.cluster.jobConfig ?? (await loadClusterJobConfig(key));
+    const config = saved ?? createDefaultClusterJobConfig();
+    s.cluster.jobConfig = config;
+    res.json({
+      success: true,
+      exists: Boolean(saved),
+      config,
+      scheduler: s.cluster.scheduler,
+      schedulerLabel: s.cluster.scheduler ? SCHEDULER_LABELS[s.cluster.scheduler] : undefined,
+      host: s.info.host,
+      port: s.info.port,
+      username: s.info.username,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || String(err) });
+  }
+});
+
+/** 保存按集群账号持久化的任务优化配置，并实时同步到活跃会话与作业监控器。 */
+app.put('/api/cluster/job-config', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const sessionId = resolveRequestSessionId({
+      cookie: (req.session as any)?.sshSessionId,
+      header: req.get('X-SSH-Session-Id'),
+      auth: undefined,
+    }, hasSession);
+    const s = sessionId ? getSession(sessionId) : undefined;
+
+    const host = typeof body.host === 'string' && body.host.trim() ? body.host.trim() : s?.info.host;
+    const username = typeof body.username === 'string' && body.username.trim() ? body.username.trim() : s?.info.username;
+    const port = body.port !== undefined && body.port !== '' ? Number(body.port) : (s?.info.port ?? 22);
+    if (!host || !username) {
+      res.status(400).json({ success: false, error: '缺少集群主机或用户名，且当前无活跃集群会话' });
+      return;
+    }
+    if (PUBLIC_WORKER && host !== process.env.TRACE_PUBLIC_SSH_HOST) {
+      res.status(403).json({ success: false, error: '当前环境禁止修改其他集群配置' });
+      return;
+    }
+
+    const key = schedulerTagKey({ username, host, port: Number.isFinite(port) ? port : 22 });
+    const saved = await saveClusterJobConfig(key, body.config ?? body);
+
+    let effectiveScheduler = s?.cluster.scheduler;
+    if (s && sessionId && schedulerTagKey({ username: s.info.username, host: s.info.host, port: s.info.port }) === key) {
+      s.cluster.jobConfig = saved;
+      if (saved.scheduler !== 'auto') {
+        s.cluster.scheduler = saved.scheduler;
+        effectiveScheduler = saved.scheduler;
+        await saveSchedulerTag(key, {
+          kind: saved.scheduler,
+          hasModule: s.cluster.moduleAvailable,
+          installers: s.cluster.installers,
+        });
+        jobWatcher.setScheduler(sessionId, saved.scheduler);
+      } else if (!s.cluster.scheduler || s.cluster.scheduler === 'unknown') {
+        try {
+          const tag = await resolveAccountScheduler(
+            { username: s.info.username, host: s.info.host, port: s.info.port },
+            (cmd, timeout) => s.cluster.exec(cmd, timeout),
+          );
+          s.cluster.scheduler = tag.kind;
+          s.cluster.moduleAvailable = tag.hasModule;
+          s.cluster.installers = tag.installers;
+          effectiveScheduler = tag.kind;
+          jobWatcher.setScheduler(sessionId, tag.kind);
+        } catch { /* ignore */ }
+      }
+    }
+
+    res.json({
+      success: true,
+      config: saved,
+      scheduler: effectiveScheduler,
+      schedulerLabel: effectiveScheduler ? SCHEDULER_LABELS[effectiveScheduler] : undefined,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || String(err) });
+  }
+});
+
+/** 实时探测当前连接集群的调度器、队列/分区、计费账号、CPU/GPU 与软件环境，写回集群画像。 */
+app.post('/api/cluster/job-config/probe', async (req, res) => {
+  const sessionId = resolveRequestSessionId({
+    cookie: (req.session as any)?.sshSessionId,
+    header: req.get('X-SSH-Session-Id'),
+    auth: undefined,
+  }, hasSession);
+  const s = sessionId ? getSession(sessionId) : undefined;
+  if (!s || !sessionId) {
+    res.status(401).json({ success: false, error: '需要活跃的集群会话' });
+    return;
+  }
+  try {
+    const key = schedulerTagKey({ username: s.info.username, host: s.info.host, port: s.info.port });
+    const current = s.cluster.jobConfig ?? (await loadClusterJobConfig(key)) ?? createDefaultClusterJobConfig();
+    const forceRedetect = req.body?.redetectScheduler === true || current.scheduler === 'auto';
+
+    let effectiveScheduler: SchedulerKind;
+    let hasModule = s.cluster.moduleAvailable;
+    let installers = s.cluster.installers;
+
+    if (forceRedetect) {
+      await clearSchedulerTag(key);
+      const tag = await resolveAccountScheduler(
+        { username: s.info.username, host: s.info.host, port: s.info.port },
+        (cmd, timeout) => s.cluster.exec(cmd, timeout),
+      );
+      effectiveScheduler = tag.kind;
+      hasModule = tag.hasModule;
+      installers = tag.installers;
+    } else {
+      effectiveScheduler = current.scheduler as Exclude<ClusterJobConfig['scheduler'], 'auto'>;
+      try {
+        const envProbe = parseSchedulerProbe(await s.cluster.exec(SCHEDULER_PROBE_COMMAND, 15_000));
+        hasModule = envProbe.hasModule;
+        installers = envProbe.installers;
+      } catch { /* 保留已有环境信息 */ }
+      await saveSchedulerTag(key, { kind: effectiveScheduler, hasModule, installers });
+    }
+
+    s.cluster.scheduler = effectiveScheduler;
+    s.cluster.moduleAvailable = hasModule;
+    s.cluster.installers = installers;
+    jobWatcher.setScheduler(sessionId, effectiveScheduler);
+
+    const probed = await probeClusterCapabilities(
+      (cmd, timeout) => s.cluster.exec(cmd, timeout),
+      effectiveScheduler,
+      { hasModule, installers },
+    );
+    const updated = await patchClusterJobConfig(key, {
+      ...(req.body?.redetectScheduler === true ? { scheduler: 'auto' } : {}),
+      probed,
+    });
+    s.cluster.jobConfig = updated;
+
+    res.json({
+      success: true,
+      config: updated,
+      scheduler: effectiveScheduler,
+      schedulerLabel: SCHEDULER_LABELS[effectiveScheduler],
+    });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || String(err) });
   }
@@ -1196,21 +1468,26 @@ async function reconnectKnownSession(
         active.cluster.close();
         throw new Error('SSH 已重新认证，但无法读取集群主目录。' + (error instanceof Error ? error.message : ''));
       }
-      // 调度器标签随会话恢复：命中磁盘缓存即可，不再发起 SSH 探测
+      // 调度器标签与集群任务配置随会话恢复：命中磁盘缓存即可，不再发起 SSH 探测
+      const reconnectKey = schedulerTagKey({
+        username: active.info.username,
+        host: active.info.host,
+        port: active.info.port,
+      });
       if (!active.cluster.scheduler) {
         try {
-          const { schedulerTagKey, loadSchedulerTag } = await import('./server/cluster/schedulerProfile');
-          const tag = await loadSchedulerTag(schedulerTagKey({
-            username: active.info.username,
-            host: active.info.host,
-            port: active.info.port,
-          }));
+          const tag = await loadSchedulerTag(reconnectKey);
           if (tag) {
             active.cluster.scheduler = tag.kind;
             active.cluster.moduleAvailable = tag.hasModule;
             active.cluster.installers = tag.installers;
           }
         } catch { /* 无标签时后续流程按全局配置兜底 */ }
+      }
+      if (!active.cluster.jobConfig) {
+        try {
+          active.cluster.jobConfig = (await loadClusterJobConfig(reconnectKey)) ?? undefined;
+        } catch { /* ignore */ }
       }
       restoreFormalWorkflowMonitoring(sessionId, active);
       restoreJobAgentBindings(sessionId);
@@ -1428,18 +1705,47 @@ registerNotificationRoutes(app, (sessionId) => {
     if (!s || !sessionId) return undefined;
     let sftp: { fastPut: (localPath: string, remotePath: string, cb: (err?: Error) => void) => void } | undefined;
     try { sftp = s.cluster.getSftp(); } catch { /* SFTP 未就绪时跳过资产自动部署 */ }
-    return { sessionId, exec: s.cluster.exec.bind(s.cluster), home: s.home, sftp, scheduler: s.cluster.scheduler };
+    return {
+      sessionId,
+      exec: s.cluster.exec.bind(s.cluster),
+      home: s.home,
+      sftp,
+      scheduler: s.cluster.scheduler,
+      clusterJobConfig: s.cluster.jobConfig,
+    };
   }, emitWorkflowRunChanged);
 }
 
 // ── 公共生信数据资源（webapis）：目录 / 调用 / 健康检测，仅 loopback ──
 
 registerWebApiRoutes(app);
+registerSearchFigureRoute(app);
 registerMcpRoutes(app);
+registerFigureStudioRoutes(app, {
+  resolveCluster: (req) => {
+    const bodySessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : undefined;
+    const querySessionId = typeof req.query?.sessionId === 'string' ? req.query.sessionId : undefined;
+    // Plot requests always identify their target. A different tab's cookie
+    // is never a substitute for a missing or disconnected selection.
+    const target = resolveAgentTarget(req.get('X-SSH-Session-Id') || bodySessionId || querySessionId, undefined, hasSession);
+    if (target.kind !== 'cluster') return null;
+    const { sessionId } = target;
+    const s = getSession(sessionId);
+    if (!s || !sessionId || s.cluster.state !== 'connected') return null;
+    return {
+      sessionId,
+      label: `${s.info.username}@${s.info.host}`,
+      home: s.home,
+      execDetailed: s.cluster.execDetailed.bind(s.cluster),
+      getSftp: async () => s.cluster.getSftp(),
+    };
+  },
+  getFallbackAiProfile: () => loadServerAiProfile() || null,
+});
 
 // ── dsh 引擎桥接路由（dsh 插件经此回调集群执行能力，token 守卫）─────────
 
-if (!IS_COMPETITION_EDITION) {
+if (bridgeCredentials) {
   registerBridgeRoutes(app, {
     getSession,
     getDshSessionBinding,
@@ -1591,9 +1897,29 @@ app.get('/api/skills/search', async (req, res) => {
   }
 });
 
-// ── Conversation routes（本地权威存档，可选同步到集群）──────────────
-// 对话不再依附 SSH 会话：无集群模式也能创建、读取和自动保存。连接集群后，
-// 首次空库会非破坏性导入旧的 ~/trace_conversations，用户也可主动同步副本。
+// ── Conversation routes（按计算目标独立存档）──────────────
+// 同一 SFTP 连接共用写队列和索引修复状态。重连后不再使用旧文件通道。
+const conversationStores = new WeakMap<object, ClusterConversationStore>();
+function clusterArchives(s: ActiveSession): ClusterConversationStore {
+  const sftp = s.cluster.getSftp();
+  let store = conversationStores.get(sftp);
+  if (!store) {
+    store = new ClusterConversationStore(new SftpFileService(sftp, s.home, s.cluster.exec.bind(s.cluster)), s.home);
+    conversationStores.set(sftp, store);
+  }
+  return store;
+}
+
+function conversationSaveError(res: Response, error: unknown) {
+  if (error instanceof ConversationStorageError) {
+    const { reason, stage, message } = error;
+    console.warn('[conversations] cluster save failed stage=%s reason=%s', stage, reason);
+    res.status(reason === 'disconnected' ? 409 : reason === 'size' ? 413 : 500)
+      .json({ success: false, error: message, stage, reason });
+    return;
+  }
+  res.status(500).json({ success: false, error: error instanceof Error ? error.message : '对话保存失败' });
+}
 
 interface ConversationRecord {
   id: string;
@@ -1618,10 +1944,7 @@ function clusterConversationStoreFor(req: Request): ClusterConversationStore | u
   }, id => sessions.has(id));
   const s = sessionId ? getSession(sessionId) : undefined;
   if (!s) return undefined;
-  return new ClusterConversationStore(
-    new SftpFileService(s.cluster.getSftp(), s.home, s.cluster.exec.bind(s.cluster)),
-    s.home,
-  );
+  return clusterArchives(s);
 }
 
 /** 对话读写的统一形状：本地库与集群远程库同构。 */
@@ -1645,14 +1968,19 @@ function conversationScopeKey(req: Request): string {
  */
 function conversationStoreFor(req: Request): AnyConversationStore | null {
   const scope = conversationScopeKey(req);
-  if (scope === 'local-workbench') return PUBLIC_WORKER ? null : localConversationStore;
-  const sessionId = hasSession(scope) ? scope : undefined;
-  const s = sessionId ? getSession(sessionId) : undefined;
+  return conversationStoreForTarget(scope === 'local-workbench' ? undefined : scope);
+}
+
+function conversationStoreForTarget(sessionId: string | undefined): AnyConversationStore | null {
+  if (!sessionId) return PUBLIC_WORKER ? null : localConversationStore;
+  const s = getSession(sessionId);
   if (!s) return null;
-  return new ClusterConversationStore(
-    new SftpFileService(s.cluster.getSftp(), s.home, s.cluster.exec.bind(s.cluster)),
-    s.home,
-  );
+  try {
+    return clusterArchives(s);
+  } catch (error) {
+    if ((error as Error)?.message === 'SFTP is not ready') return null;
+    throw error;
+  }
 }
 
 function enrichConversation(record: ConversationRecord): ConversationRecord {
@@ -1700,8 +2028,8 @@ app.post('/api/conversations', async (req, res) => {
     });
     await store.save(record);
     res.json({ success: true, conversation: { ...record, summary: record.summary || '', clusterInfo } });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || String(err) });
+  } catch (err) {
+    conversationSaveError(res, err);
   }
 });
 
@@ -1758,10 +2086,7 @@ app.get('/api/conversations/all', async (_req, res) => {
       jobs.push((async () => {
         let list: Awaited<ReturnType<ClusterConversationStore['list']>> | null = null;
         try {
-          const store = new ClusterConversationStore(
-            new SftpFileService(s.cluster.getSftp(), s.home, s.cluster.exec.bind(s.cluster)),
-            s.home,
-          );
+          const store = clusterArchives(s);
           list = await Promise.race([
             store.list(),
             new Promise<never>((_, reject) => setTimeout(() => reject(new Error('cluster conversation list timeout')), 20_000)),
@@ -1824,12 +2149,30 @@ app.put('/api/conversations/:id', async (req, res) => {
   }
   try {
     const existing = await store.get(String(req.params.id));
-    const { title, messages, contextKey } = req.body || {};
+    const { title, messages, contextKey, allowTruncate } = req.body || {};
     if (!existing && (!Array.isArray(messages) || messages.length === 0)) {
       res.status(404).json({ success: false, error: '对话不存在，恢复保存需要完整消息快照' });
       return;
     }
     const now = Date.now();
+    // 防止前端陈旧自动保存覆盖服务端后台续跑/detached 刚回写的助手消息：
+    // 若服务端已有更长的前缀一致消息链且客户端未显式请求截断，保留服务端最新消息链并回传给前端同步。
+    const mergedResult = Array.isArray(messages)
+      ? mergeConversationMessagesForSave(
+          (existing as ConversationRecord | undefined)?.messages,
+          messages,
+          { allowTruncate: Boolean(allowTruncate) },
+        )
+      : { messages: (existing as ConversationRecord | undefined)?.messages || [], mergedFromServer: false };
+    if (mergedResult.mergedFromServer) {
+      console.log(
+        '[conversations] preserved %d server-appended messages against stale PUT (%d -> %d) for id=%s',
+        mergedResult.messages.length - (Array.isArray(messages) ? messages.length : 0),
+        Array.isArray(messages) ? messages.length : 0,
+        mergedResult.messages.length,
+        String(req.params.id),
+      );
+    }
     // Auto-save is deliberately idempotent. A prior version could retain an
     // activeConversationId after the backing cluster file was moved, an index
     // was rebuilt, or the target reconnected; returning 404 then made every
@@ -1843,20 +2186,21 @@ app.put('/api/conversations/:id', async (req, res) => {
       // 旧记录没有 scopeKey：首次保存时按当前请求的计算目标补齐
       scopeKey: (existing as ConversationRecord | undefined)?.scopeKey || conversationScopeKey(req),
       title: title || (existing as ConversationRecord | undefined)?.title || '新对话',
-      messages: Array.isArray(messages) ? messages : ((existing as ConversationRecord | undefined)?.messages || []),
+      messages: mergedResult.messages,
       createdAt: (existing as ConversationRecord | undefined)?.createdAt || now,
       updatedAt: now,
     });
     await store.save(record);
     res.json({
       success: true,
+      mergedFromServer: mergedResult.mergedFromServer,
       conversation: {
         ...record,
         summary: record.summary || '',
       },
     });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || String(err) });
+  } catch (err) {
+    conversationSaveError(res, err);
   }
 });
 
@@ -1999,6 +2343,16 @@ registerGatewayRoutes(app, {
   },
 });
 
+// DSH 引擎版本、实时状态与 0.3.0 能力清单（供前端智能体引擎栏与配置抽屉展示）
+app.get('/api/dsh/info', (_req, res) => {
+  if (IS_COMPETITION_EDITION || PUBLIC_WORKER) {
+    res.json({ available: false, version: null, status: 'disabled', features: [] });
+    return;
+  }
+  const info = getSidecarRuntimeInfo();
+  res.json({ available: info.version !== 'unknown', ...info });
+});
+
 app.post('/api/ai/stream', async (req, res) => {
   if (PUBLIC_WORKER && !getSession(req.get('X-SSH-Session-Id'))) {
     res.status(401).json({ error: '请先连接自己的集群，公共网页没有本地执行模式' });
@@ -2009,31 +2363,48 @@ app.post('/api/ai/stream', async (req, res) => {
     res.status(400).json({ error: 'Missing API Key' });
     return;
   }
-  // 长对话自动压缩的执行器：复用本次请求的供应商配置，仅在实际触发压缩时调用。
+  if (!Array.isArray(req.body?.messages) || !req.body.messages.every((message: AIMessage) =>
+    message && typeof message.content === 'string' && ['system', 'user', 'assistant'].includes(message.role))
+    || !req.body.messages.some((message: AIMessage) => message.role === 'user' && message.content.trim())) {
+    res.status(400).json({ code: 'invalid_messages', error: '请提供有效的对话消息。' });
+    return;
+  }
+  const requestLocale: 'zh-CN' | 'en-US' = req.body?.locale === 'en-US' ? 'en-US' : 'zh-CN';
+  const target = resolveAgentTarget(req.get('X-SSH-Session-Id'), (req.session as any)?.sshSessionId, hasSession);
+  if (target.kind === 'expired') {
+    res.status(409).json({ code: 'cluster_session_expired', error: requestLocale === 'en-US'
+      ? 'The selected cluster is offline. Reconnect to it before retrying.'
+      : '所选集群连接已失效，请重新连接该集群后再试。' });
+    return;
+  }
+  const sessionId = target.kind === 'cluster' ? target.sessionId : undefined;
+  const turnId = clientTurnId(req.get('X-TRACE-Turn-Id'));
+  const inputHash = turnId ? turnInputHash(req.body, sessionId) : undefined;
+  if (turnId) {
+    const previous = findRunByTurn(turnId);
+    if (previous) {
+      if (previous.inputHash !== inputHash) {
+        res.status(409).json({ code: 'turn_conflict', error: '该请求标识已用于其他消息，请重新发送。' });
+        return;
+      }
+      replayTurn(previous, res);
+      return;
+    }
+    if (stoppedBeforeStart(turnId)) {
+      const close = openEventStream(res);
+      res.end('data: {"type":"done","content":"__CANCELLED__","authoritative":true}\n\n');
+      close();
+      return;
+    }
+  }
   const compactionSummarizer = createAiCompactionSummarizer(profile);
-
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no');
-  res.flushHeaders();
-
-  const heartbeat = setInterval(() => {
-    if (!res.writableEnded && !res.destroyed) res.write(': heartbeat\n\n');
-  }, 15_000);
-
-  const sessionId = resolveRequestSessionId({
-    cookie: (req.session as any)?.sshSessionId,
-    header: req.get('X-SSH-Session-Id'),
-    auth: undefined,
-  }, hasSession);
+  const stopHeartbeat = openEventStream(res);
   // 快速模式已移除：旧客户端无论传什么 mode/isFastMode，统一按 agent 处理（不 400）。
   const mode = 'agent';
   const s = getSession(sessionId);
   if (s && sessionId) refreshClusterSkillsInBackground(s.cluster.exec.bind(s.cluster), sessionId);
   const aiRequestId = createSessionId();
   const aiStartedAt = Date.now();
-  const requestLocale: 'zh-CN' | 'en-US' = req.body?.locale === 'en-US' ? 'en-US' : 'zh-CN';
   const requestAbort = new AbortController();
   let terminalEvent = 'none';
   // 登记在途运行：对话带 conversationId 或 conversationContextId 时，客户端切换对话/断连不再杀任务——
@@ -2046,7 +2417,7 @@ app.post('/api/ai/stream', async (req, res) => {
     ? findActiveRunByConversation(runConversationId, runContextId)
     : undefined;
   if (existingConversationRun) {
-    clearInterval(heartbeat);
+    stopHeartbeat();
     res.write(`data: ${JSON.stringify({
       type: 'error',
       code: 'already_running',
@@ -2057,12 +2428,27 @@ app.post('/api/ai/stream', async (req, res) => {
     return;
   }
   const activeRun = registerActiveRun({
+    turnId, inputHash,
     requestId: aiRequestId,
     conversationId: runConversationId,
     conversationContextId: runContextId,
     sessionId: sessionId ?? undefined,
     abort: requestAbort,
   });
+  // 若该对话正有后台作业自动续跑在执行，立即让出控制权，避免与用户新一轮追问并发冲突。
+  const streamConversationKey = buildDshConversationKey({
+    sshSessionId: sessionId || undefined,
+    conversationContextId: req.body?.conversationContextId,
+    conversationId: req.body?.conversationId,
+    requestId: aiRequestId,
+  });
+  const cancelledResumes = cancelLegacyJobResumes({
+    conversationId: runConversationId,
+    conversationKey: streamConversationKey,
+  });
+  if (cancelledResumes > 0) {
+    console.log('[AI:%s] yielded %d background legacy job resume(s) to foreground user turn', aiRequestId, cancelledResumes);
+  }
   const onResponseClose = () => {
     if (terminalEvent === 'none' && canDetachToBackground) {
       markRunDetached(activeRun);
@@ -2087,6 +2473,14 @@ app.post('/api/ai/stream', async (req, res) => {
     }
   };
   const send = (event: any) => {
+    if (terminalEvent !== 'none') return;
+    if (requestAbort.signal.aborted && event.type !== 'steer_unconsumed' && event.type !== 'done') return;
+    if (requestAbort.signal.aborted && event.type === 'done') event = { ...event, content: '__CANCELLED__' };
+    if (event.type === 'done' || event.type === 'error' || event.type === 'workflow_run_missing') {
+      drainSteers();
+      terminalEvent = event.type;
+      event = { ...event, requestId: aiRequestId };
+    }
     turnClock.observe(event);
     armRequestWatchdog();
     if (PUBLIC_WORKER && event?.type === 'done') { deferredPublicDone = event; return; }
@@ -2096,7 +2490,8 @@ app.post('/api/ai/stream', async (req, res) => {
   if (!PUBLIC_WORKER && profile.apiKey) {
     try {
       const existing = loadServerAiProfile();
-      if (!existing?.apiKey || existing.provider !== profile.provider || existing.model !== profile.model || existing.apiKey !== profile.apiKey) {
+      if (!existing?.apiKey || existing.provider !== profile.provider || existing.model !== profile.model
+          || existing.apiKey !== profile.apiKey || existing.baseUrl !== profile.baseUrl) {
         saveServerAiProfile(profile);
       }
     } catch { /* ignore */ }
@@ -2118,7 +2513,6 @@ app.post('/api/ai/stream', async (req, res) => {
   const requestHardLimitMs = 15 * 60_000;
   const maxRequestWallMs = 45 * 60_000;
   const onRequestTimeout = () => {
-    terminalEvent = 'watchdog';
     const diagnostics = turnClock.snapshot();
     const stages: Record<string, string> = { preparing: '准备上下文/引擎', requesting: '等待模型响应', waiting_tool: '等待工具返回', waiting_model: '等待模型接续', generating: '模型生成', waiting_user: '等待用户回答', waiting_approval: '等待用户审批', resuming: '恢复原任务', reconnecting: '恢复引擎连接' };
     const detail = requestLocale === 'en-US'
@@ -2134,7 +2528,6 @@ app.post('/api/ai/stream', async (req, res) => {
       requestId: aiRequestId,
     });
     requestAbort.abort();
-    if (!res.writableEnded && !res.destroyed) res.end();
   };
   requestWatchdog = createRequestWatchdog({ clock: turnClock, signal: requestAbort.signal,
     getTerminalEvent: () => terminalEvent, onTimeout: onRequestTimeout,
@@ -2153,99 +2546,89 @@ app.post('/api/ai/stream', async (req, res) => {
     return texts;
   };
 
-  try {
-      const rawMessages: AIMessage[] = messagesFromBody(req.body);
-      const languageInstruction: AIMessage = {
-        role: 'system',
-        content: requestLocale === 'en-US'
-          ? 'Use English for all user-facing text. Keep commands, paths, filenames, raw tool output, and scientific identifiers unchanged.'
-          : '面向用户的内容使用中文。命令、路径、目录名、文件名、工具原始输出和科学标识符必须逐字原样引用，禁止翻译或改写。',
-      };
-      const query = [...rawMessages].reverse().find((m) => m.role === 'user')?.content || '';
-      // 0.2.9 的 dsh 映射按 SSH 会话复用，表面上“记得更多”，但会让不同
-      // 对话串线。现在保持每个对话独立，同时从该对话的本地权威存档恢复
-      // 长期记忆；旧记录没有 structuredMemory 时在读取时无损补齐。
-      const requestedConversationId = typeof req.body?.conversationId === 'string'
-        ? req.body.conversationId
-        : undefined;
-      let fullConversationMessages: AIMessage[] = rawMessages;
-      let persistedConversationMemory = mergeConversationMemory({
-        messages: rawMessages,
-      } as ConversationWithMemory);
-      if (requestedConversationId) {
-        const persistedStore = conversationStoreFor(req) ?? (PUBLIC_WORKER ? null : localConversationStore);
-        const persisted = persistedStore ? await persistedStore.get(requestedConversationId).catch(() => null) : null;
-        if (persisted) {
-          const persistedMessages = messagesFromBody(persisted);
-          // Reconstruct complete history when the client sent a transport-window slice:
-          // align the first rawMessage inside persistedMessages so compaction sees a stable prefix
-          // while preserving any unsaved newest turns from rawMessages.
-          if (persistedMessages.length > 0 && rawMessages.length > 0) {
-            const head = rawMessages[0];
-            const anchorIndex = persistedMessages.findIndex(
-              m => m.role === head.role && (m.content === head.content || m.content.startsWith(head.content.slice(0, 120))),
-            );
-            if (anchorIndex > 0) {
-              fullConversationMessages = [...persistedMessages.slice(0, anchorIndex), ...rawMessages];
-            } else if (persistedMessages.length > rawMessages.length) {
-              const lastPersisted = persistedMessages[persistedMessages.length - 1];
-              const matchInRaw = rawMessages.findIndex(
-                m => m.role === lastPersisted.role && (m.content === lastPersisted.content || lastPersisted.content.startsWith(m.content.slice(0, 120))),
-              );
-              if (matchInRaw >= 0 && matchInRaw < rawMessages.length - 1) {
-                fullConversationMessages = [...persistedMessages, ...rawMessages.slice(matchInRaw + 1)];
-              }
+  const callbacks = turnCallbacks(aiRequestId, requestAbort.signal, send, requestLocale);
+  const requestConfirmationIds = new Set<string>();
+  const requestPlanReviewIds = new Set<string>();
+  const runTurn = async () => {
+    const workspaces = [...new Set([
+      ...(Array.isArray(req.body?.workspaces) ? req.body.workspaces : []),
+      req.body?.workspace,
+    ].map(normalizeWorkspace).filter((value): value is string => Boolean(value)))].slice(0, 20);
+    const rawMessages: AIMessage[] = messagesFromBody(req.body);
+    const languageInstruction: AIMessage = {
+      role: 'system',
+      content: requestLocale === 'en-US'
+        ? 'Use English for all user-facing text. Keep commands, paths, filenames, raw tool output, and scientific identifiers unchanged.'
+        : '面向用户的内容使用中文。命令、路径、目录名、文件名、工具原始输出和科学标识符必须逐字原样引用，禁止翻译或改写。',
+    };
+    const query = [...rawMessages].reverse().find((m) => m.role === 'user')?.content || '';
+    // 0.2.9 的 dsh 映射按 SSH 会话复用，表面上“记得更多”，但会让不同
+    // 对话串线。现在保持每个对话独立，同时从该对话的本地权威存档恢复
+    // 长期记忆；旧记录没有 structuredMemory 时在读取时无损补齐。
+    const requestedConversationId = typeof req.body?.conversationId === 'string'
+      ? req.body.conversationId
+      : undefined;
+    let fullConversationMessages: AIMessage[] = rawMessages;
+    let savedMessages: AIMessage[] = [];
+    let persistedConversationMemory = mergeConversationMemory({
+      messages: rawMessages,
+    } as ConversationWithMemory);
+    if (requestedConversationId) {
+      const persistedStore = conversationStoreForTarget(sessionId);
+      const persisted = persistedStore ? await persistedStore.get(requestedConversationId).catch(() => null) : null;
+      if (persisted) {
+        savedMessages = messagesFromBody(persisted);
+        fullConversationMessages = restoreConversationWindow(savedMessages, rawMessages);
+        persistedConversationMemory = mergeConversationMemory({
+          ...persisted,
+          messages: fullConversationMessages,
+        } as ConversationWithMemory);
+      }
+    }
+    requestAbort.signal.throwIfAborted();
+    const effectiveConversationSummary = persistedConversationMemory.memory
+      || (typeof req.body?.summary === 'string' ? req.body.summary : undefined);
+    // 正式流程上下文有独立的结构化请求字段，不再依赖最近聊天窗口里是否还留着
+    // 最初那条 marker。旧客户端仍可从消息 marker 向后兼容恢复。
+    let workflowRunContext = normalizeWorkflowExecutionContext(req.body?.workflowRunContext)
+      || findLatestWorkflowExecutionContext(rawMessages);
+    // 用户直接把 RUN 目录路径贴进普通对话询问（无 marker、无绑定字段）时，从路径恢复绑定：
+    // 读 run.json 拿 workflowId/runId，本轮按流程会话处理（只读问答或执行器），
+    // 避免落入通用 Agent 的 set_plan 门槛、重复造计划、把旧提交回执当新作业。
+    if (!workflowRunContext && s) {
+      const pathHit = extractRunDirFromText(
+        `${query}\n${rawMessages.slice(-3).map(m => m.content).join('\n')}`,
+      );
+      if (pathHit) {
+        try {
+          const raw = await s.cluster.exec(`cat '${pathHit.replace(/'/g, `'\\''`)}'/run.json`, 15_000);
+          const parsed = JSON.parse(raw);
+          if (parsed?.workflowId && parsed?.runId) {
+            workflowRunContext = normalizeWorkflowExecutionContext({
+              workflowId: String(parsed.workflowId),
+              runId: String(parsed.runId),
+              runDir: pathHit,
+              policy: 'isolated-run-v1',
+            });
+            if (workflowRunContext) {
+              console.log('[AI:%s] recovered workflow run binding from pasted path: %s', aiRequestId, pathHit);
             }
           }
-          persistedConversationMemory = mergeConversationMemory({
-            ...persisted,
-            messages: fullConversationMessages,
-          } as ConversationWithMemory);
+        } catch { /* 读不到 run.json 就不绑定，走通用 Agent */ }
+      }
+    }
+    let workflowStartIndex = -1;
+    if (workflowRunContext) {
+      for (let index = rawMessages.length - 1; index >= 0; index -= 1) {
+        if (parseWorkflowExecutionContext(rawMessages[index].content)?.runDir === workflowRunContext.runDir) {
+          workflowStartIndex = index;
+          break;
         }
       }
-      const effectiveConversationSummary = persistedConversationMemory.memory
-        || (typeof req.body?.summary === 'string' ? req.body.summary : undefined);
-      // 正式流程上下文有独立的结构化请求字段，不再依赖最近聊天窗口里是否还留着
-      // 最初那条 marker。旧客户端仍可从消息 marker 向后兼容恢复。
-      let workflowRunContext = normalizeWorkflowExecutionContext(req.body?.workflowRunContext)
-        || findLatestWorkflowExecutionContext(rawMessages);
-      // 用户直接把 RUN 目录路径贴进普通对话询问（无 marker、无绑定字段）时，从路径恢复绑定：
-      // 读 run.json 拿 workflowId/runId，本轮按流程会话处理（只读问答或执行器），
-      // 避免落入通用 Agent 的 set_plan 门槛、重复造计划、把旧提交回执当新作业。
-      if (!workflowRunContext && s) {
-        const pathHit = extractRunDirFromText(
-          `${query}\n${rawMessages.slice(-3).map(m => m.content).join('\n')}`,
-        );
-        if (pathHit) {
-          try {
-            const raw = await s.cluster.exec(`cat '${pathHit.replace(/'/g, `'\\''`)}'/run.json`, 15_000);
-            const parsed = JSON.parse(raw);
-            if (parsed?.workflowId && parsed?.runId) {
-              workflowRunContext = normalizeWorkflowExecutionContext({
-                workflowId: String(parsed.workflowId),
-                runId: String(parsed.runId),
-                runDir: pathHit,
-                policy: 'isolated-run-v1',
-              });
-              if (workflowRunContext) {
-                console.log('[AI:%s] recovered workflow run binding from pasted path: %s', aiRequestId, pathHit);
-              }
-            }
-          } catch { /* 读不到 run.json 就不绑定，走通用 Agent */ }
-        }
-      }
-      let workflowStartIndex = -1;
-      if (workflowRunContext) {
-        for (let index = rawMessages.length - 1; index >= 0; index -= 1) {
-          if (parseWorkflowExecutionContext(rawMessages[index].content)?.runDir === workflowRunContext.runDir) {
-            workflowStartIndex = index;
-            break;
-          }
-        }
-      }
-      const contextMessages = workflowStartIndex >= 0
-        ? rawMessages.slice(workflowStartIndex).slice(-16)
-        : fullConversationMessages;
+    }
+    const contextMessages = workflowStartIndex >= 0
+      ? rawMessages.slice(workflowStartIndex).slice(-16)
+      : fullConversationMessages;
     console.log(
       '[AI:%s] input messages=%d chars=%d',
       aiRequestId,
@@ -2261,74 +2644,79 @@ app.post('/api/ai/stream', async (req, res) => {
     const previousAssistant = rawMessages.slice(0, -1).filter(m => m.role === 'assistant').at(-1);
     const answeringQuestion = /^(?:【需要你确认】|\[Decision needed\])/.test(previousAssistant?.content.trim() || '');
     const largeTask = requestsLargeTask(query) || (answeringQuestion && requestsLargeTask(rawMessages.filter(m => m.role === 'user').at(-2)?.content || ''));
-    const requestedEngine = IS_COMPETITION_EDITION || PUBLIC_WORKER
-      ? 'native'
-      : String(req.body?.agentConfig?.engine || 'auto');
-    const dshDecision = selectDshEngine({
-      needsStructuredPlan: largeTask || Boolean(req.body?.resumePlan?.brief && req.body.resumePlan.status !== 'cancelled'
-        && Array.isArray(req.body.resumePlan.steps) && req.body.resumePlan.steps.some((step: any) => !['done', 'skipped'].includes(step?.status))),
-      envEngine: IS_COMPETITION_EDITION || PUBLIC_WORKER ? 'legacy' : process.env.TRACE_AI_ENGINE,
+    const resumePlan = workflowRunContext ? undefined : resolveTurnPlan(req.body?.resumePlan, savedMessages, query);
+    const activePlanHints = nextPlanHints(resumePlan);
+    const requestedEngine = String(req.body?.agentConfig?.engine || 'auto');
+    const isDshSlash = requestedEngine === 'dsh' && isDshNativeSlashCommand(query);
+    const route = selectAgentEngine({
       mode,
+      requestedEngine,
+      envEngine: process.env.TRACE_AI_ENGINE,
+      nativeOnly: IS_COMPETITION_EDITION || PUBLIC_WORKER,
+      connected: Boolean(s),
       hasWorkflowRunContext: Boolean(workflowRunContext),
       provider: profile.provider,
-      requestedEngine,
+      needsStructuredPlan: isDshSlash ? false : largeTask,
+      resumePlan: isDshSlash ? undefined : resumePlan,
+      planReview: isDshSlash ? 'auto' : req.body?.agentConfig?.planReview,
+      planningPolicy: isDshSlash ? 'auto' : req.body?.agentConfig?.planningPolicy,
     });
-    const willRunDsh = dshDecision.engine === 'dsh' && Boolean(s);
-    const willRunLangGraph = !willRunDsh
-      && Boolean(s)
-      && requestedEngine === 'langgraph'
-      && !IS_COMPETITION_EDITION
-      && !PUBLIC_WORKER
-      && !workflowRunContext
-      && profile.provider !== 'kimi-oauth'
-      && profile.provider !== 'gemini';
-    if (!willRunDsh && !willRunLangGraph) {
-      let statusMsg = workflowRunContext
-        ? (requestLocale === 'en-US' ? 'Using TRACE Native Agent for formal workflow…' : '结构化流程使用 TRACE 原生智能体…')
-        : (requestLocale === 'en-US' ? 'Connecting to TRACE Native Agent…' : '正在接入 TRACE 原生智能体…');
-      if (requestedEngine === 'dsh') {
-        if (!s) {
-          statusMsg = requestLocale === 'en-US'
-            ? 'DSH requires an active SSH cluster session; switched to TRACE Native Agent for local mode.'
-            : 'DSH 引擎仅支持已连接集群模式，当前本地工作区自动使用 TRACE 原生智能体…';
-        } else if (profile.provider !== 'deepseek') {
-          statusMsg = requestLocale === 'en-US'
-            ? `DSH only supports DeepSeek (current: ${profile.provider}); switched to TRACE Native Agent.`
-            : `DSH 引擎仅支持 DeepSeek 服务商（当前为 ${profile.provider}），已切换至 TRACE 原生智能体…`;
-        } else if (dshDecision.reason === 'structured plan review') {
-          statusMsg = requestLocale === 'en-US'
-            ? 'Complex multi-stage plan routed to TRACE Native Agent.'
-            : '复杂多阶段规划任务已路由至 TRACE 原生智能体…';
-        }
-      } else if (requestedEngine === 'langgraph') {
-        if (!s) {
-          statusMsg = requestLocale === 'en-US'
-            ? 'LangGraph requires an active cluster session; using TRACE Native Agent in local mode.'
-            : 'LangGraph 引擎仅用于集群模式，当前本地模式使用 TRACE 原生智能体…';
-        } else if (profile.provider === 'kimi-oauth' || profile.provider === 'gemini') {
-          statusMsg = requestLocale === 'en-US'
-            ? `LangGraph does not support ${profile.provider}; using TRACE Native Agent.`
-            : `当前 AI 服务商（${profile.provider}）暂不支持 LangGraph，已使用 TRACE 原生智能体…`;
+    requestAbort.signal.throwIfAborted();
+    activeRun.engine = route.engine;
+    const sharedContext: Omit<AgentCtx, 'sid' | 'run'> = {
+      profile,
+      skillsDir: APP_SKILLS_DIR,
+      lsfSkillDir: LSF_SKILLS_DIR,
+      donauSkillDir: DONAU_SKILLS_DIR,
+      userSkillsDir: USER_SKILLS_DIR,
+      workspace: workspaces[0],
+      workspaces,
+      conversationId: runConversationId,
+      conversationKey: streamConversationKey,
+      runtimeConfig: req.body.agentConfig,
+      resumePlan,
+      largeTask,
+      locale: requestLocale,
+      steer: { take: () => steerQueue.take(aiRequestId) },
+      confirmCommand: async (command, details) => {
+        const id = `confirm-${createSessionId()}`;
+        requestConfirmationIds.add(id);
+        const decision = await pendingAiConfirmations.request({ id, command, risk: details?.risk,
+          title: details?.title, send, signal: requestAbort.signal, requestId: aiRequestId });
+        return decision.approved;
+      },
+      reviewPlan: plan => {
+        const id = createPlanReviewId();
+        requestPlanReviewIds.add(id);
+        return pendingPlanReviews.request({
+          id, goal: plan.goal, brief: plan.brief, createdAt: plan.createdAt,
+          steps: plan.steps.map(({ title, verification }) => ({ title, verification })),
+          send, signal: requestAbort.signal, requestId: aiRequestId,
+        });
+      },
+    };
+    if (route.engine === 'native') {
+      let message = requestLocale === 'en-US' ? 'Connecting to TRACE Native Agent…' : '正在接入 TRACE 原生智能体…';
+      if (workflowRunContext) {
+        message = requestLocale === 'en-US' ? 'Using TRACE Native Agent for the saved workflow…' : '结构化流程使用 TRACE 原生智能体…';
+      } else if (requestedEngine === 'dsh' || requestedEngine === 'langgraph') {
+        const name = requestedEngine === 'dsh' ? 'DSH' : 'LangGraph';
+        if (route.reason === 'structured plan review') {
+          message = requestLocale === 'en-US' ? 'TRACE Native Agent will handle plan review and recovery.' : '本轮由 TRACE 原生智能体处理计划审批和进度恢复。';
+        } else {
+          message = requestLocale === 'en-US'
+            ? `${name} is unavailable for this target or provider. Using TRACE Native Agent.`
+            : `当前执行环境或模型配置无法使用 ${name}，本轮使用 TRACE 原生智能体。`;
         }
       }
-      send({
-        type: 'status',
-        phase: 'preparing',
-        message: statusMsg,
-        requestId: aiRequestId,
-      });
+      send({ type: 'status', phase: 'preparing', message, requestId: aiRequestId });
     }
-    if (willRunDsh && s) {
-      activeRun.engine = 'dsh';
-      console.log('[AI:%s] engine=dsh reason=%s', aiRequestId, dshDecision.reason);
+    if (route.engine === 'dsh' && s) {
+      console.log('[AI:%s] engine=dsh reason=%s', aiRequestId, route.reason);
       send({ type: 'status', phase: 'preparing', message: requestLocale === 'en-US' ? 'Connecting to the DSH engine…' : '正在接入 dsh 引擎…', requestId: aiRequestId });
       const dshConfirmIds = new Set<string>();
       const dshQuestionIds = new Set<string>();
-      // 用户在前端选择的本地工作区（无效则忽略，dsh 会话回退 DATA_ROOT）
-      const workspace = normalizeWorkspace(req.body?.workspace);
-      if (req.body?.workspace && !workspace) {
-        console.warn('[AI:%s] workspace 无效已忽略: %s', aiRequestId, String(req.body.workspace).slice(0, 200));
-      }
+      const workspace = workspaces[0];
       try {
         let dshRoutingGuide = '';
         try {
@@ -2338,7 +2726,7 @@ app.post('/api/ai/stream', async (req, res) => {
           const dshSkillIndex = loadOrRefreshSkillIndex({
             skillsDir: APP_SKILLS_DIR,
             lsfSkillDir: LSF_SKILLS_DIR,
-            donauSkillDir: DONAU_SKILLS_DIR,
+                  donauSkillDir: DONAU_SKILLS_DIR,
             userSkillsDir: USER_SKILLS_DIR,
             indexPath: path.join(USER_SKILLS_DIR, '.skill-index.json'),
             clusterSkills: sessionId ? getCachedClusterSkills(sessionId) : undefined,
@@ -2354,11 +2742,35 @@ app.post('/api/ai/stream', async (req, res) => {
             locale: requestLocale,
           });
         } catch { /* 路由卡构建失败不阻塞 dsh 主流程 */ }
+        const dshSchedulerGuide = buildSchedulerPromptSection(s.cluster.scheduler, requestLocale, {
+          hasModule: s.cluster.moduleAvailable,
+          installers: s.cluster.installers,
+          jobConfig: s.cluster.jobConfig,
+        }).trim();
+        const combinedDshGuide = [dshRoutingGuide, dshSchedulerGuide].filter(Boolean).join('\n\n');
+        requestAbort.signal.throwIfAborted();
+        const rawEffort = req.body?.agentConfig?.dshReasoningEffort;
+        const dshReasoningEffort = (rawEffort === 'off' || rawEffort === 'low' || rawEffort === 'high' || rawEffort === 'max')
+          ? rawEffort : undefined;
+        const dshTodoReminder = req.body?.agentConfig?.dshTodoReminder === true;
+        const allowedImageMimes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+        const rawDshImages = Array.isArray(req.body?.dshImages) ? req.body.dshImages.slice(0, 4) : [];
+        const dshImages = rawDshImages
+          .filter((img: any) =>
+            img && img.type === 'image'
+            && typeof img.data === 'string' && img.data.length > 0 && img.data.length <= 10 * 1024 * 1024
+            && typeof img.mimeType === 'string' && allowedImageMimes.has(img.mimeType),
+          )
+          .map((img: any) => ({
+            type: 'image' as const,
+            data: img.data as string,
+            mimeType: img.mimeType as 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif',
+            ...(typeof img.name === 'string' && img.name.trim() ? { name: img.name.trim().slice(0, 120) } : {}),
+          }));
+        const clientTimeZone = typeof req.body?.timeZone === 'string' && req.body.timeZone.trim()
+          ? req.body.timeZone.trim() : undefined;
         const outcome = await runDshAgent({
-          send: (evt: any) => {
-            if (evt?.type === 'done' || evt?.type === 'error') terminalEvent = evt.type;
-            send(evt);
-          },
+          send,
           requestAbort: requestAbort.signal,
           requestId: aiRequestId,
           profile: {
@@ -2368,7 +2780,7 @@ app.post('/api/ai/stream', async (req, res) => {
             baseUrl: profile.baseUrl,
           },
           userText: query,
-          routingGuide: dshRoutingGuide || undefined,
+          routingGuide: combinedDshGuide || undefined,
           summary: effectiveConversationSummary,
           recentMessages: rawMessages.slice(-12),
           locale: requestLocale,
@@ -2380,13 +2792,12 @@ app.post('/api/ai/stream', async (req, res) => {
           // dsh persists its own history. Scope that mapping to one TRACE
           // conversation instead of the whole SSH session, otherwise separate
           // sidebar chats silently share context.
-          conversationKey: buildDshConversationKey({
-            sshSessionId: sessionId || undefined,
-            conversationContextId: req.body?.conversationContextId,
-            conversationId: req.body?.conversationId,
-            requestId: aiRequestId,
-          }),
+          conversationKey: streamConversationKey,
           confirmationPolicy: req.body?.agentConfig?.confirmationPolicy,
+          reasoningEffort: dshReasoningEffort,
+          todoReminder: dshTodoReminder,
+          images: dshImages.length > 0 ? dshImages : undefined,
+          timeZone: clientTimeZone,
           dataRoot: dataPath(''),
           pluginSourceDir: appPath('vendor', 'dsh-plugin'),
           skillDirs: [APP_SKILLS_DIR, USER_SKILLS_DIR, LSF_SKILLS_DIR, DONAU_SKILLS_DIR, path.join(APP_SKILLS_DIR, 'bio'), path.join(APP_SKILLS_DIR, 'hpc'), path.join(APP_SKILLS_DIR, 'scientific-agent-skills')],
@@ -2440,9 +2851,9 @@ app.post('/api/ai/stream', async (req, res) => {
       }
     }
 
-    if (handledByDsh) {
-      // dsh 引擎已处理本轮请求（done/error 事件已发出）
-    } else if (s) {
+    if (handledByDsh) return;
+    requestAbort.signal.throwIfAborted();
+    if (s) {
       // Agent mode uses tools via runAgent.
       // showInTerminal（前端"AI 控制"开关）：开启时把 AI 执行的命令及输出回显到集群终端
       const showInTerminal = !!req.body.showInTerminal;
@@ -2458,7 +2869,7 @@ app.post('/api/ai/stream', async (req, res) => {
           agentSkillIndex = loadOrRefreshSkillIndex({
             skillsDir: APP_SKILLS_DIR,
             lsfSkillDir: LSF_SKILLS_DIR,
-      donauSkillDir: DONAU_SKILLS_DIR,
+            donauSkillDir: DONAU_SKILLS_DIR,
             userSkillsDir: USER_SKILLS_DIR,
             indexPath: path.join(USER_SKILLS_DIR, '.skill-index.json'),
             clusterSkills,
@@ -2501,6 +2912,7 @@ app.post('/api/ai/stream', async (req, res) => {
             summary: effectiveConversationSummary,
             structuredMemory: persistedConversationMemory.structuredMemory,
             skillIndex: agentSkillIndex,
+            activePlanHints,
             conversationId: requestedConversationId,
             compactSummarize: requestedConversationId ? compactionSummarizer : undefined,
             onCompacted: info => send({ type: 'compacted', count: info.count, summaryChars: info.summaryChars, requestId: aiRequestId }),
@@ -2527,32 +2939,19 @@ app.post('/api/ai/stream', async (req, res) => {
         requestId: aiRequestId,
       });
 
-      const requestConfirmationIds = new Set<string>();
-      const requestPlanReviewIds = new Set<string>();
       // legacy 路径的作业绑定会话标识：与 dsh 路径同款（buildDshConversationKey），
       // 作业终态唤醒时凭它锁定原对话并回写续跑内容。
-      const agentConversationId = typeof req.body?.conversationId === 'string' ? req.body.conversationId : undefined;
-      const agentConversationKey = buildDshConversationKey({
-        sshSessionId: sessionId || undefined,
-        conversationContextId: req.body?.conversationContextId,
-        conversationId: req.body?.conversationId,
-        requestId: aiRequestId,
-      });
+      const agentConversationId = runConversationId;
+      const agentConversationKey = streamConversationKey;
       const rawConfirmationPolicy = req.body?.agentConfig?.confirmationPolicy;
       const agentConfirmationPolicy = rawConfirmationPolicy === 'never' || rawConfirmationPolicy === 'state_changes' || rawConfirmationPolicy === 'every_command'
         ? rawConfirmationPolicy
         : undefined;
-      // 集群会话同样接受前端配置的本地工作区：cluster_fs 的 push/pull 本地端
-      // 与本地模式同规（normalizeWorkspace 校验存在且为目录），不传则互传动作如实报错。
-      const requestedAgentWorkspaces = Array.isArray(req.body?.workspaces) ? req.body.workspaces : [];
-      const agentWorkspaces = [...new Set([
-        ...requestedAgentWorkspaces.map((value: unknown) => normalizeWorkspace(value)).filter((value): value is string => Boolean(value)),
-        normalizeWorkspace(req.body?.workspace),
-      ].filter((value): value is string => Boolean(value)))].slice(0, 20);
       const ctx: AgentCtx = {
+        ...sharedContext,
         sid: sessionId,
-        profile,
         run: async (_sid, cmd, timeout) => {
+          requestAbort.signal.throwIfAborted();
           if (showInTerminal && s.socket) {
             s.socket.emit('data', `\r\n\x1b[36m[AI] $ ${cmd}\x1b[0m\r\n`);
           }
@@ -2563,6 +2962,7 @@ app.post('/api/ai/stream', async (req, res) => {
           return output;
         },
         runDetailed: async (_sid, cmd, timeout) => {
+          requestAbort.signal.throwIfAborted();
           if (showInTerminal && s.socket) {
             s.socket.emit('data', `\r\n\x1b[36m[AI] $ ${cmd}\x1b[0m\r\n`);
           }
@@ -2573,46 +2973,17 @@ app.post('/api/ai/stream', async (req, res) => {
           }
           return detailed;
         },
-        getSftp: () => s.cluster.getSftp(),
-        confirmCommand: async (command, details) => {
-          const id = `confirm-${createSessionId()}`;
-          requestConfirmationIds.add(id);
-          const decision = await pendingAiConfirmations.request({ id, command, risk: details?.risk,
-            title: details?.title, send, signal: requestAbort.signal, requestId: aiRequestId });
-          return decision.approved;
+        getSftp: () => {
+          requestAbort.signal.throwIfAborted();
+          return s.cluster.getSftp();
         },
-        // 计划审批：set_plan 后挂起本轮，等用户批准/编辑/取消（事件与恢复走同一条 SSE）。
-        reviewPlan: (plan) => {
-          const id = createPlanReviewId();
-          requestPlanReviewIds.add(id);
-          return pendingPlanReviews.request({
-            id,
-            goal: plan.goal, brief: plan.brief, createdAt: plan.createdAt,
-            steps: plan.steps.map(step => ({ title: step.title, verification: step.verification })),
-            send,
-            signal: requestAbort.signal,
-            requestId: aiRequestId,
-          });
-        },
-        // 中途插话：模型循环在每个模型步开始前从这里取走用户插话。
-        steer: { take: () => steerQueue.take(aiRequestId) },
         home: s.home,
-        skillsDir: APP_SKILLS_DIR,
-        lsfSkillDir: LSF_SKILLS_DIR,
-      donauSkillDir: DONAU_SKILLS_DIR,
-        userSkillsDir: USER_SKILLS_DIR,
-        workspace: agentWorkspaces[0],
-        workspaces: agentWorkspaces,
-        runtimeConfig: req.body.agentConfig,
-        resumePlan: req.body.resumePlan,
-        largeTask,
         workflowRun: workflowRunContext,
         scheduler: s.cluster.scheduler,
         moduleAvailable: s.cluster.moduleAvailable,
         installers: s.cluster.installers,
+        clusterJobConfig: s.cluster.jobConfig,
         workflowTurnMode,
-        conversationId: agentConversationId,
-        conversationKey: agentConversationKey,
         jobSubmissionGuard,
         onJobsSubmitted: jobIds => {
           trackFormalWorkflowJobs(
@@ -2637,7 +3008,7 @@ app.post('/api/ai/stream', async (req, res) => {
               connectionKey: `${s.info.username}@${s.info.host}:${s.info.port}`,
               conversationKey: agentConversationKey,
               conversationId: agentConversationId,
-              workspace: agentWorkspaces[0],
+              workspace: workspaces[0],
               confirmationPolicy: agentConfirmationPolicy,
               profile: { provider: profile.provider, model: profile.model, baseUrl: profile.baseUrl },
               locale: requestLocale,
@@ -2650,79 +3021,27 @@ app.post('/api/ai/stream', async (req, res) => {
         locale: requestLocale,
       };
 
-      try {
-        let providerResponded = false;
-        // LangGraph.js 引擎：仅非公网/非竞赛版普通对话的集群路径启用（正式流程/本地模式仍走原生引擎）。
-        const useLangGraph = willRunLangGraph;
-        if (useLangGraph) {
-          console.log('[AI:%s] engine=langgraph', aiRequestId);
-          send({ type: 'status', phase: 'preparing', message: requestLocale === 'en-US' ? 'Connecting to the LangGraph engine…' : '正在接入 LangGraph 引擎…', requestId: aiRequestId });
-        }
-        activeRun.engine = useLangGraph ? 'langgraph' : 'native';
-        const agentRunnerFn = useLangGraph ? runLangGraphAgent : runAgent;
-        await agentRunnerFn(ctx, {
-          onText: (text) => send({ type: 'content', content: text }),
-          onReason: (text) => send({ type: 'reasoning', content: text }),
-          onToolCall: (name, args) => send({ type: 'tool_call', name, args }),
-          onToolResult: (name, result) => send({ type: 'tool_result', name, result }),
-          onStep: (step) => send({ type: 'step', step }),
-          onAsk: (question, options, questions) => send({ type: 'ask', question, options, questions }),
-          onPlan: (plan) => send({ type: 'plan', plan }),
-          onPlanUpdate: (plan, stepId) => send({ type: 'plan_update', plan, stepId }),
-          onSteer: (texts) => send({ type: 'steer_applied', texts, requestId: aiRequestId }),
-          onWorkflowRunChanged: (run) => emitWorkflowRunChanged(sessionId, run),
-          onWorkflowRunMissing: (wf) => {
-            terminalEvent = 'error';
-            console.warn('[AI:%s] workflow run missing on cluster, detach: %s', aiRequestId, wf.runDir);
-            send({
-              type: 'workflow_run_missing',
-              workflowId: wf.workflowId,
-              runId: wf.runId,
-              runDir: wf.runDir,
-              requestId: aiRequestId,
-            });
-          },
-          onActivity: (type) => {
-            if (providerResponded || type === 'start' || type === 'start-step') return;
-            providerResponded = true;
-            console.log('[AI:%s] first provider activity type=%s elapsed=%dms', aiRequestId, type, Date.now() - aiStartedAt);
-            send({ type: 'status', phase: 'working', message: 'AI 已响应，正在规划和执行…', requestId: aiRequestId });
-          },
-          onDone: (text) => {
-            drainSteers();
-            terminalEvent = 'done';
-            send({ type: 'done', content: text, requestId: aiRequestId, authoritative: true });
-          },
-          onErr: (error) => {
-            drainSteers();
-            terminalEvent = 'error';
-            console.error('[AI:%s] agent error after %dms: %s', aiRequestId, Date.now() - aiStartedAt, error);
-            send({ type: 'error', error, requestId: aiRequestId });
-          },
-          sig: () => requestAbort.signal,
-        }, agentMessages);
-      } finally {
-        for (const id of requestConfirmationIds) {
-          pendingAiConfirmations.cancel(id);
-        }
-        for (const id of requestPlanReviewIds) {
-          pendingPlanReviews.cancel(id);
-        }
+      const useLangGraph = route.engine === 'langgraph';
+      if (useLangGraph) {
+        send({ type: 'status', phase: 'preparing', message: requestLocale === 'en-US' ? 'Connecting to the LangGraph engine…' : '正在接入 LangGraph 引擎…', requestId: aiRequestId });
       }
+      requestAbort.signal.throwIfAborted();
+      const agentRunnerFn = useLangGraph ? runLangGraphAgent : runAgent;
+      await agentRunnerFn(ctx, {
+        ...callbacks,
+        onWorkflowRunChanged: (run) => emitWorkflowRunChanged(sessionId, run),
+        onWorkflowRunMissing: (wf) => {
+          console.warn('[AI:%s] workflow run missing on cluster, detach: %s', aiRequestId, wf.runDir);
+          send({
+            type: 'workflow_run_missing',
+            workflowId: wf.workflowId,
+            runId: wf.runId,
+            runDir: wf.runDir,
+            requestId: aiRequestId,
+          });
+        },
+      }, agentMessages);
     } else {
-      activeRun.engine = 'native';
-      // 未连接集群（无 SSH 会话）：本地模式。Agent 走本地工作区工具组
-      // （list_local_files / read_local_file / write_local_file / run_local_command），
-      // 读写由服务端强制限制在用户指定的本地工作区内；不注入集群快照。
-      const requestedLocalWorkspaces = Array.isArray(req.body?.workspaces) ? req.body.workspaces : [];
-      const localWorkspaces = [...new Set([
-        ...requestedLocalWorkspaces.map((value: unknown) => normalizeWorkspace(value)).filter((value): value is string => Boolean(value)),
-        normalizeWorkspace(req.body?.workspace),
-      ].filter((value): value is string => Boolean(value)))].slice(0, 20);
-      const localWorkspace = localWorkspaces[0];
-      if (req.body?.workspace && !localWorkspace) {
-        console.warn('[AI:%s] workspace 无效已忽略: %s', aiRequestId, String(req.body.workspace).slice(0, 200));
-      }
       const smartMessages = await buildSmartContext({
         messages: [languageInstruction, ...fullConversationMessages],
         mode,
@@ -2730,6 +3049,7 @@ app.post('/api/ai/stream', async (req, res) => {
         model: profile.model,
         locale: requestLocale,
         selectedOutput: req.body.selectedOutput,
+        activePlanHints,
         summary: effectiveConversationSummary,
         structuredMemory: persistedConversationMemory.structuredMemory,
         conversationId: requestedConversationId,
@@ -2738,126 +3058,68 @@ app.post('/api/ai/stream', async (req, res) => {
       });
       send({ type: 'status', phase: 'requesting', message: `正在请求 ${profile.model}…`, requestId: aiRequestId });
 
-      const localConfirmationIds = new Set<string>();
-      const localPlanReviewIds = new Set<string>();
-      const localCtx: AgentCtx = {
-        sid: sessionId || 'local-workspace',
-        profile,
-        // 本地模式下集群工具不会挂载，run 不应被调用；兜底抛错防误用。
-        run: async () => { throw new Error('当前为本地模式，集群命令不可用'); },
-        confirmCommand: async (command, details) => {
-          const id = `confirm-${createSessionId()}`;
-          localConfirmationIds.add(id);
-          const decision = await pendingAiConfirmations.request({ id, command, risk: details?.risk,
-            title: details?.title, send, signal: requestAbort.signal, requestId: aiRequestId });
-          return decision.approved;
-        },
-        // 与集群路径一致：本地模式的 set_plan 同样先经用户审批再执行。
-        reviewPlan: (plan) => {
-          const id = createPlanReviewId();
-          localPlanReviewIds.add(id);
-          return pendingPlanReviews.request({
-            id,
-            goal: plan.goal, brief: plan.brief, createdAt: plan.createdAt,
-            steps: plan.steps.map(step => ({ title: step.title, verification: step.verification })),
-            send,
-            signal: requestAbort.signal,
-            requestId: aiRequestId,
-          });
-        },
-        steer: { take: () => steerQueue.take(aiRequestId) },
-        skillsDir: APP_SKILLS_DIR,
-        lsfSkillDir: LSF_SKILLS_DIR,
-      donauSkillDir: DONAU_SKILLS_DIR,
-        userSkillsDir: USER_SKILLS_DIR,
-        runtimeConfig: req.body.agentConfig,
-        resumePlan: req.body.resumePlan,
-        largeTask,
+      requestAbort.signal.throwIfAborted();
+      await runAgent({
+        ...sharedContext,
+        sid: 'local-workspace',
         localOnly: true,
-        workspace: localWorkspace,
-        workspaces: localWorkspaces,
-        locale: requestLocale,
-      };
-
-      try {
-        let providerResponded = false;
-        await runAgent(localCtx, {
-          onText: (text) => send({ type: 'content', content: text }),
-          onReason: (text) => send({ type: 'reasoning', content: text }),
-          onToolCall: (name, args) => send({ type: 'tool_call', name, args }),
-          onToolResult: (name, result) => send({ type: 'tool_result', name, result }),
-          onStep: (step) => send({ type: 'step', step }),
-          onAsk: (question, options, questions) => send({ type: 'ask', question, options, questions }),
-          onPlan: (plan) => send({ type: 'plan', plan }),
-          onPlanUpdate: (plan, stepId) => send({ type: 'plan_update', plan, stepId }),
-          onSteer: (texts) => send({ type: 'steer_applied', texts, requestId: aiRequestId }),
-          onActivity: (type) => {
-            if (providerResponded || type === 'start' || type === 'start-step') return;
-            providerResponded = true;
-            console.log('[AI:%s] first provider activity type=%s elapsed=%dms', aiRequestId, type, Date.now() - aiStartedAt);
-            send({ type: 'status', phase: 'working', message: 'AI 已响应，正在规划和执行…', requestId: aiRequestId });
-          },
-          onDone: (text) => {
-            drainSteers();
-            terminalEvent = 'done';
-            send({ type: 'done', content: text, requestId: aiRequestId, authoritative: true });
-          },
-          onErr: (error) => {
-            drainSteers();
-            terminalEvent = 'error';
-            console.error('[AI:%s] local agent error after %dms: %s', aiRequestId, Date.now() - aiStartedAt, error);
-            send({ type: 'error', error, requestId: aiRequestId });
-          },
-          sig: () => requestAbort.signal,
-        }, smartMessages);
-      } finally {
-        for (const id of localConfirmationIds) {
-          pendingAiConfirmations.cancel(id);
-        }
-        for (const id of localPlanReviewIds) {
-          pendingPlanReviews.cancel(id);
-        }
-      }
+        run: async () => { throw new Error('当前为本地模式，集群命令不可用'); },
+      }, callbacks, smartMessages);
     }
+  };
+
+  try {
+    await executeUntilStopped(requestAbort.signal, runTurn);
+    if (requestAbort.signal.aborted) callbacks.onDone('__CANCELLED__');
+    else if (terminalEvent === 'none') callbacks.onErr(requestLocale === 'en-US'
+      ? 'The agent closed without returning a result.' : '智能体未返回结束记录，请先核对任务进度。');
   } catch (err: any) {
-    terminalEvent = 'error';
-    console.error('[AI:%s] route error after %dms: %s', aiRequestId, Date.now() - aiStartedAt, err?.message || String(err));
-    drainSteers();
-    send({ type: 'error', error: err.message || String(err) });
+    if (requestAbort.signal.aborted) callbacks.onDone('__CANCELLED__');
+    else callbacks.onErr(err?.message || String(err));
   } finally {
+    for (const id of requestConfirmationIds) pendingAiConfirmations.cancel(id);
+    for (const id of requestPlanReviewIds) pendingPlanReviews.cancel(id);
     requestWatchdog?.stop();
     if (publicState) {
       try { await publicState.flush(); if (terminalEvent === 'done' && deferredPublicDone) deliver(deferredPublicDone); }
       catch { terminalEvent = 'error'; deliver({ type: 'error', error: '任务执行已结束，但集群设置/恢复信息保存失败；请检查集群连接，不能视为已完整保存', requestId: aiRequestId }); }
     }
-    clearInterval(heartbeat);
+    stopHeartbeat();
     res.off('close', onResponseClose);
     if (!res.writableEnded && !res.destroyed) res.end();
     // 后台（detached）运行的收尾：务必先落盘保存最终答复，再调用 finishActiveRun 关闭 attach 监听
     // 并广播 ai:resumed，避免切回该对话的前端在落盘完成前读到旧消息。
+    const cancelled = activeRun.events.at(-1)?.content === '__CANCELLED__';
     const terminalKind = terminalEvent === 'done' ? 'done' as const : 'error' as const;
-    let finalPersistedContent = activeRun.text.trim();
+    let finalPersistedContent = cancelled ? '__CANCELLED__' : activeRun.text.trim();
     if (activeRun.detached && runConversationId) {
       const text = activeRun.text.trim();
       const failure = [...activeRun.events].reverse().find(event => event.type === 'error');
       const failureText = String(failure?.error || (requestLocale === 'en-US' ? 'The background task was interrupted. Check existing jobs and outputs before resuming.' : '后台任务中断，请先检查现有作业与产物后再恢复。'));
-      const askQuestion = typeof activeRun.latestAsk?.question === 'string' ? activeRun.latestAsk.question.trim() : '';
-      const content = terminalKind === 'done'
-        ? (text || (askQuestion
-          ? (requestLocale === 'en-US' ? `[Decision needed]\n${askQuestion}` : `【需要你确认】\n${askQuestion}`)
-          : (requestLocale === 'en-US' ? '(The background turn ended without text.)' : '(后台任务已结束，未产生文本)')))
+      const ask = activeRun.latestAsk;
+      const question = ask && !ask.id && typeof ask.question === 'string' && ask.question.trim()
+        ? formatUserQuestionMessage(ask.question, ask.options, requestLocale === 'en-US', ask.optionDetails)
+        : '';
+      const content = cancelled
+        ? (requestLocale === 'en-US' ? 'This Agent turn was stopped.' : '已停止本轮智能体执行。')
+        : terminalKind === 'done'
+        ? ([text, question].filter(Boolean).join('\n\n')
+          || (requestLocale === 'en-US' ? '(The background turn ended without text.)' : '(后台任务已结束，未产生文本)'))
         : `${text ? `${text}\n\n` : ''}${failureText}`;
-      finalPersistedContent = content;
-      await appendJobResumeConversation(runConversationId, [
+      if (!cancelled) finalPersistedContent = content;
+      const persistedThoughts = activeRun.thoughtSteps
+        .map(item => ({ step: item.step, content: item.content.trim() }))
+        .filter(item => item.content.length > 0);
+      const persisted = await appendJobResumeConversation(runConversationId, [
         ...(activeRun.latestPlan ? [{ role: 'system', content: serializeAgentPlanCheckpoint(activeRun.latestPlan.plan) }] : []),
         ...unconsumedSteers.map(steerText => ({ role: 'user', content: steerText })),
-        { role: 'assistant', content },
+        { role: 'assistant', content, ...(persistedThoughts.length > 0 ? { thoughtSteps: persistedThoughts } : {}) },
       ], activeRun.sessionId).catch(err => {
         console.warn('[AI:%s] failed to persist detached run: %s', aiRequestId, err instanceof Error ? err.message : String(err));
       });
       finishActiveRun(activeRun, terminalKind, finalPersistedContent);
       const sid = activeRun.sessionId || 'local-workbench';
-      io.to(workflowRunRoom(sid)).emit('ai:resumed', {
+      if (persisted) emitClusterEvent(sid, 'ai:resumed', {
         type: 'ai:resumed',
         eventId: aiRequestId,
         conversationId: runConversationId,
@@ -2887,6 +3149,9 @@ app.get('/api/ai/active', (req, res) => {
   }
   const latest = findLatestRunByConversation(conversationId || undefined, conversationContextId || undefined);
   const running = Boolean(latest && !latest.terminal);
+  const terminalThoughts = latest?.terminal && latest.thoughtSteps.length > 0
+    ? latest.thoughtSteps.map(item => ({ step: item.step, content: item.content.trim() })).filter(item => item.content.length > 0)
+    : undefined;
   res.json({
     success: true,
     running,
@@ -2896,6 +3161,7 @@ app.get('/api/ai/active', (req, res) => {
     terminal: latest?.terminal ?? null,
     completedRecently: Boolean(latest && latest.terminal),
     terminalContent: latest?.terminal ? latest.terminalText : undefined,
+    terminalThoughtSteps: terminalThoughts && terminalThoughts.length > 0 ? terminalThoughts : undefined,
     textPreview: (latest?.terminalText || latest?.text || '').slice(-200),
   });
 });
@@ -2909,8 +3175,14 @@ app.get('/api/ai/active-runs', (_req, res) => {
 
 app.post('/api/ai/abort', (req, res) => {
   const requestId = String(req.body?.requestId || '');
-  const run = requestId ? getActiveRun(requestId) : undefined;
-  if (!run || run.terminal) {
+  const turnId = clientTurnId(req.body?.turnId);
+  const run = requestId ? getActiveRun(requestId) : turnId ? findRunByTurn(turnId) : undefined;
+  if (!requestId && turnId && !run) {
+    rememberEarlyStop(turnId);
+    res.json({ success: true });
+    return;
+  }
+  if (!run || run.terminal || run.ending) {
     res.status(404).json({ success: false, error: '运行已结束或不存在' });
     return;
   }
@@ -2926,36 +3198,7 @@ app.get('/api/ai/stream/attach', (req, res) => {
     res.status(404).json({ success: false, error: '运行已结束或不存在' });
     return;
   }
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no');
-  res.flushHeaders();
-  const writeEvent = (event: any) => {
-    if (!res.writableEnded && !res.destroyed) res.write(`data: ${JSON.stringify(event)}\n\n`);
-  };
-  for (const event of replayRunEvents(run)) writeEvent(event);
-  if (run.terminal) {
-    res.end();
-    return;
-  }
-  const detachListener = attachRunListener(run, writeEvent);
-  const heartbeat = setInterval(() => {
-    if (!res.writableEnded && !res.destroyed) res.write(': heartbeat\n\n');
-  }, 15_000);
-  const cleanup = () => {
-    detachListener();
-    clearInterval(heartbeat);
-  };
-  res.once('close', cleanup);
-  // 终态后事件推送完毕即收尾（下一轮事件循环里 terminal 已写入）
-  const closer = setInterval(() => {
-    if (run.terminal) {
-      clearInterval(closer);
-      cleanup();
-      if (!res.writableEnded && !res.destroyed) res.end();
-    }
-  }, 500);
+  replayTurn(run, res);
 });
 
 // The desktop service owns one Kimi login. Return its status without exposing credentials.
@@ -3054,12 +3297,16 @@ app.post('/api/ai/plan-review', (req, res) => {
 app.post('/api/ai/steer', (req, res) => {
   const requestId = String(req.body?.requestId || '');
   const text = String(req.body?.text || '').trim();
+  if (text.length > 2000) {
+    res.status(413).json({ success: false, error: '补充消息超过 2000 个字符，请分段发送。' });
+    return;
+  }
   if (!requestId || !text) {
     res.status(400).json({ success: false, error: 'invalid_steer_request' });
     return;
   }
   const run = getActiveRun(requestId);
-  if (!run || run.terminal) {
+  if (!run || run.terminal || run.ending || run.abort.signal.aborted) {
     res.status(404).json({ success: false, error: '运行已结束或不存在' });
     return;
   }
@@ -3473,10 +3720,7 @@ function launchQQBot(): boolean {
         // QQ 对话存档到当前集群的 ~/trace_conversations（与应用对话记录同库）
         const first = [...sessions.values()][0];
         if (!first) throw new Error('当前没有已连接的集群');
-        const store = new ClusterConversationStore(
-          new SftpFileService(first.cluster.getSftp(), first.home, first.cluster.exec.bind(first.cluster)),
-          first.home,
-        );
+        const store = clusterArchives(first);
         await store.save(enrichConversation(record as ConversationRecord));
       },
       skillsDir: APP_SKILLS_DIR,
@@ -3491,10 +3735,11 @@ function launchQQBot(): boolean {
   return true;
 }
 
-// 防御 undici 在远端异常关闭 TLS/HTTP 连接时于 Parser.finish 抛出非致命 AssertionError，
-// 避免单个外部生信 API 断连拖垮整个本地桌面后端服务。
+// 防御 undici / ssh2 在远端异常关闭 TLS/HTTP/SSH 连接时抛出非致命异步错误，
+// 避免单个外部生信 API 或集群断连拖垮整个本地桌面后端服务（导致所有保存永久 Failed to fetch）。
 process.on('uncaughtException', err => {
   const stack = err?.stack || '';
+  const msg = err?.message || '';
   const code = (err as NodeJS.ErrnoException)?.code || '';
   const isUndiciSocketFinishBug =
     code === 'ERR_ASSERTION'
@@ -3502,8 +3747,11 @@ process.on('uncaughtException', err => {
   const isTransientSocketErr =
     (code === 'ECONNRESET' || code === 'EPIPE' || code === 'ETIMEDOUT')
     && (stack.includes('TLSSocket') || stack.includes('Socket'));
-  if (isUndiciSocketFinishBug || isTransientSocketErr) {
-    console.warn(`[TRACE] Ignored non-fatal upstream HTTP socket error (${code}): ${err.message}`);
+  const isTransientSsh2DisconnectErr =
+    (stack.includes('ssh2') || (err as { level?: string })?.level === 'protocol')
+    && /Connection lost before handshake|Not connected|ECONNRESET|EPIPE|ETIMEDOUT|socket hang up/i.test(msg);
+  if (isUndiciSocketFinishBug || isTransientSocketErr || isTransientSsh2DisconnectErr) {
+    console.warn(`[TRACE] Ignored non-fatal upstream socket/SSH error (${code || 'protocol'}): ${msg}`);
     return;
   }
   console.error('[TRACE] Fatal uncaughtException:', err);
@@ -3512,7 +3760,7 @@ process.on('uncaughtException', err => {
 
 httpServer.listen(PORT, webAccessConfig.host, () => {
   console.log(`[TRACE] Server listening on http://${webAccessConfig.host}:${PORT}`);
-  if (!PUBLIC_WORKER) initBridgeState(PORT);
+  if (bridgeCredentials) initBridgeState(PORT);
   initJobAgentBindings(DATA_ROOT);
   if (!PUBLIC_WORKER) {
     ensureDemoConversationSeed().catch(err => console.error('[DemoSeed] 写入示例对话失败:', err?.message || err));

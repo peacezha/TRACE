@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { isPublicWeb } from '../services/publicWeb';
 import { MessageSquare, Trash2, Search, Loader2, RefreshCw, X, HardDriveUpload, HardDriveDownload, Check, AlertCircle } from 'lucide-react';
 import { getStoredLocale } from '../i18n';
+import { safeConfirm } from '../services/safeConfirm';
 
 interface ConvSummary {
   id: string;
@@ -136,7 +137,7 @@ export default function ConversationList({
   const handleDelete = async (id: string) => {
     try {
       const target = conversations.find(c => c.id === id);
-      if (!target || !window.confirm(`确定删除对话“${target.title}”吗？此操作不可撤销。`)) return;
+      if (!target || !safeConfirm(`确定删除对话“${target.title}”吗？此操作不可撤销。`)) return;
       setError(null);
       const targetSession = target?.originSessionId && target.originSessionId !== 'local-workbench' ? target.originSessionId : sessionId;
       const response = await fetch(`/api/conversations/${id}`, { method: 'DELETE', credentials: 'include' as RequestCredentials, headers: targetSession ? { 'X-SSH-Session-Id': targetSession } : sessionHeaders() });

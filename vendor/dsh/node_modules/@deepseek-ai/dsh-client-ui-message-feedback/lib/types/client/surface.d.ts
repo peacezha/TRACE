@@ -9,6 +9,12 @@ import type { Context as ClientContext } from '@deepseek-ai/cordis';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import { MessageFeedbackController } from './controller.ts';
 import { FeedbackDialogController } from './dialog.ts';
+declare module '@deepseek-ai/dsh-api-session-controller/client' {
+    interface SessionReferenceSourceMap {
+        /** Per-message feedback calls issued under a retained Session reference. */
+        messageFeedback: unknown;
+    }
+}
 /** The per-session pair behind every entry of one Session. */
 export declare class FeedbackSurface {
     private readonly ctx;

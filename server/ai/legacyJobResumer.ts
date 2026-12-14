@@ -34,6 +34,7 @@ export interface LegacyResumeDeps {
     scheduler?: SchedulerType;
     moduleAvailable?: boolean;
     installers?: string[];
+    jobConfig?: import('../../shared/clusterJobConfig').ClusterJobConfig;
   } | undefined;
   /** 服务端共享 AI 配置（加密存储）；无 apiKey 时跳过唤醒。 */
   loadProfile: () => AIProfile | undefined;
@@ -51,6 +52,8 @@ export interface LegacyResumeDeps {
   onJobsSubmitted?: (binding: JobAgentBinding, jobIds: string[]) => void;
   /** 与前台 Agent、正式流程和 dsh 桥共享的持久提交幂等层。 */
   jobSubmissionGuard?: JobSubmissionGuard;
+  /** 若该对话当前已有前台交互式 Agent 正在执行，后台自动续跑应主动避让，避免双 Agent 并发抢目录/计划。 */
+  isConversationBusy?: (info: { conversationId?: string; conversationKey: string }) => boolean;
   /** 测试覆盖用；缺省走 agentRunner 的真实 runAgent */
   runAgent?: typeof defaultRunAgent;
 }
@@ -61,6 +64,32 @@ const OUTPUT_EXCERPT_MAX = 3 * 1024;
 
 // 同一对话的并发唤醒互斥（避免作业批量结束时重复投递 prompt）。
 const wakeQueue = new JobWakeQueue();
+
+interface ActiveResumeEntry {
+  abort: AbortController;
+  conversationId?: string;
+  conversationKey: string;
+  supersededByUser: boolean;
+}
+
+const activeResumes = new Set<ActiveResumeEntry>();
+
+/**
+ * 当用户在同一对话发起新的前台追问时，主动中止正在后台跑的 legacy 作业自动续跑，
+ * 防止前后两个 Agent 并发操作同一集群目录和计划状态。
+ */
+export function cancelLegacyJobResumes(target: { conversationId?: string; conversationKey?: string }): number {
+  let cancelled = 0;
+  for (const entry of [...activeResumes]) {
+    const matchId = Boolean(target.conversationId && entry.conversationId && entry.conversationId === target.conversationId);
+    const matchKey = Boolean(target.conversationKey && entry.conversationKey === target.conversationKey);
+    if (!matchId && !matchKey) continue;
+    entry.supersededByUser = true;
+    try { entry.abort.abort(); } catch { /* ignore */ }
+    cancelled += 1;
+  }
+  return cancelled;
+}
 
 function buildWakeText(binding: JobAgentBinding, jobId: string, status: string, tail: string): string {
   const excerpt = tail.trim() ? tail.slice(0, OUTPUT_EXCERPT_MAX) : '';
@@ -100,6 +129,10 @@ export async function maybeResumeLegacyAgent(evt: LegacyResumeJobEvent, deps: Le
 }
 
 async function runResume(evt: LegacyResumeJobEvent, binding: JobAgentBinding, deps: LegacyResumeDeps): Promise<void> {
+  if (deps.isConversationBusy?.({ conversationId: binding.conversationId, conversationKey: binding.conversationKey })) {
+    console.log('[legacy-resume] 对话 %s 当前已有前台 Agent 运行中，跳过作业 %s 自动唤醒以避免并发冲突', binding.conversationId || binding.conversationKey, evt.jobId);
+    return;
+  }
   const session = deps.getSession(evt.sessionId);
   if (!session) {
     console.warn('[legacy-resume] 集群会话 %s 不在线，跳过作业 %s 唤醒', evt.sessionId, evt.jobId);
@@ -143,6 +176,13 @@ async function runResume(evt: LegacyResumeJobEvent, binding: JobAgentBinding, de
   }
 
   const abort = new AbortController();
+  const activeEntry: ActiveResumeEntry = {
+    abort,
+    conversationId: binding.conversationId,
+    conversationKey: binding.conversationKey,
+    supersededByUser: false,
+  };
+  activeResumes.add(activeEntry);
   const timer = setTimeout(() => abort.abort(), RESUME_TIMEOUT_MS);
   timer.unref?.();
   try {
@@ -153,6 +193,9 @@ async function runResume(evt: LegacyResumeJobEvent, binding: JobAgentBinding, de
     let publicSummary = '';
     let runError = '';
     let latestPlan: unknown;
+    const thoughtStepsMap = new Map<number, string>();
+    let currentReasonStep = 0;
+    let reasonBoundary = false;
     // 续跑轮新提交的作业 id,用于空文本时合成真实交代
     const submittedJobIds: string[] = [];
     const history = binding.conversationId && deps.loadConversation
@@ -175,6 +218,7 @@ async function runResume(evt: LegacyResumeJobEvent, binding: JobAgentBinding, de
       scheduler: session.scheduler,
       moduleAvailable: session.moduleAvailable,
       installers: session.installers,
+      clusterJobConfig: session.jobConfig,
       workspace: binding.workspace,
       workspaces: binding.workspace ? [binding.workspace] : undefined,
       skillsDir: deps.skillsDir,
@@ -196,10 +240,21 @@ async function runResume(evt: LegacyResumeJobEvent, binding: JobAgentBinding, de
     };
     const callbacks: AgentCB = {
       onText: text => { publicSummary += text; },
-      onReason: () => {},
-      onToolCall: name => console.log('[legacy-resume:%s] tool=%s', evt.jobId, name),
+      onReason: (text, step) => {
+        if (!text) return;
+        const targetStep = typeof step === 'number' && step > 0
+          ? Math.floor(step)
+          : (currentReasonStep === 0 || reasonBoundary ? currentReasonStep + 1 : currentReasonStep);
+        currentReasonStep = targetStep;
+        reasonBoundary = false;
+        thoughtStepsMap.set(targetStep, (thoughtStepsMap.get(targetStep) || '') + text);
+      },
+      onToolCall: name => {
+        reasonBoundary = true;
+        console.log('[legacy-resume:%s] tool=%s', evt.jobId, name);
+      },
       onToolResult: () => {},
-      onStep: () => {},
+      onStep: () => { reasonBoundary = true; },
       onAsk: (question, options, fields) => { askQuestion = question; askOptions = options || []; askFields = fields; },
       onPlan: plan => { latestPlan = plan; },
       onPlanUpdate: plan => { latestPlan = plan; },
@@ -216,6 +271,18 @@ async function runResume(evt: LegacyResumeJobEvent, binding: JobAgentBinding, de
       ...context,
       { role: 'user', content: buildWakeText(binding, evt.jobId, evt.status, tail) },
     ]);
+
+    if (activeEntry.supersededByUser) {
+      console.log('[legacy-resume:%s] 用户已发起新追问，后台自动续跑已主动让出控制权', evt.jobId);
+      deps.onResumeStateChange?.({
+        sessionId: evt.sessionId,
+        jobId: evt.jobId,
+        conversationId: binding.conversationId,
+        state: 'resumed',
+        detail: '用户已介入接管对话，后台自动续跑已让出控制权',
+      });
+      return;
+    }
 
     const zh = binding.locale !== 'en-US';
     let assistantText: string;
@@ -255,11 +322,15 @@ async function runResume(evt: LegacyResumeJobEvent, binding: JobAgentBinding, de
     }
     const preview = assistantText.slice(0, 200);
 
+    const thoughtSteps = [...thoughtStepsMap.entries()]
+      .sort(([a], [b]) => a - b)
+      .map(([step, content]) => ({ step, content: content.trim() }))
+      .filter(item => item.content.length > 0);
     if (binding.conversationId && deps.appendConversation) {
       try {
         await deps.appendConversation(binding.conversationId, [
           { role: 'user', content: buildSysMessage(binding, evt.jobId, evt.status) },
-          { role: 'assistant', content: assistantText },
+          { role: 'assistant', content: assistantText, ...(thoughtSteps.length > 0 ? { thoughtSteps } : {}) } as AIMessage,
           ...(latestPlan ? [{ role: 'system' as const, content: serializeAgentPlanCheckpoint(latestPlan) }] : []),
         ], binding.sshSessionId);
       } catch (err) {
@@ -293,6 +364,7 @@ async function runResume(evt: LegacyResumeJobEvent, binding: JobAgentBinding, de
       detail: runError || preview,
     });
   } finally {
+    activeResumes.delete(activeEntry);
     clearTimeout(timer);
   }
 }

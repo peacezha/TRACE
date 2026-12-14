@@ -2,7 +2,14 @@ import fs from 'node:fs';
 import { load as yamlLoad, dump as yamlDump } from 'js-yaml';
 import { writeFileAtomic0600 } from './fileUtils';
 
-export const DEFAULT_DEEPSEEK_BASE_URL = 'https://api.deepseek.com';
+const OFFICIAL_ORIGIN = 'https://api.deepseek.com';
+// The bundled DSH adapter appends /v1/messages. The OpenAI-compatible
+// endpoint in shared/aiProviderConfig.ts belongs to the other engines.
+export const DEFAULT_DEEPSEEK_BASE_URL = OFFICIAL_ORIGIN + '/anthropic';
+const officialPaths = new Set([
+  '', '/v1', '/chat/completions', '/v1/chat/completions', '/messages', '/v1/messages',
+  '/anthropic', '/anthropic/v1', '/anthropic/v1/messages',
+]);
 
 /**
  * DSH accepts custom DeepSeek-compatible gateways, but the value must still be
@@ -25,10 +32,25 @@ export function normalizeDeepSeekBaseUrl(value: unknown): string {
   if (parsed.username || parsed.password) {
     throw new Error('DeepSeek API 地址不能包含账号、密码或 API Key');
   }
-  if (parsed.search || parsed.hash) {
+  if (raw.includes('?') || raw.includes('#')) {
     throw new Error('DeepSeek API 地址不能包含查询参数或片段');
   }
+  // Compare the full origin, not a hostname substring. A gateway may expose
+  // its own Messages root at /v1 or under a tenant-specific prefix.
+  if (parsed.origin === OFFICIAL_ORIGIN && officialPaths.has(parsed.pathname.replace(/\/+$/, ''))) {
+    return DEFAULT_DEEPSEEK_BASE_URL;
+  }
   return raw.replace(/\/+$/, '');
+}
+
+// The SDK inherits DEEPSEEK_API_KEY from the desktop process when the
+// launcher omits it. A custom endpoint needs its own matching credential.
+export function dshDeepSeekEnvironment(endpoint: string, apiKey?: string): Record<string, string> | undefined {
+  if (!apiKey?.trim()) {
+    if (endpoint !== DEFAULT_DEEPSEEK_BASE_URL) return undefined;
+    return { DEEPSEEK_BASE_URL: endpoint };
+  }
+  return { DEEPSEEK_BASE_URL: endpoint, DEEPSEEK_API_KEY: apiKey };
 }
 
 /** Remove credential-shaped values before an error reaches logs or the UI. */

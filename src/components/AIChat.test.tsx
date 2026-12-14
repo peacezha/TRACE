@@ -747,6 +747,113 @@ describe('AIChat 计划审批 / 插话 / 任务清单', () => {
     await waitFor(() => expect(screen.queryByTestId('agent-plan-panel')).toBeNull());
   });
 
+  const sendText = (value: string) => {
+    fireEvent.change(screen.getByLabelText('任务消息'), { target: { value } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+  };
+  const streamLine = (event: object) => 'data: ' + JSON.stringify(event) + '\n\n';
+
+  it('uses one turn ID for retry and early Stop and never sends Ctrl+C to the terminal', async () => {
+    const turnIds: string[] = [];
+    let stopBody;
+    const socket = { on: vi.fn(), off: vi.fn(), emit: vi.fn() };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === '/api/ai/stream') {
+        turnIds.push(new Headers(init?.headers).get('X-TRACE-Turn-Id') || '');
+        if (turnIds.length === 1) throw new TypeError('connection reset');
+        return new Response(new ReadableStream());
+      }
+      if (String(input) === '/api/ai/abort') stopBody = JSON.parse(String(init?.body));
+      return Response.json({ success: true, skills: [], workflows: [] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<LocaleProvider><AIChat isOpen executeCommand={vi.fn()} socket={socket as any} sessionId="qa-only"
+      activeConversationId="qa-only" messages={[]} onMessagesChange={vi.fn()} onSkillsChange={() => {}} /></LocaleProvider>);
+    sendText('生成图表');
+    await waitFor(() => expect(turnIds).toHaveLength(2), { timeout: 2000 });
+    expect(turnIds[0]).toMatch(/^[a-f0-9-]{36}$/);
+    expect(turnIds[1]).toBe(turnIds[0]);
+    sendText('保留此草稿');
+    expect(await screen.findByText(/正在连接任务/)).toBeVisible();
+    expect(screen.getByLabelText('任务消息')).toHaveValue('保留此草稿');
+    expect(stopBody).toBeUndefined();
+    fireEvent.click(screen.getByRole('button', { name: '停止' }));
+    await waitFor(() => expect(stopBody).toEqual({ turnId: turnIds[0] }));
+    expect(socket.emit).not.toHaveBeenCalledWith('data', '\x03');
+    expect(turnIds).toHaveLength(2);
+  });
+
+  it.each([409, 429, 503, 'offline'])('retains the draft and stream if steering fails (%s)', async status => {
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/ai/stream') return new Response(new ReadableStream({ start(stream) {
+        controller = stream;
+        stream.enqueue(new TextEncoder().encode(streamLine({ type: 'status', message: '正在处理数据', requestId: 'run-1' })));
+      } }));
+      if (String(input) === '/api/ai/steer') {
+        if (status === 'offline') throw new TypeError('offline');
+        return Response.json({ error: '插话暂时无法处理' }, { status });
+      }
+      return Response.json({ success: true, skills: [], workflows: [] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<Controlled />);
+    sendText('开始处理');
+    await screen.findAllByText(/正在处理数据/);
+    sendText('补充工作目录');
+    expect(await screen.findByText(status === 'offline' ? /暂时无法确认插话/ : /插话暂时无法处理/)).toBeVisible();
+    expect(screen.getByLabelText('任务消息')).toHaveValue('补充工作目录');
+    expect(fetchMock.mock.calls.filter(([url]) => url === '/api/ai/stream')).toHaveLength(1);
+    expect(fetchMock.mock.calls.some(([url]) => url === '/api/ai/abort')).toBe(false);
+    await act(async () => {
+      controller.enqueue(new TextEncoder().encode(streamLine({ type: 'done', content: '原任务已完成' })));
+      controller.close();
+    });
+    expect(await screen.findByText('原任务已完成')).toBeVisible();
+  });
+
+  it('recovers only the interrupted run and ignores a late initial activity probe', async () => {
+    let resolveProbe!: (response: Response) => void;
+    let connections = 0;
+    const initial = streamLine({ type: 'status', requestId: 'current-run' })
+      + streamLine({ type: 'content', content: '未完成的回复' });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/api/ai/active?')) return new Promise<Response>(resolve => { resolveProbe = resolve; });
+      if (url === '/api/ai/stream') return new Response(initial);
+      if (url.startsWith('/api/ai/stream/attach?')) {
+        if (++connections === 1) return new Response(null, { status: 503 });
+        return new Response(initial + streamLine({ type: 'done', content: '已恢复完整回复', authoritative: true }));
+      }
+      return Response.json({ success: true, skills: [], workflows: [] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<Controlled />);
+    sendText('查询进度');
+    const button = await screen.findByRole('button', { name: '重新连接' });
+    await act(async () => resolveProbe(Response.json({ success: true, running: true, requestId: 'earlier-run' })));
+    fireEvent.click(button);
+    expect(await screen.findByText('已恢复完整回复')).toBeVisible();
+    expect(screen.queryByText('未完成的回复')).toBeNull();
+    const requests = fetchMock.mock.calls.map(([url]) => String(url));
+    expect(requests.filter(url => url === '/api/ai/stream')).toHaveLength(1);
+    expect(requests.filter(url => url.startsWith('/api/ai/stream/attach?')))
+      .toEqual(Array(2).fill('/api/ai/stream/attach?requestId=current-run'));
+    expect(requests).not.toContain('/api/ai/abort');
+  });
+
+  it('shows the cluster reconnection error and ends the loading state for a rejected turn', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => String(input) === '/api/ai/stream'
+      ? Response.json({ code: 'cluster_session_expired', error: '计算资源已断开，请重新连接集群。' }, { status: 409 })
+      : Response.json({ success: true, skills: [], workflows: [] }));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<Controlled />);
+    sendText('使用集群查询进度');
+    expect(await screen.findByText('计算资源已断开，请重新连接集群。')).toBeVisible();
+    expect(screen.queryByRole('button', { name: '停止' })).toBeNull();
+    expect(fetchMock.mock.calls.filter(([url]) => url === '/api/ai/stream')).toHaveLength(1);
+  });
+
   it('steers the running agent instead of tearing down the stream, and clears the hint on steer_applied', async () => {
     let stream!: ReadableStreamDefaultController<Uint8Array>;
     const send = (event: any) => stream.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(event) + '\n\n'));
@@ -913,5 +1020,166 @@ describe('AIChat 切换对话后台保活与切回自动续流/同步', () => {
 
     render(<ReturnedChat />);
     expect(await screen.findByText('后台已完成的最终结论')).toBeVisible();
+  });
+
+  it('streams multi-step reasoning visibly during thinking and preserves distinct thoughtSteps on completion', async () => {
+    localStorage.setItem('trace_lab_ai_profile', JSON.stringify({
+      provider: 'deepseek',
+      model: 'deepseek-flash',
+      apiKey: 'sk-test-native',
+    }));
+
+    const encoder = new TextEncoder();
+    let emitChunk!: (evt: unknown) => void;
+    let closeStream!: () => void;
+    const sseBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        emitChunk = (evt: unknown) => {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(evt)}\n\n`));
+        };
+        closeStream = () => controller.close();
+      },
+    });
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/ai/stream') {
+        return new Response(sseBody, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      return Response.json({ success: true, skills: [], workflows: [], runs: [] });
+    }));
+
+    let latestMessages: any[] = [];
+    function StreamingHarness() {
+      const [msgs, setMsgs] = useState<any[]>([]);
+      latestMessages = msgs;
+      return (
+        <LocaleProvider>
+          <AIChat
+            isOpen
+            executeCommand={vi.fn()}
+            socket={null}
+            sessionId="local-workbench"
+            messages={msgs}
+            onMessagesChange={setMsgs}
+            onSkillsChange={() => {}}
+          />
+        </LocaleProvider>
+      );
+    }
+
+    render(<StreamingHarness />);
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: '核对作业状态' } });
+    fireEvent.submit(input.closest('form')!);
+
+    await waitFor(() => expect(emitChunk).toBeDefined());
+    emitChunk({ type: 'reasoning', step: 1, content: '第一步：检查 bjobs 输出' });
+    // Live thinking auto-expands before content arrives
+    expect(await screen.findByText('第一步：检查 bjobs 输出')).toBeVisible();
+
+    emitChunk({ type: 'tool_call', name: 'run_command', args: { command: 'bjobs -w' } });
+    emitChunk({ type: 'reasoning', step: 2, content: '第二步：确认队列已切换' });
+    expect(await screen.findByText('第二步：确认队列已切换')).toBeVisible();
+
+    emitChunk({ type: 'content', content: '## 核查结果\n\n已确认完成。' });
+    emitChunk({ type: 'done', content: '## 核查结果\n\n已确认完成。', authoritative: true });
+    closeStream();
+
+    await waitFor(() => {
+      const assistant = latestMessages.find(m => m.role === 'assistant');
+      expect(assistant?.content).toBe('## 核查结果\n\n已确认完成。');
+      expect(assistant?.thoughtSteps).toEqual([
+        { step: 1, content: '第一步：检查 bjobs 输出' },
+        { step: 2, content: '第二步：确认队列已切换' },
+      ]);
+    });
+  });
+
+  it('keeps streaming uninterrupted while hidden (isOpen=false) across task switches and reports onRunningChange', async () => {
+    localStorage.setItem('trace_lab_ai_profile', JSON.stringify({
+      provider: 'deepseek',
+      model: 'deepseek-flash',
+      apiKey: 'sk-test-keepalive',
+    }));
+
+    const encoder = new TextEncoder();
+    let emitChunk!: (evt: unknown) => void;
+    let closeStream!: () => void;
+    let aborted = false;
+    const sseBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        emitChunk = (evt: unknown) => {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(evt)}\n\n`));
+        };
+        closeStream = () => controller.close();
+      },
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/ai/stream') {
+        init?.signal?.addEventListener('abort', () => { aborted = true; });
+        return new Response(sseBody, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      return Response.json({ success: true, skills: [], workflows: [], runs: [] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const runningTransitions: boolean[] = [];
+    let latestMessages: any[] = [];
+    let setVisible!: (visible: boolean) => void;
+    function KeepAliveHarness() {
+      const [msgs, setMsgs] = useState<any[]>([]);
+      const [open, setOpen] = useState(true);
+      latestMessages = msgs;
+      setVisible = setOpen;
+      return (
+        <LocaleProvider>
+          <AIChat
+            isOpen={open}
+            executeCommand={vi.fn()}
+            socket={null}
+            sessionId="cluster-keepalive"
+            activeConversationId="conv-keepalive"
+            conversationContextId="ctx-keepalive"
+            messages={msgs}
+            onMessagesChange={setMsgs}
+            onSkillsChange={() => {}}
+            onRunningChange={running => runningTransitions.push(running)}
+          />
+        </LocaleProvider>
+      );
+    }
+
+    render(<KeepAliveHarness />);
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: '后台跑完质控分析' } });
+    fireEvent.submit(input.closest('form')!);
+
+    await waitFor(() => expect(runningTransitions).toContain(true));
+    await waitFor(() => expect(emitChunk).toBeDefined());
+
+    // 模拟切换到其他任务：原任务保活但隐藏（isOpen=false），绝不中止流
+    setVisible(false);
+    await waitFor(() => expect(screen.queryByRole('textbox')).toBeNull());
+    expect(aborted).toBe(false);
+
+    // 在隐藏期间继续收到工具调用和最终答复
+    emitChunk({ type: 'tool_call', name: 'run_command', args: { command: 'fastqc reads.fq.gz' } });
+    emitChunk({ type: 'content', content: '后台保活期间已跑完全部质控。' });
+    emitChunk({ type: 'done', content: '后台保活期间已跑完全部质控。', authoritative: true });
+    closeStream();
+
+    await waitFor(() => {
+      expect(latestMessages.some(m => m.role === 'assistant' && m.content === '后台保活期间已跑完全部质控。')).toBe(true);
+      expect(runningTransitions.at(-1)).toBe(false);
+    });
+    expect(aborted).toBe(false);
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/api/ai/abort'))).toBe(false);
+
+    // 切回任务后完整消息立即呈现
+    setVisible(true);
+    expect(await screen.findByText('后台保活期间已跑完全部质控。')).toBeVisible();
   });
 });

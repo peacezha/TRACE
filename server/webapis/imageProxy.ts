@@ -1,6 +1,6 @@
 // 受白名单保护的公共生信科学图像代理（仅本机 loopback 调用）：
 // 统一拉取来自 RCSB PDB、AlphaFold、STRING-db、KEGG、Reactome、PubChem、ChEMBL、QuickGO、
-// Ensembl、NCBI、Human Protein Atlas、askWheat 等权威站点的 PNG/JPEG/SVG 科学图像，
+// Ensembl、NCBI、Human Protein Atlas、Gramene 等权威站点的 PNG/JPEG/SVG 科学图像，
 // 避免前端因 CORS / Referer / CSP 拦截而无法显示外部生成的通路图、互作网络与 3D 结构渲染图。
 
 const ALLOWED_IMAGE_HOSTS = new Set([
@@ -11,6 +11,7 @@ const ALLOWED_IMAGE_HOSTS = new Set([
   'alphafold.ebi.ac.uk',
   'rest.ensembl.org',
   'www.ensembl.org',
+  'plants.ensembl.org',
   'rest.kegg.jp',
   'www.kegg.jp',
   'reactome.org',
@@ -23,7 +24,6 @@ const ALLOWED_IMAGE_HOSTS = new Set([
   'cdn.ncbi.nlm.nih.gov',
   'www.proteinatlas.org',
   'images.proteinatlas.org',
-  'askwheat.plantdatabases.org',
   'wheat.pw.usda.gov',
   'ensembl.gramene.org',
 ]);

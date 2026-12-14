@@ -1,0 +1,3 @@
+
+window.__ModuleLoader__.load({id:`@deepseek-ai/dsh-shared-texture`,factory:require=>{var module={exports:{}};var exports=module.exports;Object.defineProperty(exports,Symbol.toStringTag,{value:`Module`});function apply(ctx){const textures=globalThis.dshDesktop?.textures;if(textures!==void 0)ctx.provide(`sharedTexture`,textures)}exports.apply=apply;return module.exports}});
+//# sourceMappingURL=client.js.map

@@ -480,6 +480,7 @@ describe('ClusterSession', () => {
 
     session.close();
     await Promise.resolve();
+    await Promise.resolve();
     client.resolveExec();
 
     expect(rejected).toHaveBeenCalledWith(expect.objectContaining({
@@ -555,7 +556,8 @@ describe('ClusterSession', () => {
     expect(firstClient.shellStream.end).toHaveBeenCalledOnce();
     expect(firstClient.sftpWrapper.end).toHaveBeenCalledOnce();
     expect(firstClient.execStream.close).toHaveBeenCalledOnce();
-    expect(firstClient.listenerCount('error')).toBe(0);
+    expect(firstClient.listenerCount('error')).toBe(1);
+    expect(() => firstClient.emit('error', new Error('Connection lost before handshake'))).not.toThrow();
     expect(firstClient.listenerCount('close')).toBe(0);
     expect(disconnected).toHaveBeenCalledOnce();
 
@@ -589,7 +591,9 @@ describe('ClusterSession', () => {
 
     expect(client.listenerCount('ready')).toBe(0);
     expect(client.listenerCount('keyboard-interactive')).toBe(0);
-    expect(client.listenerCount('error')).toBe(0);
+    // Retains only a passive error absorber so late ssh2 teardown errors never crash Node
+    expect(client.listenerCount('error')).toBe(1);
+    expect(() => client.emit('error', new Error('Connection lost before handshake'))).not.toThrow();
     expect(client.listenerCount('close')).toBe(0);
   });
 
@@ -606,7 +610,8 @@ describe('ClusterSession', () => {
 
     expect(client.listenerCount('ready')).toBe(0);
     expect(client.listenerCount('keyboard-interactive')).toBe(0);
-    expect(client.listenerCount('error')).toBe(0);
+    expect(client.listenerCount('error')).toBe(1);
+    expect(() => client.emit('error', new Error('Connection lost before handshake'))).not.toThrow();
     expect(client.listenerCount('close')).toBe(0);
   });
 

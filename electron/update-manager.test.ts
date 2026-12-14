@@ -1,6 +1,13 @@
+import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
-import { createUpdateManager, normalizeUpdateUrl, parseGithubRepoUrl } from './update-manager.cjs';
+import {
+  compareVersions,
+  createUpdateManager,
+  normalizeUpdateUrl,
+  parseGithubRepoUrl,
+  selectReleaseInstallerAsset,
+} from './update-manager.cjs';
 
 function createMemoryFs(initial = '') {
   const values = new Map<string, string>();
@@ -126,5 +133,145 @@ describe('update manager', () => {
       owner: 'peacezha',
       repo: 'TRACE',
     }));
+  });
+
+  it('compares semantic versions and selects platform installer assets accurately', () => {
+    expect(compareVersions('2.0.0', '1.9.7')).toBe(1);
+    expect(compareVersions('v1.9.7', '2.0.0')).toBe(-1);
+    expect(compareVersions('v2.0.0', '2.0.0')).toBe(0);
+
+    const winAsset = selectReleaseInstallerAsset([
+      '/peacezha/TRACE/releases/download/v2.1.0/TRACE-Lab-2.1.0-mac-arm64.dmg',
+      '/peacezha/TRACE/releases/download/v2.1.0/TRACE-Lab-Setup-2.1.0-x64.exe',
+      '/peacezha/TRACE/releases/download/v2.1.0/TRACE-Lab-Setup-2.1.0-x64.exe.blockmap',
+    ], 'win32', 'x64');
+    expect(winAsset?.name).toBe('TRACE-Lab-Setup-2.1.0-x64.exe');
+    expect(winAsset?.url).toBe('https://github.com/peacezha/TRACE/releases/download/v2.1.0/TRACE-Lab-Setup-2.1.0-x64.exe');
+  });
+
+  it('falls back cleanly to not-available when GitHub release lacks latest.yml and local version is newer', async () => {
+    const updater = new FakeUpdater();
+    const files = createMemoryFs();
+    updater.checkForUpdates.mockImplementation(async () => {
+      const err = new Error('Cannot find latest.yml in the latest release artifacts (v1.9.7): HttpError: 404');
+      updater.emit('error', err);
+      throw err;
+    });
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith('/releases/latest')) {
+        return {
+          ok: true,
+          status: 200,
+          url: 'https://github.com/peacezha/TRACE/releases/tag/v1.9.7',
+          text: async () => '<div class="markdown-body"><p>v1.9.7 release</p></div>',
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        url,
+        text: async () => '<a href="/peacezha/TRACE/releases/download/v1.9.7/TRACE-Lab-Setup-1.9.7-x64.exe">exe</a>',
+      };
+    });
+
+    const manager = createUpdateManager({
+      app: { isPackaged: true, getVersion: () => '2.0.0', getPath: () => 'C:\\tmp', quit: vi.fn() },
+      autoUpdater: updater,
+      dialog: {},
+      shell: {},
+      fsImpl: files,
+      fetchImpl: fetchMock,
+      settingsFile: 'settings.json',
+      platform: 'win32',
+    });
+
+    const state = await manager.check();
+    expect(state.phase).toBe('not-available');
+    expect(state.availableVersion).toBe('1.9.7');
+    expect(state.message).toContain('当前已是最新版本');
+    expect(state.releaseUrl).toBe('https://github.com/peacezha/TRACE/releases/tag/v1.9.7');
+  });
+
+  it('downloads, SHA-256 verifies, and launches newer GitHub release installer when latest.yml is absent', async () => {
+    const updater = new FakeUpdater();
+    const files = createMemoryFs();
+    const binary = Buffer.from('fake-nsis-installer-bytes-v2.1.0');
+    const sha256 = crypto.createHash('sha256').update(binary).digest('hex');
+
+    updater.checkForUpdates.mockImplementation(async () => {
+      const err = new Error('Cannot find latest.yml in the latest release artifacts: HttpError: 404');
+      updater.emit('error', err);
+      throw err;
+    });
+
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith('/releases/latest')) {
+        return {
+          ok: true,
+          status: 200,
+          url: 'https://github.com/peacezha/TRACE/releases/tag/v2.1.0',
+          text: async () => '<div class="markdown-body"><p>新特性说明</p></div>',
+        };
+      }
+      if (url.includes('/expanded_assets/')) {
+        return {
+          ok: true,
+          status: 200,
+          url,
+          text: async () => [
+            '<a href="/peacezha/TRACE/releases/download/v2.1.0/TRACE-Lab-Setup-2.1.0-x64.exe">exe</a>',
+            '<a href="/peacezha/TRACE/releases/download/v2.1.0/TRACE-Lab-2.1.0-win-SHA256SUMS.txt">sum</a>',
+          ].join('\n'),
+        };
+      }
+      if (url.endsWith('.exe')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (k: string) => (k.toLowerCase() === 'content-length' ? String(binary.length) : null) },
+          arrayBuffer: async () => binary.buffer.slice(binary.byteOffset, binary.byteOffset + binary.byteLength),
+        };
+      }
+      if (url.endsWith('SHA256SUMS.txt')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => `${sha256}  TRACE-Lab-Setup-2.1.0-x64.exe\n`,
+        };
+      }
+      throw new Error(`Unexpected url: ${url}`);
+    });
+
+    const openPath = vi.fn(async () => '');
+    const beforeInstall = vi.fn();
+    const quit = vi.fn();
+
+    const manager = createUpdateManager({
+      app: { isPackaged: true, getVersion: () => '2.0.0', getPath: () => 'user-data', quit },
+      autoUpdater: updater,
+      dialog: {},
+      shell: { openPath },
+      fsImpl: files,
+      fetchImpl: fetchMock,
+      settingsFile: 'settings.json',
+      platform: 'win32',
+      beforeInstall,
+    });
+
+    const checked = await manager.check();
+    expect(checked.phase).toBe('available');
+    expect(checked.availableVersion).toBe('2.1.0');
+    expect(checked.deliveryMode).toBe('direct');
+    expect(checked.releaseNotes).toContain('新特性说明');
+
+    const downloaded = await manager.download();
+    expect(downloaded.phase).toBe('downloaded');
+    expect(downloaded.percent).toBe(100);
+    expect(downloaded.deliveryMode).toBe('direct');
+
+    const installing = await manager.installDownloaded();
+    expect(installing.phase).toBe('installing');
+    expect(openPath).toHaveBeenCalledWith(expect.stringContaining('TRACE-Lab-Setup-2.1.0-x64.exe'));
+    expect(beforeInstall).toHaveBeenCalledTimes(1);
   });
 });

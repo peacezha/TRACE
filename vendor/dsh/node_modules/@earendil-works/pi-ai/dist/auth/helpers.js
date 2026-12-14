@@ -45,6 +45,7 @@ export function lazyOAuth(input) {
         name: input.name,
         isSubscription: input.isSubscription,
         loginLabel: input.loginLabel,
+        signedInLabel: input.signedInLabel,
         login: async (interaction, options) => (await loaded()).login(interaction, options),
         refresh: async (credential, signal) => (await loaded()).refresh(credential, signal),
         toAuth: async (credential) => (await loaded()).toAuth(credential),

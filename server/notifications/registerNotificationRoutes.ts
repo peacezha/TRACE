@@ -1,6 +1,8 @@
 import type { Express, Response } from 'express';
 import { resolveRequestSessionId } from '../cluster/sessionRequest';
 import { saveSchedulerTag, schedulerTagKey } from '../cluster/schedulerProfile';
+import { patchClusterJobConfig } from '../cluster/clusterJobConfigStore';
+import type { ClusterJobConfig, ClusterSchedulerChoice } from '../../shared/clusterJobConfig';
 import type { JobEntry } from '../ai/types';
 import { loadJobEvents } from './jobWatcher';
 import {
@@ -14,6 +16,8 @@ interface NotifyRouteSession {
     exec: (cmd: string, timeout?: number) => Promise<string>;
     /** 登录探测打标签的调度器；旧会话可能缺省 */
     scheduler?: SchedulerType;
+    /** 按集群账号持久化的任务优化配置 */
+    jobConfig?: ClusterJobConfig;
   };
   /** 会话账号信息,按会话切换调度器时用于持久化标签 */
   info?: { username: string; host: string; port?: number | string };
@@ -257,8 +261,14 @@ export function registerNotificationRoutes(
       const session = resolveSession(sessionId) ?? undefined;
       if (sessionId && session?.info) {
         // 先持久化再更新实时会话与后台监控；任何后续 GET、AI 提交和流程提交都读同一标签。
-        await saveSchedulerTag(schedulerTagKey(session.info), { kind: scheduler });
+        const key = schedulerTagKey(session.info);
+        await saveSchedulerTag(key, { kind: scheduler });
         session.cluster.scheduler = scheduler as SchedulerType;
+        try {
+          session.cluster.jobConfig = await patchClusterJobConfig(key, {
+            scheduler: scheduler as Exclude<ClusterSchedulerChoice, 'auto'>,
+          });
+        } catch { /* 任务配置同步失败不阻塞调度器切换 */ }
         onSchedulerChange?.(sessionId, scheduler as SchedulerType);
         res.json({ success: true, scheduler, scope: 'session' });
         return;
@@ -280,9 +290,13 @@ export function registerNotificationRoutes(
   });
 
   // 通知配置（脱敏返回）
-  app.get('/api/notify/config', async (_req, res) => {
+  app.get('/api/notify/config', async (req, res) => {
     try {
       const config = await loadNotifyConfig();
+      if (req.get('X-TRACE-Bridge')) {
+        res.json({ success: true, config: { enabled: config.enabled, channel: config.channel } });
+        return;
+      }
       res.json({
         success: true,
         config: {

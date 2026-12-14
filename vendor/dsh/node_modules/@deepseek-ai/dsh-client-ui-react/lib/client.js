@@ -1,0 +1,3 @@
+
+window.__ModuleLoader__.load({id:`@deepseek-ai/dsh-client-ui-react`,deps:[`./client.react.js`,`./client.react-jsx-runtime.js`,`./client.react-dom.js`,`./client.react-dom-client.js`,`./client.react-virtual.js`],factory:require=>{var module={exports:{}};var exports=module.exports;Object.defineProperty(exports,Symbol.toStringTag,{value:`Module`});function apply(){}exports.apply=apply;return module.exports},provides:{"react":require=>require("./client.react.js"),"react/jsx-runtime":require=>require("./client.react-jsx-runtime.js"),"react-dom":require=>require("./client.react-dom.js"),"react-dom/client":require=>require("./client.react-dom-client.js"),"@tanstack/react-virtual":require=>require("./client.react-virtual.js")}});
+//# sourceMappingURL=client.js.map

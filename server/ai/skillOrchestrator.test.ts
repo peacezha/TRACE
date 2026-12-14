@@ -112,3 +112,32 @@ describe('SkillOrchestrator', () => {
     expect(pack.totalTokens).toBe(0);
   });
 });
+
+describe('SkillOrchestrator selection and budget', () => {
+  const skills = [
+    makeSkill({ filename: 'chart', source: 'system', name: 'Seaborn', tags: ['热图'] }),
+    makeSkill({ filename: 'chart', source: 'user', name: '自己的模板', content: '中文图表😀'.repeat(600) }),
+    makeSkill({ filename: 'archive', name: 'Archive methods', tags: ['archive'] }),
+  ];
+  const orchestrator = new SkillOrchestrator(
+    { generatedAt: '2026-12-12', skills }, SkillGraphBuilder.build(skills), [],
+  );
+  const input = { tokenBudget: 160, clusterHints: ['archive'], planHints: [], memoryHints: ['archive'] };
+
+  it('honors the source of a selected skill and counts CJK text and truncation against the budget', () => {
+    const pack = orchestrator.buildPack({ ...input, userQuery: '参考技能「user:chart」\n请画热图' });
+    expect(pack.core?.source).toBe('user');
+    expect(pack.core?.content).toContain('中文图表');
+    expect(pack.core?.content).toContain('truncated');
+    expect(pack.core?.tokenCount).toBeLessThanOrEqual(Math.floor(input.tokenBudget * 0.35));
+    expect(pack.totalTokens).toBeLessThanOrEqual(input.tokenBudget);
+  });
+
+  it('uses current words before old hints, and retains hint fallback for follow-ups', () => {
+    expect(orchestrator.buildPack({ ...input, userQuery: '用 Seaborn 画热图' }).core?.skillFile).toBe('chart');
+    expect(orchestrator.buildPack({ ...input, userQuery: '继续' }).core?.skillFile).toBe('archive');
+    expect(orchestrator.buildPack({ ...input, userQuery: '谢谢' }).core).toBeNull();
+    expect(orchestrator.buildPack({ ...input, userQuery: '参考技能「cluster:chart」\n画热图' }).core).toBeNull();
+    expect(orchestrator.buildPack({ ...input, userQuery: 'archive', tokenBudget: 0 }).totalTokens).toBe(0);
+  });
+});

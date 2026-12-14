@@ -3,11 +3,21 @@
 // loopback 来源，防止意外绑定到非回环地址时把公共 API 调用能力暴露出去。
 
 import type { Express, NextFunction, Request, Response } from 'express';
-import { getWebApiService, WEB_API_CATEGORY_LABELS, WEB_API_SERVICES, type WebApiCategory } from './registry';
+import {
+  getWebApiService,
+  isValidWebApiSpeciesId,
+  WEB_API_CATEGORY_LABELS,
+  WEB_API_SERVICES,
+  WEB_API_SPECIES_META,
+  WEB_API_SPECIES_ORDER,
+  type WebApiCategory,
+  type WebApiSpeciesId,
+} from './registry';
 import { invokeWebApi, summarizeWebApiService } from './invoke';
 import { getCachedProbeAll, probeAllWebApis, probeWebApi, type WebApiProbeResult } from './health';
-import { FEDERATED_BIO_TOOLS, runFederatedBioSearch, type FederatedBioToolId } from './federatedSearch';
+import { FEDERATED_BIO_TOOLS, runFederatedBioSearch } from './federatedSearch';
 import { fetchProxiedBioImage } from './imageProxy';
+import { SharedRequests } from './requestControl';
 
 function isLoopbackRequest(req: Request): boolean {
   const address = req.socket.remoteAddress || '';
@@ -27,15 +37,44 @@ function readString(body: Record<string, unknown>, key: string): string {
   return typeof value === 'string' ? value : '';
 }
 
+// Request bodies have already been consumed by express.json(); only response
+// closure reliably distinguishes a disconnected client from normal POST completion.
+async function sendLookup(res: Response, lookup: (signal: AbortSignal) => Promise<unknown>): Promise<void> {
+  if (res.destroyed) return;
+  const controller = new AbortController();
+  const disconnected = () => controller.abort();
+  res.once('close', disconnected);
+  try {
+    const result = await lookup(controller.signal);
+    if (!res.destroyed) res.json(result);
+  } catch (error) {
+    if (!controller.signal.aborted && !res.headersSent) {
+      res.status(500).json({ ok: false, error: {
+        code: 'internal_error', message: error instanceof Error ? error.message : '数据库查询失败',
+      } });
+    }
+  } finally {
+    res.off('close', disconnected);
+  }
+}
+
 export function registerWebApiRoutes(app: Express): void {
-  // 目录：全部服务摘要 + 类别统计 + 缓存的探针结果（不触发真实探测）。
+  const sharedSearch = new SharedRequests<Awaited<ReturnType<typeof runFederatedBioSearch>>>();
+  // 目录：全部服务摘要 + 类别统计 + 分物种统计 + 缓存的探针结果（不触发真实探测）。
   app.get('/api/webapis', loopbackOnly, (_req, res) => {
     const categories = {} as Record<WebApiCategory, { count: number; label: { zh: string; en: string } }>;
     for (const category of Object.keys(WEB_API_CATEGORY_LABELS) as WebApiCategory[]) {
       categories[category] = { count: 0, label: WEB_API_CATEGORY_LABELS[category] };
     }
+    const speciesGroups = {} as Record<WebApiSpeciesId, { count: number; meta: typeof WEB_API_SPECIES_META[WebApiSpeciesId] }>;
+    for (const sp of WEB_API_SPECIES_ORDER) {
+      speciesGroups[sp] = { count: 0, meta: WEB_API_SPECIES_META[sp] };
+    }
     for (const service of WEB_API_SERVICES) {
       categories[service.category].count += 1;
+      for (const sp of service.species) {
+        if (speciesGroups[sp]) speciesGroups[sp].count += 1;
+      }
     }
     const cachedProbe = getCachedProbeAll();
     const probeByService = new Map<string, WebApiProbeResult>(
@@ -44,12 +83,15 @@ export function registerWebApiRoutes(app: Express): void {
     res.json({
       total: WEB_API_SERVICES.length,
       categories,
+      speciesGroups,
+      speciesOrder: WEB_API_SPECIES_ORDER,
       probeCache: cachedProbe ? { at: cachedProbe.at, ttlMs: 600_000 } : null,
       services: WEB_API_SERVICES.map(service => ({
         id: service.id,
         name: service.name,
         category: service.category,
         categoryLabel: WEB_API_CATEGORY_LABELS[service.category],
+        species: service.species,
         description: service.description,
         homepage: service.homepage,
         docsUrl: service.docsUrl,
@@ -97,11 +139,24 @@ export function registerWebApiRoutes(app: Express): void {
       res.status(400).json({ ok: false, error: { code: 'invalid_request', message: '请输入检索关键词或 ID' } });
       return;
     }
-    const rawTool = readString(body, 'tool').trim() as FederatedBioToolId;
-    const validTools = new Set<string>(FEDERATED_BIO_TOOLS.map(t => t.id));
-    const tool: FederatedBioToolId = validTools.has(rawTool) ? rawTool : 'all';
-    const result = await runFederatedBioSearch(query, tool);
-    res.json({ ok: true, ...result });
+    const rawTool = readString(body, 'tool').trim() || 'all';
+    const tool = FEDERATED_BIO_TOOLS.find(item => item.id === rawTool)?.id;
+    const species = readString(body, 'species').trim() || 'all';
+    if (!tool || (body.tool != null && typeof body.tool !== 'string')) {
+      res.status(400).json({ ok: false, error: { code: 'invalid_request', message: '未知的检索专题，请重新选择' } });
+      return;
+    }
+    if ((species !== 'all' && !isValidWebApiSpeciesId(species)) || (body.species != null && typeof body.species !== 'string')) {
+      res.status(400).json({ ok: false, error: { code: 'invalid_request', message: '未知的物种分组，请重新选择' } });
+      return;
+    }
+    const key = JSON.stringify([query, tool, species]);
+    await sendLookup(res, async signal => {
+      const result = await sharedSearch.run(key, signal, sharedSignal =>
+        runFederatedBioSearch(query, tool, { species, signal: sharedSignal }),
+      );
+      return { ok: true, ...result };
+    });
   });
 
   // 单服务详情：含端点参数说明与探针定义。
@@ -133,8 +188,7 @@ export function registerWebApiRoutes(app: Express): void {
     const params = body.params && typeof body.params === 'object' && !Array.isArray(body.params)
       ? body.params as Record<string, unknown>
       : {};
-    const result = await invokeWebApi(service.trim(), endpoint.trim(), params);
-    res.json(result);
+    await sendLookup(res, signal => invokeWebApi(service.trim(), endpoint.trim(), params, { signal }));
   });
 
   // 健康检测：body { service?, force? }；带 service 单测，否则全量（并发 6，10 分钟缓存）。
@@ -142,19 +196,20 @@ export function registerWebApiRoutes(app: Express): void {
     const body = req.body && typeof req.body === 'object' ? req.body as Record<string, unknown> : {};
     const service = readString(body, 'service').trim();
     const force = body.force === true;
-    if (service) {
-      const result = await probeWebApi(service);
-      res.json({ ok: result.ok, results: [result] });
-      return;
-    }
-    const all = await probeAllWebApis(6, { force });
-    res.json({
-      ok: all.results.every(result => result.ok),
-      at: all.at,
-      cached: all.cached,
-      total: all.results.length,
-      okCount: all.results.filter(result => result.ok).length,
-      results: all.results,
+    await sendLookup(res, async signal => {
+      if (service) {
+        const result = await probeWebApi(service, signal);
+        return { ok: result.ok, results: [result] };
+      }
+      const all = await probeAllWebApis(6, { force, signal });
+      return {
+        ok: all.results.every(result => result.ok),
+        at: all.at,
+        cached: all.cached,
+        total: all.results.length,
+        okCount: all.results.filter(result => result.ok).length,
+        results: all.results,
+      };
     });
   });
 }

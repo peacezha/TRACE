@@ -7,18 +7,22 @@ import * as yaml from 'js-yaml';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
 const OWNER = 'peacezha';
 const REPO = 'TRACE';
-const TAG = process.env.TRACE_RELEASE_TAG || `v${JSON.parse(fs.readFileSync('package.json', 'utf8')).version}`;
-const NAME = `TRACE ${TAG}`;
+const TAG = process.env.TRACE_RELEASE_TAG || `v${pkg.version}`;
+const NAME = `TRACE Lab ${TAG}`;
 const API = `https://api.github.com/repos/${OWNER}/${REPO}`;
 const UPLOAD = `https://uploads.github.com/repos/${OWNER}/${REPO}`;
 
-const releaseDir = process.argv[2];
-if (!releaseDir) throw new Error('usage: node publish-github-release.mjs <releaseDir>');
+const releaseDir = process.argv[2] || pkg.build?.directories?.output || `release-lab-${pkg.version}`;
+const versionStr = TAG.replace(/^v/i, '');
+const labInstaller = `TRACE-Lab-Setup-${versionStr}-x64.exe`;
+const legacyInstaller = `TRACE-Setup-${versionStr}-x64.exe`;
+const installerFile = fs.existsSync(path.join(releaseDir, labInstaller)) ? labInstaller : legacyInstaller;
 const artifacts = [
-  { file: `TRACE-Setup-${TAG.slice(1)}-x64.exe`, type: 'application/octet-stream' },
-  { file: `TRACE-Setup-${TAG.slice(1)}-x64.exe.blockmap`, type: 'application/octet-stream' },
+  { file: installerFile, type: 'application/octet-stream' },
+  { file: `${installerFile}.blockmap`, type: 'application/octet-stream' },
   // Publish update metadata last, after the installer and blockmap are present.
   { file: 'latest.yml', type: 'text/yaml' },
 ];

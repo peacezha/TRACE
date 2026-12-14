@@ -1,0 +1,1 @@
+{"version":3,"file":"external-trigger.js","sourceRoot":"","sources":["../../../src/client/external-trigger.ts"],"names":[],"mappings":"AAAA,kFAAkF;AAElF,MAAM,OAAO,GAAG,6BAA6B,CAAA;AAE7C;;;;GAIG;AACH,MAAM,UAAU,oBAAoB,CAAC,IAAU;IAC7C,gFAAgF;IAChF,OAAO,CAAE,IAAyB,CAAC,OAAO,EAAE,CAAC,OAAO,CAAC,IAAI,IAAI,CAAC,aAAa,EAAE,OAAO,CAAC,OAAO,CAAC,CAAC,IAAI,IAAI,CAAA;AACxG,CAAC"}

@@ -14,6 +14,7 @@ export type AgentPathPolicy = 'full_access' | 'scoped';
 export type AgentEnginePreference = 'auto' | 'native' | 'dsh' | 'langgraph';
 export type AgentPlanReviewPolicy = 'auto' | 'always';
 export type AgentAnswerPolish = 'auto' | 'off';
+export type DshReasoningEffort = 'off' | 'low' | 'high' | 'max';
 
 export interface AgentSettings {
   engine: AgentEnginePreference;
@@ -26,6 +27,10 @@ export interface AgentSettings {
   planReview: AgentPlanReviewPolicy;
   /** 回答汇总排版：auto = 长回答/自言自语痕迹明显时先过一层汇总改写再展示；off = 原文直出。 */
   answerPolish: AgentAnswerPolish;
+  /** DSH 0.3.0 推理深度档位：off / low / high / max（默认 high）。 */
+  dshReasoningEffort: DshReasoningEffort;
+  /** DSH 0.3.0 待办清单进度提醒（未完成项多步未更新时自动提醒智能体核对，默认关闭）。 */
+  dshTodoReminder: boolean;
 }
 
 const STORAGE_KEY = 'trace_lab_agent_settings';
@@ -45,6 +50,10 @@ export function normalizeAgentSettings(value: unknown): AgentSettings {
     maxSteps: Math.max(MIN_AGENT_STEPS, Math.min(MAX_AGENT_STEPS, Number(raw.maxSteps) || DEFAULT_AGENT_STEPS)),
     planReview: raw.planReview === 'always' ? 'always' : 'auto',
     answerPolish: raw.answerPolish === 'off' ? 'off' : 'auto',
+    dshReasoningEffort: raw.dshReasoningEffort === 'off' || raw.dshReasoningEffort === 'low' || raw.dshReasoningEffort === 'max'
+      ? raw.dshReasoningEffort
+      : 'high',
+    dshTodoReminder: raw.dshTodoReminder === true,
   };
 }
 

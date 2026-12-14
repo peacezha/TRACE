@@ -2,31 +2,52 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
 const { migrateDesktopProfile } = createRequire(import.meta.url)('./app-identity.cjs');
-const dirs: string[] = [];
-afterEach(() => { for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
-function root() { const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'trace-brand-migration-')); dirs.push(dir); return dir; }
-describe('TRACE profile migration', () => {
-  it('copies records, encryption material and browser storage without altering originals', () => {
-    const appData = root(), old = path.join(appData, 'HPClaw');
-    fs.mkdirSync(path.join(old, 'Local Storage'), { recursive: true });
-    for (const [file, value] of [['server-key.json', 'ciphertext-key-bytes'], ['profiles.json', 'encrypted-credentials'],
-      ['Local Storage/history', 'original conversations and preferences'], ['SingletonLock', 'stale lock']]) fs.writeFileSync(path.join(old, file), value);
-    const result = migrateDesktopProfile({ appData, platform: 'win32' });
-    expect(result).toMatchObject({ runtimeName: 'TRACE', userData: path.join(appData, 'TRACE'), migrated: true });
-    expect(fs.readFileSync(path.join(result.userData, 'server-key.json'), 'utf8')).toBe('ciphertext-key-bytes');
-    expect(fs.readFileSync(path.join(result.userData, 'profiles.json'), 'utf8')).toBe('encrypted-credentials');
-    expect(fs.readFileSync(path.join(old, 'Local Storage/history'), 'utf8')).toBe('original conversations and preferences');
-    expect(fs.existsSync(path.join(result.userData, 'SingletonLock'))).toBe(false);
-    expect(migrateDesktopProfile({ appData, platform: 'win32' }).migrated).toBe(false);
+const oldProfiles = ['TRACE', 'HPClaw', 'TRACE Competition', 'HPClaw Competition'];
+const files = ['server-key.json', 'profiles.json', 'Local Storage/history', 'runtime/transfers.json', 'SingletonLock'];
+
+describe('TRACE Lab profile isolation', () => {
+  let appData: string;
+
+  beforeEach(() => {
+    appData = fs.mkdtempSync(path.join(os.tmpdir(), 'trace-lab-identity-'));
+    for (const profile of oldProfiles) {
+      for (const file of files) {
+        const destination = path.join(appData, profile, file);
+        fs.mkdirSync(path.dirname(destination), { recursive: true });
+        fs.writeFileSync(destination, `${profile}/${file}`);
+      }
+    }
   });
-  it('never merges into an existing TRACE profile or imports competition data into the full edition', () => {
-    const appData = root();
-    for (const name of ['HPClaw', 'TRACE', 'HPClaw Competition']) { fs.mkdirSync(path.join(appData, name)); fs.writeFileSync(path.join(appData, name, 'profiles.json'), name); }
-    migrateDesktopProfile({ appData, platform: 'win32' });
-    expect(fs.readFileSync(path.join(appData, 'TRACE/profiles.json'), 'utf8')).toBe('TRACE');
-    const competition = migrateDesktopProfile({ appData, platform: 'win32', competition: true });
-    expect(fs.readFileSync(path.join(competition.userData, 'profiles.json'), 'utf8')).toBe('HPClaw Competition');
+
+  afterEach(() => {
+    fs.rmSync(appData, { recursive: true, force: true });
+  });
+
+  it('keeps previous product data out of a fresh Lab profile and leaves the original data intact', () => {
+    const result = migrateDesktopProfile({ appData, platform: 'win32' });
+    expect(result).toMatchObject({
+      runtimeName: 'TRACE Lab', userData: path.join(appData, 'TRACE Lab'), legacy: false, migrated: false,
+    });
+    expect(fs.existsSync(result.userData)).toBe(false);
+    for (const profile of oldProfiles) {
+      for (const file of files) {
+        expect(fs.readFileSync(path.join(appData, profile, file), 'utf8')).toBe(`${profile}/${file}`);
+      }
+    }
+  });
+
+  it('keeps Lab settings on repeated starts without merging missing files from older products', () => {
+    const lab = path.join(appData, 'TRACE Lab');
+    fs.mkdirSync(lab);
+    fs.writeFileSync(path.join(lab, 'profiles.json'), 'lab-only');
+    for (const platform of ['win32', 'darwin', 'linux']) {
+      const result = migrateDesktopProfile({ appData, platform });
+      expect(result).toMatchObject({ userData: lab, migrated: false, legacy: false });
+      expect(fs.readdirSync(lab)).toEqual(['profiles.json']);
+      expect(fs.readFileSync(path.join(lab, 'profiles.json'), 'utf8')).toBe('lab-only');
+    }
   });
 });

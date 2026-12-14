@@ -99,4 +99,7 @@ contextBridge.exposeInMainWorld('traceDesktop', {
       return () => ipcRenderer.removeListener('trace:webpanel:open-url', handler);
     },
   },
+  window: {
+    refocus: () => ipcRenderer.invoke('trace:window:refocus'),
+  },
 });

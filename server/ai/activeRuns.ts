@@ -7,7 +7,16 @@ export interface ActiveRunEvent {
   [key: string]: unknown;
 }
 
+export interface ActiveRunThoughtStep {
+  step: number;
+  content: string;
+}
+
 export interface ActiveRun {
+  /** One client submission can have multiple HTTP connections, but only one executor. */
+  turnId?: string;
+  inputHash?: string;
+  ending?: boolean;
   requestId: string;
   conversationId?: string;
   conversationContextId?: string;
@@ -19,6 +28,12 @@ export interface ActiveRun {
   latestAsk?: ActiveRunEvent;
   pendingInteractions: Map<string, ActiveRunEvent>;
   text: string;
+  thoughtSteps: ActiveRunThoughtStep[];
+  /** 仅记录因 MAX_BUFFERED_EVENTS 截断而被挤出 events 的历史正文与思考，供 attach 重放不丢前文。 */
+  evictedText: string;
+  evictedThoughtSteps: ActiveRunThoughtStep[];
+  activeReasoningStep: number;
+  reasoningBoundaryPending: boolean;
   startedAt: number;
   finishedAt?: number;
   detached: boolean;
@@ -43,8 +58,39 @@ const MAX_BUFFERED_EVENTS = 500;
 const TERMINAL_TTL_MS = 15 * 60_000;
 
 const runs = new Map<string, ActiveRun>();
+const turns = new Map<string, ActiveRun>();
+// A stop may reach the server while the original POST body is still uploading.
+const cancelledBeforeStart = new Map<string, number>();
+const MAX_EARLY_STOPS = 1024;
+
+export function clientTurnId(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value)
+    ? value.toLowerCase() : undefined;
+}
+
+export function findRunByTurn(turnId: string): ActiveRun | undefined {
+  return turns.get(turnId);
+}
+
+export function rememberEarlyStop(turnId: string): void {
+  if (turns.has(turnId)) return;
+  cancelledBeforeStart.set(turnId, Date.now() + TERMINAL_TTL_MS);
+  if (cancelledBeforeStart.size > MAX_EARLY_STOPS) {
+    cancelledBeforeStart.delete(cancelledBeforeStart.keys().next().value!);
+  }
+}
+
+export function stoppedBeforeStart(turnId: string): boolean {
+  const until = cancelledBeforeStart.get(turnId);
+  if (until === undefined) return false;
+  if (Date.now() < until) return true;
+  cancelledBeforeStart.delete(turnId);
+  return false;
+}
 
 export function registerActiveRun(input: {
+  turnId?: string;
+  inputHash?: string;
   requestId: string;
   conversationId?: string;
   conversationContextId?: string;
@@ -52,6 +98,8 @@ export function registerActiveRun(input: {
   abort: AbortController;
 }): ActiveRun {
   const run: ActiveRun = {
+    turnId: input.turnId,
+    inputHash: input.inputHash,
     requestId: input.requestId,
     conversationId: input.conversationId,
     conversationContextId: input.conversationContextId,
@@ -60,12 +108,21 @@ export function registerActiveRun(input: {
     events: [],
     pendingInteractions: new Map(),
     text: '',
+    thoughtSteps: [],
+    evictedText: '',
+    evictedThoughtSteps: [],
+    activeReasoningStep: 0,
+    reasoningBoundaryPending: false,
     startedAt: Date.now(),
     detached: false,
     terminal: null,
     terminalText: '',
     listeners: new Set(),
   };
+  if (run.turnId) {
+    if (turns.has(run.turnId) || stoppedBeforeStart(run.turnId)) throw new Error('Turn already registered or cancelled');
+    turns.set(run.turnId, run);
+  }
   runs.set(run.requestId, run);
   return run;
 }
@@ -124,18 +181,57 @@ export function listActiveRunSummaries(): ActiveRunSummary[] {
   return out.sort((a, b) => b.startedAt - a.startedAt);
 }
 
+function appendThoughtStep(
+  list: ActiveRunThoughtStep[],
+  step: number,
+  chunk: string,
+): void {
+  if (!chunk) return;
+  const existing = list.find(item => item.step === step);
+  if (existing) {
+    existing.content += chunk;
+  } else {
+    list.push({ step, content: chunk });
+  }
+}
+
 /** 事件先落缓冲（供 attach 重放），再推给当前 attach 的订阅者。 */
 export function pushRunEvent(run: ActiveRun, event: ActiveRunEvent): void {
+  if (run.terminal || run.ending) return;
+  if (event.type === 'done' || event.type === 'error' || event.type === 'workflow_run_missing') {
+    run.ending = true;
+    run.pendingInteractions.clear();
+  }
   if ((event.type === 'plan' || event.type === 'plan_update') && event.plan) run.latestPlan = event;
   if (event.type === 'ask') run.latestAsk = event;
   if ((event.type === 'confirm' || event.type === 'ask' || event.type === 'plan_review') && typeof event.id === 'string')
     run.pendingInteractions.set(event.id, event);
   if (event.type === 'confirm_resolved' && typeof event.id === 'string')
     run.pendingInteractions.delete(event.id);
-  if (event.type === 'ask_resolved' && typeof event.id === 'string')
+  if (event.type === 'ask_resolved' && typeof event.id === 'string') {
     run.pendingInteractions.delete(event.id);
+    if (run.latestAsk?.id === event.id) run.latestAsk = undefined;
+  }
   if (event.type === 'plan_review_resolved' && typeof event.id === 'string')
     run.pendingInteractions.delete(event.id);
+  if (event.type === 'tool_call' || event.type === 'step') {
+    run.reasoningBoundaryPending = true;
+  }
+  if (event.type === 'reasoning' && typeof event.content === 'string' && event.content) {
+    const explicitStep = typeof event.step === 'number' && Number.isFinite(event.step) && event.step > 0
+      ? Math.floor(event.step)
+      : undefined;
+    if (explicitStep) {
+      run.activeReasoningStep = explicitStep;
+      run.reasoningBoundaryPending = false;
+    } else if (run.activeReasoningStep === 0 || run.reasoningBoundaryPending) {
+      run.activeReasoningStep += 1;
+      run.reasoningBoundaryPending = false;
+    }
+    // Keep the inferred step number when older chunks are later compacted for replay.
+    event = { ...event, step: run.activeReasoningStep };
+    appendThoughtStep(run.thoughtSteps, run.activeReasoningStep, String(event.content));
+  }
   if (event.type === 'content' && typeof event.content === 'string') run.text += event.content;
   if (event.type === 'done' && event.authoritative === true && typeof event.content === 'string'
     && event.content !== '__ASK__' && event.content !== '__CANCELLED__') {
@@ -143,17 +239,44 @@ export function pushRunEvent(run: ActiveRun, event: ActiveRunEvent): void {
   }
   run.events.push(event);
   if (run.events.length > MAX_BUFFERED_EVENTS) {
-    run.events.splice(0, run.events.length - MAX_BUFFERED_EVENTS);
+    const evicted = run.events.splice(0, run.events.length - MAX_BUFFERED_EVENTS);
+    for (const old of evicted) {
+      if (old.type === 'content' && typeof old.content === 'string') {
+        run.evictedText += old.content;
+      } else if (old.type === 'reasoning' && typeof old.content === 'string' && old.content) {
+        const oldStep = typeof old.step === 'number' && Number.isFinite(old.step) && old.step > 0
+          ? Math.floor(old.step)
+          : (run.evictedThoughtSteps.at(-1)?.step || 1);
+        appendThoughtStep(run.evictedThoughtSteps, oldStep, old.content);
+      }
+    }
   }
   for (const listener of run.listeners) listener(event);
 }
 
 /** Pending confirmations survive log truncation; settled ones never become actionable again. */
 export function replayRunEvents(run: ActiveRun): ActiveRunEvent[] {
-  const visible = run.events.filter(event => !['confirm', 'ask', 'plan_review'].includes(event.type) || run.pendingInteractions.has(String(event.id)));
+  // Native ask_user ends the turn with a question for the *next* message. It has
+  // no live approval ID, so replay it even after the turn has finished.
+  const visible = run.events.filter(event =>
+    !['confirm', 'ask', 'plan_review'].includes(event.type)
+    || (event.type === 'ask' && !event.id)
+    || run.pendingInteractions.get(String(event.id)) === event);
   const included = new Set(visible.map(event => String(event.id || '')));
   const plan = run.latestPlan && !visible.includes(run.latestPlan) ? [run.latestPlan] : [];
-  return [...plan, ...[...run.pendingInteractions.values()].filter(event => !included.has(String(event.id))), ...visible];
+  const evictedSnapshots: ActiveRunEvent[] = [];
+  for (const step of run.evictedThoughtSteps) {
+    if (step.content) evictedSnapshots.push({ type: 'reasoning', content: step.content, step: step.step });
+  }
+  if (run.evictedText) {
+    evictedSnapshots.push({ type: 'content', content: run.evictedText });
+  }
+  return [
+    ...plan,
+    ...[...run.pendingInteractions.values()].filter(event => !included.has(String(event.id))),
+    ...evictedSnapshots,
+    ...visible,
+  ];
 }
 
 export function markRunDetached(run: ActiveRun): void {
@@ -161,17 +284,19 @@ export function markRunDetached(run: ActiveRun): void {
 }
 
 export function finishActiveRun(run: ActiveRun, terminal: 'done' | 'error', terminalText: string): void {
+  if (run.terminal) return;
   run.pendingInteractions.clear();
   run.terminal = terminal;
   run.terminalText = terminalText;
   run.finishedAt = Date.now();
   setTimeout(() => {
     if (runs.get(run.requestId) === run) runs.delete(run.requestId);
+    if (run.turnId && turns.get(run.turnId) === run) turns.delete(run.turnId);
   }, TERMINAL_TTL_MS).unref?.();
 }
 
 export function abortActiveRun(run: ActiveRun): void {
-  run.abort.abort();
+  if (!run.terminal && !run.ending) run.abort.abort();
 }
 
 /** attach：返回解绑函数；调用方负责先发重放再接入实时事件。 */

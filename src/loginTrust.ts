@@ -1,3 +1,5 @@
+import type { ClusterJobConfig } from '../shared/clusterJobConfig';
+
 export interface LoginCredentials {
   host: string;
   port: string;
@@ -5,6 +7,8 @@ export interface LoginCredentials {
   password: string;
   verificationCode: string;
   expectedFingerprint?: string;
+  /** 按集群账号记忆的任务优化配置（登录时同步并立即生效） */
+  jobConfig?: ClusterJobConfig;
 }
 
 export interface LoginResponse {
@@ -16,6 +20,8 @@ export interface LoginResponse {
     /** 登录探测到的调度器（lsf/slurm/pbs/none）与展示标签 */
     scheduler?: string;
     schedulerLabel?: string;
+    /** 后端合并并探测后的集群任务配置与能力画像 */
+    jobConfig?: ClusterJobConfig;
     code?: string;
     fingerprint?: string;
     error?: string;

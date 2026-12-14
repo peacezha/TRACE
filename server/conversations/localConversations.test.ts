@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,6 +7,7 @@ import { LocalConversationStore } from './localConversations';
 const roots: string[] = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(roots.splice(0).map(root => fs.rm(root, { recursive: true, force: true })));
 });
 
@@ -30,6 +31,17 @@ describe('LocalConversationStore', () => {
     expect(await store.list()).toEqual([]);
   });
 
+  it('keeps the old local backup intact if the replacement remains locked', async () => {
+    const store = await createStore();
+    const previous = { id: 'local-backup-test', title: 'old', messages: [], createdAt: 1, updatedAt: 2 };
+    await store.save(previous);
+    const locked = vi.spyOn(fs, 'rename').mockRejectedValue(Object.assign(new Error('locked'), { code: 'EBUSY' }));
+    await expect(store.save({ ...previous, title: 'new' })).rejects.toThrow('locked');
+    expect(locked).toHaveBeenCalledTimes(5);
+    expect(await store.get(previous.id)).toEqual(previous);
+    expect((await fs.readdir(roots.at(-1)!)).sort()).toEqual(['index.json', 'local-backup-test.json']);
+  });
+
   it('rejects path traversal ids', async () => {
     const store = await createStore();
     await expect(store.get('../escape')).rejects.toThrow('非法');
@@ -42,5 +54,17 @@ describe('LocalConversationStore', () => {
     await fs.writeFile(path.join(roots.at(-1)!, 'broken.json'), '{broken');
     await expect(store.get('broken')).rejects.toThrow();
     expect(await fs.readFile(path.join(roots.at(-1)!, 'broken.json'), 'utf8')).toBe('{broken');
+  });
+
+  it('serializes overlapping concurrent saves cleanly without tmp filename collisions', async () => {
+    const store = await createStore();
+    await Promise.all([
+      store.save({ id: 'same-id', title: 'v1', messages: [{ role: 'user', content: '1' }], createdAt: 1, updatedAt: 10 }),
+      store.save({ id: 'same-id', title: 'v2', messages: [{ role: 'user', content: '2' }], createdAt: 1, updatedAt: 20 }),
+      store.save({ id: 'other-id', title: 'other', messages: [{ role: 'user', content: 'o' }], createdAt: 1, updatedAt: 30 }),
+    ]);
+    expect((await store.get('same-id'))?.title).toBe('v2');
+    const ids = (await store.list()).map(item => item.id).sort();
+    expect(ids).toEqual(['other-id', 'same-id']);
   });
 });

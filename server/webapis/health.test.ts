@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { clearProbeAllCache, probeAllWebApis, probeWebApi } from './health';
+import { clearProbeAllCache, getCachedProbeAll, probeAllWebApis, probeWebApi } from './health';
 import { WEB_API_SERVICES } from './registry';
 
 function jsonOk(payload: unknown): Response {
@@ -72,6 +72,30 @@ describe('probeAllWebApis', () => {
     expect(maxInFlight).toBeLessThanOrEqual(6);
     expect(maxInFlight).toBeGreaterThan(1);
     expect(fetch).toHaveBeenCalledTimes(WEB_API_SERVICES.length);
+  });
+
+  it('shares a scan, while cancelling only the caller that disconnected', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonOk({ ok: true })));
+    const controller = new AbortController();
+    const first = probeAllWebApis(6, { force: true, signal: controller.signal });
+    const other = probeAllWebApis(6, { force: true });
+    controller.abort();
+    await expect(first).rejects.toMatchObject({ name: 'AbortError' });
+    expect((await other).results).toHaveLength(WEB_API_SERVICES.length);
+    expect(fetch).toHaveBeenCalledTimes(WEB_API_SERVICES.length);
+  });
+
+  it('stops the final disconnected scan and leaves the catalogue cache clean', async () => {
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<never>(() => {})));
+    const controller = new AbortController();
+    const scan = probeAllWebApis(3, { signal: controller.signal });
+    controller.abort();
+    await expect(scan).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(fetch).mock.calls.every(([, init]) => init?.signal?.aborted)).toBe(true);
+    expect(getCachedProbeAll()).toBeNull();
+    vi.mocked(fetch).mockImplementation(async () => jsonOk({ ok: true }));
+    expect((await probeAllWebApis()).results).toHaveLength(WEB_API_SERVICES.length);
   });
 
   it('serves repeat calls from the 10-minute cache', async () => {

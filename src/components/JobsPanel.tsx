@@ -1,9 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   RefreshCw, Loader2, X, CheckCircle2, XCircle,
-  ChevronDown, ChevronRight, Send, Settings, Radar, Play,
+  ChevronDown, ChevronRight, Send, Settings, Radar, Play, Save, Sparkles,
 } from 'lucide-react';
 import { getStoredLocale } from '../i18n';
+import {
+  createDefaultClusterJobConfig,
+  type ClusterJobConfig,
+} from '../../shared/clusterJobConfig';
+import {
+  fetchClusterJobConfigApi,
+  probeClusterJobConfigApi,
+  saveClusterJobConfigApi,
+  saveLocalClusterJobConfig,
+} from '../services/clusterJobConfig';
+import ClusterJobConfigEditor from './ClusterJobConfigEditor';
 
 interface JobEntry {
   jobId: string;
@@ -125,10 +136,16 @@ export default function JobsPanel({ isOpen, onClose, sessionId, embedded = false
   const [checkingNow, setCheckingNow] = useState(false);
   const [error, setError] = useState('');
   const [config, setConfig] = useState<NotifyConfig | null>(null);
-  const [view, setView] = useState<'jobs' | 'processes' | 'events' | 'settings'>('jobs');
+  const [view, setView] = useState<'jobs' | 'processes' | 'events' | 'config' | 'settings'>('jobs');
   const [filter, setFilter] = useState('');
   const requestId = useRef(0);
   const editingConfig = useRef(false);
+  const editingJobConfig = useRef(false);
+  const [jobConfig, setJobConfig] = useState<ClusterJobConfig>(() => createDefaultClusterJobConfig());
+  const [jobConfigIdentity, setJobConfigIdentity] = useState<{ host: string; port: number; username: string } | null>(null);
+  const [savingJobConfig, setSavingJobConfig] = useState(false);
+  const [probingJobConfig, setProbingJobConfig] = useState(false);
+  const [jobConfigNotice, setJobConfigNotice] = useState('');
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [notice, setNotice] = useState('');
@@ -142,12 +159,13 @@ export default function JobsPanel({ isOpen, onClose, sessionId, embedded = false
     setLoading(true);
     setError('');
     try {
-      const [jobsRes, eventsRes, configRes, schedulerRes, bindingsRes] = await Promise.all([
+      const [jobsRes, eventsRes, configRes, schedulerRes, bindingsRes, jobCfgRes] = await Promise.all([
         api('/api/jobs', {}, sessionId),
         api('/api/jobs/events', {}, sessionId),
         api('/api/notify/config', {}, sessionId),
         api('/api/jobs/scheduler', {}, sessionId),
         api('/api/jobs/bindings', {}, sessionId).catch(() => ({ ok: false, status: 500, data: {} })),
+        fetchClusterJobConfigApi({ sessionId }).catch(() => ({ ok: false, config: createDefaultClusterJobConfig() } as Awaited<ReturnType<typeof fetchClusterJobConfigApi>>)),
       ]);
       if (currentRequest !== requestId.current) return;
       if (bindingsRes.ok && Array.isArray(bindingsRes.data?.bindings)) {
@@ -159,6 +177,12 @@ export default function JobsPanel({ isOpen, onClose, sessionId, embedded = false
       } else setError(jobsRes.data?.error || '获取作业失败');
       if (eventsRes.ok) setEvents(eventsRes.data.events || []);
       if (configRes.ok) setConfig(previous => editingConfig.current ? previous : configRes.data.config);
+      if (jobCfgRes.ok) {
+        if (!editingJobConfig.current) setJobConfig(jobCfgRes.config);
+        if (jobCfgRes.host && jobCfgRes.username) {
+          setJobConfigIdentity({ host: jobCfgRes.host, port: jobCfgRes.port ?? 22, username: jobCfgRes.username });
+        }
+      }
       // 切换前已发出的慢刷新可能带着旧标签返回，不能覆盖用户刚保存的选择。
       if (schedulerRes.ok && schedulerChange === schedulerChangeRef.current) {
         setScheduler(normalizeSchedulerType(schedulerRes.data.scheduler));
@@ -173,6 +197,9 @@ export default function JobsPanel({ isOpen, onClose, sessionId, embedded = false
   const handleSchedulerChange = async (next: SchedulerType) => {
     schedulerChangeRef.current += 1;
     setScheduler(next);
+    if (next !== 'unknown') {
+      setJobConfig(prev => ({ ...prev, scheduler: next }));
+    }
     setError('');
     const { ok, data } = await api('/api/jobs/scheduler', {
       method: 'PUT',
@@ -181,6 +208,57 @@ export default function JobsPanel({ isOpen, onClose, sessionId, embedded = false
     // 成功读取实时会话的新标签；失败则读回服务端原值并给出错误。
     void refresh();
     if (!ok) setError(data?.error || '调度器切换失败，请重试');
+  };
+
+  const handleSaveClusterJobConfig = async () => {
+    setSavingJobConfig(true);
+    setJobConfigNotice('');
+    const res = await saveClusterJobConfigApi(jobConfig, { sessionId });
+    setSavingJobConfig(false);
+    if (res.ok) {
+      editingJobConfig.current = false;
+      setJobConfig(res.config);
+      if (res.scheduler) {
+        schedulerChangeRef.current += 1;
+        setScheduler(normalizeSchedulerType(res.scheduler));
+      }
+      if (jobConfigIdentity) {
+        saveLocalClusterJobConfig(jobConfigIdentity, res.config);
+      }
+      setJobConfigNotice('已保存并同步到 AI 引擎与正式流程');
+      void refresh();
+    } else {
+      setJobConfigNotice(res.error || '保存失败');
+    }
+  };
+
+  const handleProbeClusterCapabilities = async () => {
+    setProbingJobConfig(true);
+    setJobConfigNotice('');
+    const res = await probeClusterJobConfigApi(sessionId, jobConfig.scheduler === 'auto');
+    setProbingJobConfig(false);
+    if (res.ok) {
+      setJobConfig(prev => ({
+        ...prev,
+        probed: res.config.probed,
+      }));
+      if (res.scheduler) {
+        schedulerChangeRef.current += 1;
+        setScheduler(normalizeSchedulerType(res.scheduler));
+      }
+      if (jobConfigIdentity) {
+        saveLocalClusterJobConfig(jobConfigIdentity, { ...jobConfig, probed: res.config.probed });
+      }
+      const qCount = res.config.probed?.queues?.length || 0;
+      const aCount = res.config.probed?.accounts?.length || 0;
+      setJobConfigNotice(
+        qCount > 0 || aCount > 0
+          ? `探测完成：发现 ${qCount} 个队列/分区${aCount > 0 ? `、${aCount} 个计费账号` : ''}，可点击快捷填入`
+          : `探测完成（调度器：${res.schedulerLabel || res.scheduler || '未知'}）`,
+      );
+    } else {
+      setJobConfigNotice(res.error || '探测失败，请确认集群连接正常');
+    }
   };
 
   useEffect(() => {
@@ -225,13 +303,15 @@ export default function JobsPanel({ isOpen, onClose, sessionId, embedded = false
   const visibleJobs = activeJobs.filter(job => matches(job.jobId, job.name, job.queue));
   const visibleProcesses = processes.filter(process => matches(process.pid, process.command));
   const visibleEvents = events.filter(event => matches(event.jobId, event.name, event.queue));
-  const sections = [
+  const sections: Array<{ id: 'jobs' | 'processes' | 'events' | 'config'; label: string; count: number | null }> = [
     { id: 'jobs', label: '当前作业', count: activeJobs.length },
     { id: 'processes', label: '我的进程', count: processes.length },
     { id: 'events', label: '完成记录', count: events.length },
-  ] as const;
+    { id: 'config', label: '任务配置', count: null },
+  ];
   const openView = (next: typeof view) => {
     editingConfig.current = false;
+    editingJobConfig.current = false;
     setView(next);
     setFilter('');
   };
@@ -281,15 +361,64 @@ export default function JobsPanel({ isOpen, onClose, sessionId, embedded = false
       </header>
       <nav className="jobs-views" aria-label="监控类别">{sections.map(section =>
         <button type="button" key={section.id} aria-pressed={view === section.id} onClick={() => openView(section.id)}>
-          {section.label}<span>{section.count}</span>
+          {section.label}{section.count !== null && <span>{section.count}</span>}
         </button>)}</nav>
       {error && <p role="alert" className="mx-3 mt-2 text-xs text-[var(--color-danger)]">{error}</p>}
-      {view !== 'settings' && <div className="jobs-filter">
+      {view !== 'settings' && view !== 'config' && <div className="jobs-filter">
         {view === 'jobs' && <span>{activeJobs.filter(j => j.status === 'RUN').length} 运行中 · {activeJobs.filter(j => j.status === 'PEND').length} 排队中</span>}
         <input type="search" aria-label="筛选监控列表" placeholder={view === 'processes' ? '搜索命令或 PID' : '搜索作业名、编号或队列'}
           value={filter} onChange={e => setFilter(e.target.value)} />
       </div>}
       <div className="jobs-list-area" key={view}>
+        {view === 'config' && (
+          <div className="p-4 max-w-2xl space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-scholar-700/70">
+              <div>
+                <h3 className="text-sm font-semibold text-scholar-100">当前集群任务优化配置</h3>
+                <p className="text-[11px] text-scholar-400 mt-0.5">
+                  {jobConfigIdentity
+                    ? `${jobConfigIdentity.username}@${jobConfigIdentity.host}:${jobConfigIdentity.port} · 按集群独立保存，实时生效`
+                    : '按当前集群独立保存，AI 提交作业与正式流程均默认遵循此配置'}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={probingJobConfig || !sessionId}
+                  onClick={() => void handleProbeClusterCapabilities()}
+                  className="btn-ghost !text-xs !py-1.5 !px-2.5 border border-scholar-600 inline-flex items-center gap-1.5 disabled:opacity-50"
+                  title="实时探测当前集群的可用队列/分区、账号与硬件能力"
+                >
+                  {probingJobConfig ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5 text-accent" />}
+                  一键探测队列与环境
+                </button>
+                <button
+                  type="button"
+                  disabled={savingJobConfig}
+                  onClick={() => void handleSaveClusterJobConfig()}
+                  className="btn-primary !text-xs !py-1.5 !px-3 inline-flex items-center gap-1.5"
+                >
+                  {savingJobConfig ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                  保存配置
+                </button>
+              </div>
+            </div>
+            {jobConfigNotice && (
+              <p className="text-xs text-accent bg-accent/10 border border-accent/25 rounded px-2.5 py-1.5">
+                {jobConfigNotice}
+              </p>
+            )}
+            <ClusterJobConfigEditor
+              value={jobConfig}
+              effectiveScheduler={scheduler}
+              onChange={next => {
+                editingJobConfig.current = true;
+                setJobConfigNotice('');
+                setJobConfig(next);
+              }}
+            />
+          </div>
+        )}
         {view === 'settings' && !config && <p className="jobs-empty">{loading ? '正在读取通知设置…' : '无法读取通知设置，请刷新。'}</p>}
         {view === 'settings' && config && (
           <div className="jobs-settings">
