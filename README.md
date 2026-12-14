@@ -11,7 +11,7 @@
 
 将 AI Agent、集群作业、文件传输与可复用分析流程集中在同一个工作台。
 
-[![TRACE Lab](https://img.shields.io/badge/TRACE_Lab-v2.4.1-8250df)](https://github.com/peacezha/TRACE/releases/tag/v2.4.1)
+[![TRACE Lab](https://img.shields.io/badge/TRACE_Lab-v2.4.2-8250df)](https://github.com/peacezha/TRACE/releases/tag/v2.4.2)
 [![TRACE Classic](https://img.shields.io/badge/TRACE_Classic-v0.5.18-0969da)](https://github.com/peacezha/TRACE/releases/tag/v0.5.18)
 [![Platforms](https://img.shields.io/badge/Windows%20%C2%B7%20macOS%20%C2%B7%20Linux%20%C2%B7%20Web-supported-2ea44f)](https://github.com/peacezha/TRACE/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
@@ -19,11 +19,11 @@
 
 **Windows 和 macOS 均提供直接安装的桌面软件，无需配置开发环境。**
 
-[![TRACE Lab Windows](https://img.shields.io/badge/TRACE_Lab_v2.4.1_Windows-下载-0078D4?logo=windows&logoColor=white)](https://github.com/peacezha/TRACE/releases/download/v2.4.1/TRACE-Lab-Setup-2.4.1-x64.exe)
-[![TRACE Lab macOS ARM64](https://img.shields.io/badge/TRACE_Lab_v2.4.1_macOS_Apple_Silicon-下载-24292F?logo=apple&logoColor=white)](https://github.com/peacezha/TRACE/releases/download/v2.4.1/TRACE-Lab-2.4.1-mac-arm64.dmg)
-[![TRACE Lab macOS Intel](https://img.shields.io/badge/TRACE_Lab_v2.4.1_macOS_Intel-下载-57606a?logo=apple&logoColor=white)](https://github.com/peacezha/TRACE/releases/download/v2.4.1/TRACE-Lab-2.4.1-mac-x64.dmg)
+[![TRACE Lab Windows](https://img.shields.io/badge/TRACE_Lab_v2.4.2_Windows-下载-0078D4?logo=windows&logoColor=white)](https://github.com/peacezha/TRACE/releases/download/v2.4.2/TRACE-Lab-Setup-2.4.2-x64.exe)
+[![TRACE Lab macOS ARM64](https://img.shields.io/badge/TRACE_Lab_v2.4.2_macOS_Apple_Silicon-下载-24292F?logo=apple&logoColor=white)](https://github.com/peacezha/TRACE/releases/download/v2.4.2/TRACE-Lab-2.4.2-mac-arm64.dmg)
+[![TRACE Lab macOS Intel](https://img.shields.io/badge/TRACE_Lab_v2.4.2_macOS_Intel-下载-57606a?logo=apple&logoColor=white)](https://github.com/peacezha/TRACE/releases/download/v2.4.2/TRACE-Lab-2.4.2-mac-x64.dmg)
 
-**[TRACE Lab v2.4.1 全部下载](https://github.com/peacezha/TRACE/releases/tag/v2.4.1)** · [TRACE v0.5.18 稳定版](#trace-v0518-经典稳定版) · [功能介绍](#功能介绍) · [快速开始](#快速开始) · [部署文档](#开发与文档)
+**[TRACE Lab v2.4.2 全部下载](https://github.com/peacezha/TRACE/releases/tag/v2.4.2)** · [TRACE v0.5.18 稳定版](#trace-v0518-经典稳定版) · [功能介绍](#功能介绍) · [快速开始](#快速开始) · [部署文档](#开发与文档)
 
 </div>
 
@@ -31,18 +31,18 @@
   <img src="docs/figures/preset_and_custom_workflows_en.png" alt="TRACE 预置流程与自定义流程工作台" width="960">
 </p>
 
-## TRACE Lab v2.4.1 桌面直装版（最新推荐）
+## TRACE Lab v2.4.2 桌面直装版（最新推荐）
 
 新一代项目/任务科研工作台，源码位于 [`feat/trace-lab-sync`](https://github.com/peacezha/TRACE/tree/feat/trace-lab-sync) 分支。采用独立安装标识与数据目录，**下载即用，可与原 TRACE v0.5.18 共存且互不影响**。
 
 | 系统 | 适用设备 | 直接下载 |
 | --- | --- | --- |
-| Windows 10/11 x64 | 普通 Windows 电脑，安装包为 `.exe` | [下载 TRACE Lab v2.4.1 Windows 版](https://github.com/peacezha/TRACE/releases/download/v2.4.1/TRACE-Lab-Setup-2.4.1-x64.exe) |
-| macOS Apple Silicon | M1、M2、M3、M4 等 ARM 芯片 Mac，安装包为 `.dmg` | [下载 TRACE Lab v2.4.1 Apple Silicon 版](https://github.com/peacezha/TRACE/releases/download/v2.4.1/TRACE-Lab-2.4.1-mac-arm64.dmg) |
-| macOS Intel | Intel 芯片 Mac，安装包为 `.dmg` | [下载 TRACE Lab v2.4.1 Intel 版](https://github.com/peacezha/TRACE/releases/download/v2.4.1/TRACE-Lab-2.4.1-mac-x64.dmg) |
+| Windows 10/11 x64 | 普通 Windows 电脑，安装包为 `.exe` | [下载 TRACE Lab v2.4.2 Windows 版](https://github.com/peacezha/TRACE/releases/download/v2.4.2/TRACE-Lab-Setup-2.4.2-x64.exe) |
+| macOS Apple Silicon | M1、M2、M3、M4 等 ARM 芯片 Mac，安装包为 `.dmg` | [下载 TRACE Lab v2.4.2 Apple Silicon 版](https://github.com/peacezha/TRACE/releases/download/v2.4.2/TRACE-Lab-2.4.2-mac-arm64.dmg) |
+| macOS Intel | Intel 芯片 Mac，安装包为 `.dmg` | [下载 TRACE Lab v2.4.2 Intel 版](https://github.com/peacezha/TRACE/releases/download/v2.4.2/TRACE-Lab-2.4.2-mac-x64.dmg) |
 
-- **v2.4.1 新特性**：主科研绘图方案升级为内置 [`firefly-hefeng/scientific-figures`](https://github.com/firefly-hefeng/scientific-figures)（V4 规范 + 8 套学术色卡 + `studio.py` / `vectorart.py` 毫米级精准拼版，Windows 版内置 Python 3.12 + R 离线开箱即用），并彻底修复多面板/重绘图像重复生成与重叠问题；内置智能体底座升级至 `@deepseek-ai/dsh@0.3.0-rc.1`（Node 24.24.0，支持 `/compact`、`/goal`、`/office`、多模态识图、推理深度切换与 DSH 并发稳定性修复）；集成 95 个多物种联邦公共数据库、交互式多面板组合图工坊与 Windows 应用内在线更新。
-- 校验文件（SHA-256）与归档包见 [Release v2.4.1](https://github.com/peacezha/TRACE/releases/tag/v2.4.1)。macOS 包**未经 Apple Developer ID 签名和公证**，首次打开需按系统提示确认。
+- **v2.4.2 新特性**：全面修复集群断线后无法自动重连与恢复的问题（新增 60s 持续后台恢复心跳、系统休眠唤醒 `powerMonitor` 与切回前台半开连接探测、纯密码瞬时认证抖动重试、TOTP 30s 防重放窗口对齐、SFTP 自动重建与终端/AI/DSH 全链路按需透明重连）；内置 [`firefly-hefeng/scientific-figures`](https://github.com/firefly-hefeng/scientific-figures)（V4 规范 + 8 套学术色卡 + 毫米级拼版，Windows 版内置 Python 3.12 + R 离线开箱即用）；内置智能体底座 `@deepseek-ai/dsh@0.3.0-rc.1`（Node 24.24.0，支持 `/compact`、`/goal`、`/office`、多模态识图与推理深度切换）；集成 95 个多物种联邦公共数据库、交互式多面板组合图工坊与 Windows 应用内在线更新。
+- 校验文件（SHA-256）与归档包见 [Release v2.4.2](https://github.com/peacezha/TRACE/releases/tag/v2.4.2)。macOS 包**未经 Apple Developer ID 签名和公证**，首次打开需按系统提示确认。
 
 ## TRACE v0.5.18 经典稳定版
 
