@@ -11,7 +11,7 @@
 
 Bring AI agents, cluster jobs, file transfers and reusable analysis workflows into one workspace.
 
-[![TRACE Lab](https://img.shields.io/badge/TRACE_Lab-v1.9.7-8250df)](https://github.com/peacezha/TRACE/releases/tag/v1.9.7)
+[![TRACE Lab](https://img.shields.io/badge/TRACE_Lab-v2.4.1-8250df)](https://github.com/peacezha/TRACE/releases/tag/v2.4.1)
 [![TRACE Classic](https://img.shields.io/badge/TRACE_Classic-v0.5.18-0969da)](https://github.com/peacezha/TRACE/releases/tag/v0.5.18)
 [![Platforms](https://img.shields.io/badge/Windows%20%C2%B7%20macOS%20%C2%B7%20Linux%20%C2%B7%20Web-supported-2ea44f)](https://github.com/peacezha/TRACE/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
@@ -19,11 +19,11 @@ Bring AI agents, cluster jobs, file transfers and reusable analysis workflows in
 
 **Ready-to-install desktop applications are available for both Windows and macOS. No development environment is required.**
 
-[![TRACE Lab Windows](https://img.shields.io/badge/TRACE_Lab_v1.9.7_Windows-Download-0078D4?logo=windows&logoColor=white)](https://github.com/peacezha/TRACE/releases/download/v1.9.7/TRACE-Lab-Setup-1.9.7-x64.exe)
-[![TRACE Lab macOS ARM64](https://img.shields.io/badge/TRACE_Lab_v1.9.7_macOS_Apple_Silicon-Download-24292F?logo=apple&logoColor=white)](https://github.com/peacezha/TRACE/releases/download/v1.9.7/TRACE-Lab-1.9.7-mac-arm64.dmg)
-[![TRACE Lab macOS Intel](https://img.shields.io/badge/TRACE_Lab_v1.9.7_macOS_Intel-Download-57606a?logo=apple&logoColor=white)](https://github.com/peacezha/TRACE/releases/download/v1.9.7/TRACE-Lab-1.9.7-mac-x64.dmg)
+[![TRACE Lab Windows](https://img.shields.io/badge/TRACE_Lab_v2.4.1_Windows-Download-0078D4?logo=windows&logoColor=white)](https://github.com/peacezha/TRACE/releases/download/v2.4.1/TRACE-Lab-Setup-2.4.1-x64.exe)
+[![TRACE Lab macOS ARM64](https://img.shields.io/badge/TRACE_Lab_v2.4.1_macOS_Apple_Silicon-Download-24292F?logo=apple&logoColor=white)](https://github.com/peacezha/TRACE/releases/download/v2.4.1/TRACE-Lab-2.4.1-mac-arm64.dmg)
+[![TRACE Lab macOS Intel](https://img.shields.io/badge/TRACE_Lab_v2.4.1_macOS_Intel-Download-57606a?logo=apple&logoColor=white)](https://github.com/peacezha/TRACE/releases/download/v2.4.1/TRACE-Lab-2.4.1-mac-x64.dmg)
 
-**[All TRACE Lab v1.9.7 downloads](https://github.com/peacezha/TRACE/releases/tag/v1.9.7)** · [TRACE v0.5.18 Classic](#trace-v0518-classic-stable) · [Features](#features) · [Quick start](#quick-start) · [Documentation](#development-and-documentation)
+**[All TRACE Lab v2.4.1 downloads](https://github.com/peacezha/TRACE/releases/tag/v2.4.1)** · [TRACE v0.5.18 Classic](#trace-v0518-classic-stable) · [Features](#features) · [Quick start](#quick-start) · [Documentation](#development-and-documentation)
 
 </div>
 
@@ -31,18 +31,18 @@ Bring AI agents, cluster jobs, file transfers and reusable analysis workflows in
   <img src="docs/figures/preset_and_custom_workflows_en.png" alt="TRACE preset and custom workflow workbench" width="960">
 </p>
 
-## TRACE Lab v1.9.7 Desktop Installers (Latest, Recommended)
+## TRACE Lab v2.4.1 Desktop Installers (Latest, Recommended)
 
 Next-generation project/task research workbench built from the [`feat/trace-lab-sync`](https://github.com/peacezha/TRACE/tree/feat/trace-lab-sync) branch. Uses an independent app identifier and data directory, so it **installs cleanly side-by-side without affecting TRACE v0.5.18**.
 
 | System | Supported devices | Direct download |
 | --- | --- | --- |
-| Windows 10/11 x64 | Standard Windows PCs; `.exe` installer | [Download TRACE Lab v1.9.7 for Windows](https://github.com/peacezha/TRACE/releases/download/v1.9.7/TRACE-Lab-Setup-1.9.7-x64.exe) |
-| macOS Apple Silicon | M1, M2, M3, M4 and other ARM-based Macs; `.dmg` image | [Download TRACE Lab v1.9.7 for Apple Silicon](https://github.com/peacezha/TRACE/releases/download/v1.9.7/TRACE-Lab-1.9.7-mac-arm64.dmg) |
-| macOS Intel | Intel-based Macs; `.dmg` image | [Download TRACE Lab v1.9.7 for Intel](https://github.com/peacezha/TRACE/releases/download/v1.9.7/TRACE-Lab-1.9.7-mac-x64.dmg) |
+| Windows 10/11 x64 | Standard Windows PCs; `.exe` installer | [Download TRACE Lab v2.4.1 for Windows](https://github.com/peacezha/TRACE/releases/download/v2.4.1/TRACE-Lab-Setup-2.4.1-x64.exe) |
+| macOS Apple Silicon | M1, M2, M3, M4 and other ARM-based Macs; `.dmg` image | [Download TRACE Lab v2.4.1 for Apple Silicon](https://github.com/peacezha/TRACE/releases/download/v2.4.1/TRACE-Lab-2.4.1-mac-arm64.dmg) |
+| macOS Intel | Intel-based Macs; `.dmg` image | [Download TRACE Lab v2.4.1 for Intel](https://github.com/peacezha/TRACE/releases/download/v2.4.1/TRACE-Lab-2.4.1-mac-x64.dmg) |
 
-- **Highlights in v1.9.7**: Full thinking-mode `reasoning_content` round-trip compatibility across Native Agent, LangGraph, custom OpenAI proxies, and direct gateway (fixes DeepSeek V4 Pro / Reasoner, Kimi K3.1, and Qwen3 multi-turn & tool-calling errors with real-time SSE capture, history backfill, and auto-recovery retry); plus instant agent engine switching, real-time job auto-continue monitoring strip, working-dir results preview, cluster management, and bio database visual gallery.
-- Checksums (SHA-256) and archive bundles are published on [Release v1.9.7](https://github.com/peacezha/TRACE/releases/tag/v1.9.7). macOS builds are **not signed with an Apple Developer ID or notarized**; confirm the system prompt on first launch.
+- **Highlights in v2.4.1**: Full thinking-mode `reasoning_content` round-trip compatibility across Native Agent, LangGraph, custom OpenAI proxies, and direct gateway (fixes DeepSeek V4 Pro / Reasoner, Kimi K3.1, and Qwen3 multi-turn & tool-calling errors with real-time SSE capture, history backfill, and auto-recovery retry); plus instant agent engine switching, real-time job auto-continue monitoring strip, working-dir results preview, cluster management, and bio database visual gallery.
+- Checksums (SHA-256) and archive bundles are published on [Release v2.4.1](https://github.com/peacezha/TRACE/releases/tag/v2.4.1). macOS builds are **not signed with an Apple Developer ID or notarized**; confirm the system prompt on first launch.
 
 ## TRACE v0.5.18 Classic Stable
 
