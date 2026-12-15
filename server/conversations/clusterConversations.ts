@@ -6,12 +6,23 @@
 import path from 'node:path';
 import { SftpFileService } from '../files/sftpFileService';
 
+export interface ConversationClusterBinding {
+  profileId: string;
+  host: string;
+  port: number;
+  username: string;
+  label?: string;
+}
+
 export interface ConversationSummary {
   id: string;
   title: string;
   createdAt: number;
   updatedAt: number;
   messageCount: number;
+  contextKey?: string;
+  dshSessionId?: string;
+  clusterBinding?: ConversationClusterBinding;
   /** 对话归属的计算目标：'local-workbench' 或集群 sessionId；旧记录缺省按本地处理。 */
   scopeKey?: string;
 }
@@ -19,6 +30,8 @@ export interface ConversationSummary {
 export interface ConversationRecordLike {
   id: string;
   contextKey?: string;
+  dshSessionId?: string;
+  clusterBinding?: ConversationClusterBinding;
   /** 对话归属的计算目标：'local-workbench' 或集群 sessionId；旧记录缺省按本地处理。 */
   scopeKey?: string;
   title: string;
@@ -210,6 +223,9 @@ function toSummary(record: ConversationRecordLike): ConversationSummary {
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
     messageCount: Array.isArray(record.messages) ? record.messages.length : 0,
+    ...(record.contextKey ? { contextKey: record.contextKey } : {}),
+    ...(record.dshSessionId ? { dshSessionId: record.dshSessionId } : {}),
+    ...(record.clusterBinding ? { clusterBinding: record.clusterBinding } : {}),
     scopeKey: record.scopeKey,
   };
 }

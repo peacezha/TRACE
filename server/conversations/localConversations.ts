@@ -18,6 +18,9 @@ function toSummary(record: ConversationRecordLike): ConversationSummary {
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
     messageCount: Array.isArray(record.messages) ? record.messages.length : 0,
+    ...(record.contextKey ? { contextKey: record.contextKey } : {}),
+    ...(record.dshSessionId ? { dshSessionId: record.dshSessionId } : {}),
+    ...(record.clusterBinding ? { clusterBinding: record.clusterBinding } : {}),
     scopeKey: record.scopeKey,
   };
 }

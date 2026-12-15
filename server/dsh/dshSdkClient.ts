@@ -307,9 +307,9 @@ export class DshSdkClient {
     await this.request('session/resume', permissionMode ? { sessionId, permissionMode } : { sessionId });
   }
 
-  /** 长轮询等会话（含子代理）转入 idle；无超时——调用方自行 race。 */
-  async wait(sessionId: string): Promise<void> {
-    await this.request('session/wait', { sessionId }, 0);
+  /** 长轮询等会话（含子代理）转入 idle；timeoutMs=0 表示无超时。 */
+  async wait(sessionId: string, timeoutMs = 0): Promise<void> {
+    await this.request('session/wait', { sessionId }, timeoutMs);
   }
 
   async getWorkingDirectory(sessionId: string): Promise<string> {
@@ -328,28 +328,29 @@ export class DshSdkClient {
   }
 
   /**
-   * 会话活性探测：协议没有 status 查询，用 session/wait 竞速实现——
-   * 立即 resolve = idle；超时 = running；unknown session 错误 = not found。
+   * 会话活性探测：协议没有 status 查询，用带超时的 session/wait 实现——
+   * 立即 resolve = idle；超时 = running（自动清理 pending 条目避免泄漏）；unknown session 错误 = not found。
    * 进程死亡/传输错误不归类（继续 throw），调用方按通信中断处理。
    */
   async probeSession(sessionId: string, timeoutMs = 3_000): Promise<'idle' | 'running' | 'unknown'> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const outcome = await Promise.race([
-        this.wait(sessionId).then(() => {
+        this.wait(sessionId, timeoutMs).then(() => {
           this.lastStatus.set(sessionId, 'idle');
           return 'idle' as const;
         }, (err: unknown) => {
           const message = err instanceof Error ? err.message : String(err);
           // 会话未知、已被外部销毁（disposed）或服务端正在关闭时，绝不能误判成正常 idle。
           if (/unknown SDK session|disposed|shutting down/i.test(message)) return 'unknown' as const;
-          if (/^(dsh_process_exit|DSH_SDK_RPC_TIMEOUT)/.test(message)) throw err;
+          if (/^DSH_SDK_RPC_TIMEOUT/.test(message)) return 'running' as const;
+          if (/^dsh_process_exit/.test(message)) throw err;
           // agent 故障等其余拒绝 = 回合已终结（事件流已携带失败原因），按 idle 处理。
           this.lastStatus.set(sessionId, 'idle');
           return 'idle' as const;
         }),
         new Promise<'timeout'>(resolve => {
-          timer = setTimeout(() => resolve('timeout'), timeoutMs);
+          timer = setTimeout(() => resolve('timeout'), timeoutMs + 50);
           timer.unref?.();
         }),
       ]);

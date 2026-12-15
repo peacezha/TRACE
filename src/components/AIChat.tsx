@@ -136,6 +136,12 @@ interface AIChatProps {
   activeConversationId?: string | null; // changes → detach view only; server run continues in background
   /** Stable per-conversation key; unlike sessionId it changes for every new chat. */
   conversationContextId?: string;
+  /** Persisted DSH SDK session ID for seamless context resume across conversation switches/reconnects. */
+  dshSessionId?: string;
+  /** Notify parent when DSH establishes or rotates its session ID so it persists on task/conversation. */
+  onDshSessionIdChange?: (sessionId: string) => void;
+  /** Notify parent right after an AI turn settles so auto-save isn't missed by background-run race. */
+  onTurnCompleted?: () => void;
   loadingConversationId?: string | null; // non-null while a conversation is being loaded
   onSaveToCluster?: () => void | Promise<void>;
   aiClusterControl?: boolean;
@@ -719,7 +725,7 @@ function AgentSettingsFields({
 // 
 // AIChat Component
 // 
-export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSkillsChange, messages, onMessagesChange, onNewChat, onForkFromMessage, triggerAI, activeConversationId, conversationContextId, loadingConversationId, onSaveToCluster, aiClusterControl, conversationSummary, onPickRemoteFolder, onOpenRemoteFolder, workspaceLayout = false, workspaceActionsRef, workspaceTargetLabel, workspaceTargetConnected = false, onOpenComputeBackend, jobStatusBar, onOpenWebPanel, onStartWorkflowRun, onEnsureConversation, onRunActivity, onRunningChange }: AIChatProps) {
+export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSkillsChange, messages, onMessagesChange, onNewChat, onForkFromMessage, triggerAI, activeConversationId, conversationContextId, dshSessionId, onDshSessionIdChange, onTurnCompleted, loadingConversationId, onSaveToCluster, aiClusterControl, conversationSummary, onPickRemoteFolder, onOpenRemoteFolder, workspaceLayout = false, workspaceActionsRef, workspaceTargetLabel, workspaceTargetConnected = false, onOpenComputeBackend, jobStatusBar, onOpenWebPanel, onStartWorkflowRun, onEnsureConversation, onRunActivity, onRunningChange }: AIChatProps) {
   const { locale, isEnglish, t } = useI18n();
   // AI Config
   // 惰性初始化：localStorage 同步读取 + JSON.parse 仅在挂载时执行一次；
@@ -1439,13 +1445,14 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
       },
       ...(Array.isArray(dshImages) && dshImages.length > 0 ? { dshImages } : {}),
       ...(clientTimeZone ? { timeZone: clientTimeZone } : {}),
-      resumePlan: agentPlanRef.current || undefined,
+      resumePlan: agentPlanRef.current && agentPlanRef.current.source !== 'dsh' ? agentPlanRef.current : undefined,
       workflowRunContext: workflowRunContext || undefined,
       locale,
       workspace: agentWorkspace || undefined,
       workspaces: agentWorkspaces.length > 0 ? agentWorkspaces : undefined,
       conversationId: ensuredConversationId,
       conversationContextId: conversationContextId || undefined,
+      ...(dshSessionId ? { dshSessionId } : {}),
     };
     const { body: reqBody, headers } = await prepareAiRequestBody(reqPayload);
     // 多集群标签页：显式指定本会话，避免被 cookie 里的其他会话劫持
@@ -1619,9 +1626,46 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
             }
             break;
           }
+          case 'dsh_session': {
+            if (typeof event.sessionId === 'string' && event.sessionId.trim()) {
+              onDshSessionIdChange?.(event.sessionId.trim());
+            }
+            break;
+          }
+          case 'dsh_plan_mode': {
+            const active = event.active === true;
+            setAiStatus(active
+              ? (isEnglish ? 'DSH Plan Mode active…' : 'DSH 任务规划模式进行中…')
+              : (isEnglish ? 'DSH Plan Mode finished' : 'DSH 已退出任务规划模式'));
+            break;
+          }
           case 'dsh_todo': {
             const todos = Array.isArray(event.todos) ? event.todos : [];
             if (todos.length > 0) {
+              const steps = todos
+                .filter((item: any) => item && typeof item.content === 'string' && item.content.trim())
+                .map((item: any, idx: number) => ({
+                  id: `dsh-todo-${idx + 1}`,
+                  title: String(item.content).trim(),
+                  status: item.status === 'completed' ? 'done' : item.status === 'in_progress' ? 'running' : 'pending',
+                }));
+              if (steps.length > 0) {
+                const doneCount = steps.filter((s: any) => s.status === 'done').length;
+                const allDone = doneCount === steps.length;
+                persistAgentPlan({
+                  source: 'dsh',
+                  goal: agentPlanRef.current?.source === 'dsh' && agentPlanRef.current?.goal
+                    ? agentPlanRef.current.goal
+                    : (isEnglish ? 'DSH Task Plan' : 'DSH 任务规划'),
+                  brief: isEnglish
+                    ? `${doneCount}/${steps.length} steps completed`
+                    : `共 ${steps.length} 步，已完成 ${doneCount} 步`,
+                  status: allDone ? 'completed' : 'active',
+                  createdAt: agentPlanRef.current?.createdAt || Date.now(),
+                  updatedAt: Date.now(),
+                  steps,
+                });
+              }
               const lines = todos.map((item: any) => {
                 const icon = item.status === 'completed' ? '✓' : item.status === 'in_progress' ? '▸' : '○';
                 return `${icon} ${String(item.content || '')}`;
@@ -1962,6 +2006,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
         turnIdRef.current = '';
         abortRef.current = null;
         clearTurnPreview();
+        onTurnCompleted?.();
       }
       onRunActivity?.();
     }
@@ -1999,8 +2044,17 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
               const loaded: Message[] = convData.conversation.messages.filter(
                 (m: any) => m && ['system', 'user', 'assistant'].includes(m.role) && typeof m.content === 'string',
               );
-              if (loaded.length > messagesRef.current.length) {
+              const localTail = messagesRef.current.at(-1);
+              const serverTail = loaded.at(-1);
+              const serverHasNewerReply = Boolean(
+                serverTail && serverTail.role === 'assistant'
+                && (!localTail || localTail.role !== 'assistant' || localTail.content !== serverTail.content),
+              );
+              if (loaded.length > messagesRef.current.length || serverHasNewerReply) {
                 onMessagesChange(loaded);
+              }
+              if (typeof convData.conversation?.dshSessionId === 'string' && convData.conversation.dshSessionId.trim()) {
+                onDshSessionIdChange?.(convData.conversation.dshSessionId.trim());
               }
             }
           } else if (typeof data.terminalContent === 'string' && data.terminalContent.trim()) {
@@ -2819,7 +2873,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
               const liveSteps = streamingThoughtSteps.length > 0
                 ? streamingThoughtSteps
                 : (streamingReasoning.trim() ? [{ step: 1, content: streamingReasoning }] : []);
-              const isActivelyThinking = hasStreamingThoughts && !streamingContent.trim();
+              const isActivelyThinking = hasStreamingThoughts && (!streamingContent.trim() || liveSteps.length > 0);
               const isThinkingPanelOpen = streamingReasoningOpen ?? isActivelyThinking;
               return (
               <div className="flex flex-col items-start mb-3">
@@ -3068,6 +3122,18 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
                         <option value="low">推理: 低</option>
                         <option value="off">推理: 关</option>
                       </select>
+                      <button
+                        type="button"
+                        disabled={isStreaming || isChatInputDisabled}
+                        onClick={() => {
+                          setInputValue(prev => (prev.trim().startsWith('/plan') ? prev : `/plan ${prev.trim()}`));
+                          requestAnimationFrame(() => { autoResizeChatInput(); chatInputRef.current?.focus(); });
+                        }}
+                        title="进入 DSH 0.3.0 原生 /plan 任务规划模式（先勘察并制定详细方案，确认后再执行）"
+                        className="rounded-md border border-scholar-700/80 bg-scholar-900/70 px-1.5 py-0.5 text-[10px] text-scholar-300 hover:border-accent/50 hover:text-accent transition-colors disabled:opacity-40"
+                      >
+                        /plan 规划
+                      </button>
                       <button
                         type="button"
                         disabled={isStreaming || isChatInputDisabled}

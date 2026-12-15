@@ -12,6 +12,8 @@ export interface LoginProfile {
   username: string;
   hasSavedPassword: boolean;
   hasSavedTotp: boolean;
+  favorite?: boolean;
+  fingerprint?: string;
   lastUsedAt?: number;
 }
 
@@ -94,6 +96,8 @@ export async function listLoginProfiles(): Promise<LoginProfile[]> {
         username: p.username,
         hasSavedPassword: !!p.hasSavedPassword,
         hasSavedTotp: !!p.hasSavedTotp,
+        ...(p.favorite ? { favorite: true } : {}),
+        ...(typeof p.fingerprint === 'string' && p.fingerprint ? { fingerprint: p.fingerprint } : {}),
         lastUsedAt: p.lastUsedAt,
       }));
     } catch { /* 桌面通道失败则退回 localStorage */ }

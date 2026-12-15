@@ -6,6 +6,7 @@ export function normalizeConversationContextKey(value: unknown, fallback = ''): 
 
 export function buildDshConversationKey(input: {
   sshSessionId?: string;
+  connectionKey?: string;
   conversationContextId?: unknown;
   conversationId?: unknown;
   requestId: string;
@@ -14,5 +15,6 @@ export function buildDshConversationKey(input: {
     ? `saved-${input.conversationId}`
     : `request-${input.requestId}`;
   const context = normalizeConversationContextKey(input.conversationContextId, fallback);
-  return `${input.sshSessionId || 'local'}:${context}`;
+  const stableScope = normalizeConversationContextKey(input.connectionKey, '');
+  return `${stableScope || input.sshSessionId || 'local'}:${context}`;
 }

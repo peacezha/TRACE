@@ -39,11 +39,13 @@ import WorkbenchSidebar from '../components/WorkbenchSidebar';
 import type { AllClusterJobsEntry } from '../hooks/useAllClusterJobs';
 import { LanguageToggle } from '../i18n';
 import { createTask, exportTask, openTask, useLab, type LabLayoutMode } from './store';
+import { resolveTaskClusterBinding } from './taskClusterSync';
 import { LAB_VERSION } from './version';
 
 type Props = React.ComponentProps<typeof WorkbenchSidebar> & {
   onOpenAiSettings: () => void;
   onSaveTask: () => Promise<void>;
+  onSyncClusterConversations?: () => Promise<void>;
   fileTransferOpen?: boolean;
   clusterJobsBySession?: Record<string, AllClusterJobsEntry>;
   onOpenClusterJobs?: (sessionId: string) => void;
@@ -79,6 +81,7 @@ export default function LabSidebar(props: Props) {
   const [name, setName] = useState('');
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const [saveError, setSaveError] = useState('');
+  const [syncingCluster, setSyncingCluster] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const saving = useRef(false);
 
@@ -414,6 +417,22 @@ export default function LabSidebar(props: Props) {
                 <div className="lab-section-title">
                   <h2>任务 <small>{projectTasks.length}</small></h2>
                   <div className="lab-section-actions">
+                    {props.onSyncClusterConversations && (props.connectedComputeCount ?? 0) > 0 && (
+                      <button
+                        type="button"
+                        className="lab-icon-button"
+                        disabled={syncingCluster}
+                        title="与已连接集群双向同步对话"
+                        aria-label="与已连接集群双向同步对话"
+                        onClick={() => {
+                          if (syncingCluster) return;
+                          setSyncingCluster(true);
+                          void props.onSyncClusterConversations?.().finally(() => setSyncingCluster(false));
+                        }}
+                      >
+                        <RefreshCw size={14} className={syncingCluster ? 'animate-spin' : undefined} />
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="lab-icon-button"
@@ -446,12 +465,17 @@ export default function LabSidebar(props: Props) {
                         </h3>
                         {tasks.map(item => {
                           const isDeleting = confirmDeleteTaskId === item.id;
+                          const boundCluster = resolveTaskClusterBinding(item, state.storageIdentities);
+                          const clusterHint = boundCluster
+                            ? `${boundCluster.label || `${boundCluster.username}@${boundCluster.host}`}${item.clusterSyncedAt ? ' · 已同步集群' : ''}`
+                            : '';
                           return (
                             <div key={item.id} className="lab-task-row" data-current={item.id === state.taskId ? 'true' : undefined}>
                               <button
                                 type="button"
                                 className="lab-task"
                                 aria-current={item.id === state.taskId ? 'true' : undefined}
+                                title={clusterHint ? `${item.title || '未命名任务'}（${clusterHint}）` : (item.title || '未命名任务')}
                                 onClick={() => selectTask(item.id)}
                               >
                                 {status === 'done'
@@ -461,8 +485,13 @@ export default function LabSidebar(props: Props) {
                                     : status === 'waiting'
                                       ? <Clock3 size={14} />
                                       : <Circle size={11} />}
-                                <span className="lab-task-name" title={item.title}>
-                                  {item.title || '未命名任务'}
+                                <span className="lab-task-name min-w-0 flex flex-col items-start">
+                                  <span className="truncate w-full text-left">{item.title || '未命名任务'}</span>
+                                  {boundCluster && (
+                                    <span className="truncate w-full text-left text-[10px] opacity-65">
+                                      {boundCluster.label || `${boundCluster.username}@${boundCluster.host}`}
+                                    </span>
+                                  )}
                                 </span>
                                 <time dateTime={item.updatedAt}>
                                   {new Date(item.updatedAt).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' })}

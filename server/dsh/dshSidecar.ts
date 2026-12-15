@@ -15,7 +15,7 @@ import path from 'node:path';
 import { load as yamlLoad, dump as yamlDump } from 'js-yaml';
 import { APP_ROOT, DATA_ROOT, dataPath, ensureDir } from '../paths';
 import { terminateProcessTree } from '../processTree';
-import { repairInvalidDeepSeekBaseUrlSetting } from './dshConfigSafety';
+import { repairConflictingDeepSeekThinkingSetting, repairInvalidDeepSeekBaseUrlSetting } from './dshConfigSafety';
 import { writeFileAtomic0600 } from './fileUtils';
 import { DshSdkClient, type DshReasoningEffort } from './dshSdkClient';
 
@@ -48,6 +48,8 @@ export interface EnsureSidecarOptions {
   reasoningEffort?: DshReasoningEffort;
   /** 0.3.0-rc.1 待办清单未更新提醒开关（映射到 tool-todo.reminder.enabled）。 */
   todoReminder?: boolean;
+  /** 后台作业自动续跑等场景保留当前已就绪 sidecar 的 reasoningEffort / todoReminder，不因缺省值触发重启。 */
+  preserveActiveRuntimeTuning?: boolean;
 }
 
 // 显式 undefined 的判别联合：项目 tsconfig 未开 strict，属性在两个分支都直接可访问，
@@ -313,7 +315,22 @@ async function waitForStoppedProcess(proc: ChildProcess | undefined): Promise<vo
 }
 
 async function ensureConfiguredSidecar(opts: EnsureSidecarOptions): Promise<EnsureSidecarResult> {
-  const normalized = normalizeOptionsForFingerprint(opts);
+  // 后台作业自动续跑（preserveActiveRuntimeTuning）或调用方未指定推理档位/提醒开关时，
+  // 若当前 sidecar 已就绪，沿用其活跃配置，避免 max<->default 来回重启销毁实时会话。
+  const effectiveOpts: EnsureSidecarOptions = (status === 'ready' && activeNormalizedConfig)
+    ? {
+        ...opts,
+        reasoningEffort: opts.reasoningEffort ?? (
+          (opts.preserveActiveRuntimeTuning || activeNormalizedConfig.reasoningEffort)
+            ? (activeNormalizedConfig.reasoningEffort as DshReasoningEffort | undefined)
+            : undefined
+        ),
+        todoReminder: opts.todoReminder !== undefined
+          ? opts.todoReminder
+          : (opts.preserveActiveRuntimeTuning ? activeNormalizedConfig.todoReminder : opts.todoReminder),
+      }
+    : opts;
+  const normalized = normalizeOptionsForFingerprint(effectiveOpts);
   const fingerprint = createHash('sha256').update(JSON.stringify(normalized)).digest('hex');
   const normalizedSummary = {
     provider: normalized.provider,
@@ -353,8 +370,8 @@ async function ensureConfiguredSidecar(opts: EnsureSidecarOptions): Promise<Ensu
     stopSidecar();
     await waitForStoppedProcess(previous);
   }
-  lastOptions = opts;
-  const result = await ensureLoop(opts);
+  lastOptions = effectiveOpts;
+  const result = await ensureLoop(effectiveOpts);
   if (result.ok) {
     activeOptionsFingerprint = fingerprint;
     activeNormalizedConfig = normalizedSummary;
@@ -639,9 +656,14 @@ async function provision(opts: EnsureSidecarOptions): Promise<{ ok: true; reason
   // known unsafe legacy state (an API key pasted into baseURL) before booting,
   // otherwise every request fails and the secret is copied into DSH history.
   try {
-    const repair = repairInvalidDeepSeekBaseUrlSetting(path.join(dshHome, 'settings.yaml'));
+    const settingsPath = path.join(dshHome, 'settings.yaml');
+    const repair = repairInvalidDeepSeekBaseUrlSetting(settingsPath);
     if (repair.changed) {
       console.warn('[dsh-sidecar] 已移除无效的 DeepSeek baseURL；将使用 TRACE 中配置的接口地址');
+    }
+    const thinkingRepair = repairConflictingDeepSeekThinkingSetting(settingsPath, opts.reasoningEffort);
+    if (thinkingRepair.changed) {
+      console.warn('[dsh-sidecar] 已移除冲突的 llm-deepseek.thinking=disabled 以启用 DSH 深度推理');
     }
   } catch (err) {
     console.warn('[dsh-sidecar] DSH 设置安全检查失败（继续启动）: %s', err instanceof Error ? err.message : String(err));
@@ -689,6 +711,17 @@ async function provision(opts: EnsureSidecarOptions): Promise<{ ok: true; reason
     if (seenSkillDirs.has(key)) continue;
     seenSkillDirs.add(key);
     materializedSkillDirs.push(materialized);
+  }
+  const dshBin = resolveBundledDshBinForRoot(APP_ROOT);
+  const dshPresetSkills = dshBin
+    ? path.resolve(path.dirname(dshBin), '..', 'node_modules', '@deepseek-ai', 'dsh-agent-preset', 'skills')
+    : '';
+  if (dshPresetSkills && fs.existsSync(dshPresetSkills)) {
+    const presetKey = process.platform === 'win32' ? dshPresetSkills.toLowerCase() : dshPresetSkills;
+    if (!seenSkillDirs.has(presetKey)) {
+      seenSkillDirs.add(presetKey);
+      materializedSkillDirs.push(dshPresetSkills);
+    }
   }
   const resolvedBaseUrl = opts.traceBaseUrl || defaultTraceBaseUrl();
   const pluginConfig: Record<string, unknown> = {

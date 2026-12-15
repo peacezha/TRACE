@@ -23,4 +23,21 @@ describe('dsh conversation scope', () => {
   it('removes control characters from a client context key', () => {
     expect(normalizeConversationContextKey(' chat\u0000-key\n')).toBe('chat-key');
   });
+
+  it('uses stable connectionKey over ephemeral sshSessionId so reconnects keep the same DSH session key', () => {
+    const beforeReconnect = buildDshConversationKey({
+      sshSessionId: 'ephemeral-ssh-1',
+      connectionKey: 'tmhan26@211.69.141.131:22',
+      conversationContextId: 'ctx-uuid-12345678',
+      requestId: 'req-1',
+    });
+    const afterReconnect = buildDshConversationKey({
+      sshSessionId: 'ephemeral-ssh-2',
+      connectionKey: 'tmhan26@211.69.141.131:22',
+      conversationContextId: 'ctx-uuid-12345678',
+      requestId: 'req-2',
+    });
+    expect(beforeReconnect).toBe('tmhan26@211.69.141.131:22:ctx-uuid-12345678');
+    expect(afterReconnect).toBe(beforeReconnect);
+  });
 });

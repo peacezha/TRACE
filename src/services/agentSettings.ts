@@ -29,7 +29,7 @@ export interface AgentSettings {
   answerPolish: AgentAnswerPolish;
   /** DSH 0.3.0 推理深度档位：off / low / high / max（默认 high）。 */
   dshReasoningEffort: DshReasoningEffort;
-  /** DSH 0.3.0 待办清单进度提醒（未完成项多步未更新时自动提醒智能体核对，默认关闭）。 */
+  /** DSH 0.3.0 待办清单进度提醒（未完成项多步未更新时自动提醒智能体核对，默认开启）。 */
   dshTodoReminder: boolean;
 }
 
@@ -53,7 +53,7 @@ export function normalizeAgentSettings(value: unknown): AgentSettings {
     dshReasoningEffort: raw.dshReasoningEffort === 'off' || raw.dshReasoningEffort === 'low' || raw.dshReasoningEffort === 'max'
       ? raw.dshReasoningEffort
       : 'high',
-    dshTodoReminder: raw.dshTodoReminder === true,
+    dshTodoReminder: raw.dshTodoReminder !== false,
   };
 }
 

@@ -172,4 +172,16 @@ describe('profile-store', () => {
       totpSecret: 'JBSWY3DPEHPK3PXP',
     });
   });
+
+  it('preserves trusted fingerprint when saving profile metadata without a fingerprint field', async () => {
+    const files = createMemoryFiles();
+    const safeStorage = createSafeStorage();
+    const store = createProfileStore({ safeStorage, files, filePath: 'profiles.json' });
+
+    await store.save({ id: 'hpc.test:22:lin', name: 'NCPGR', group: 'default', host: 'hpc.test', port: 22, username: 'lin', password: 'secret' });
+    store.trustFingerprint('hpc.test:22:lin', 'sha256:trusted-fp');
+    await store.save({ id: 'hpc.test:22:lin', name: 'NCPGR', group: 'default', host: 'hpc.test', port: 22, username: 'lin', lastUsedAt: 999999 });
+
+    expect(store.list()[0].fingerprint).toBe('sha256:trusted-fp');
+  });
 });

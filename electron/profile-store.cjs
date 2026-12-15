@@ -13,7 +13,7 @@ function createProfileStore({ safeStorage, files, filePath }) {
     const byKey = new Map();
     let changed = false;
     for (const p of profiles) {
-      const key = `${p.host}:${p.port}:${p.username}`;
+      const key = `${String(p.host || '').trim().toLowerCase()}:${Number(p.port) || 22}:${String(p.username || '').trim()}`;
       const existing = byKey.get(key);
       if (!existing) {
         byKey.set(key, p);
@@ -112,7 +112,7 @@ function createProfileStore({ safeStorage, files, filePath }) {
         favorite: profile.favorite || false,
         defaultLocalPath: profile.defaultLocalPath,
         defaultRemotePath: profile.defaultRemotePath,
-        fingerprint: profile.fingerprint,
+        fingerprint: profile.fingerprint ?? existing?.fingerprint,
         lastUsedAt: profile.lastUsedAt,
         encryptedPassword: encryptedSecret(profile.password, existing?.encryptedPassword),
         encryptedTotpSecret: encryptedSecret(profile.totpSecret, existing?.encryptedTotpSecret),

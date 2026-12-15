@@ -3,6 +3,14 @@ import type { Message } from '../App';
 
 export type LabLayoutMode = 'all' | 'focus' | 'results';
 
+export type TaskClusterBinding = {
+  profileId: string;
+  host: string;
+  port: number;
+  username: string;
+  label?: string;
+};
+
 export type LabTask = {
   id: string;
   projectId: string;
@@ -10,12 +18,18 @@ export type LabTask = {
   status: 'ready' | 'running' | 'waiting' | 'done';
   notes: string;
   todos: { id: string; text: string; done: boolean }[];
+  /** Durable cluster identity this conversation belongs to (survives offline / restarts / reconnects). */
+  clusterBinding?: TaskClusterBinding;
+  /** ISO timestamp of last confirmed sync to cluster ~/trace_lab_conversations. */
+  clusterSyncedAt?: string;
   snapshot?: {
     messages: Message[];
     activeConversationId: string | null;
     conversationContextId: string;
     conversationSummary: string;
     sessionId: string;
+    /** Persisted DSH SDK session ID for seamless context continuity on task switch/reconnect. */
+    dshSessionId?: string;
   };
   updatedAt: string;
 };
@@ -26,6 +40,8 @@ export type LabState = {
   tasks: LabTask[];
   projectId: string;
   taskId: string;
+  /** Canonical profileId (`host:port:username`) of the user's default cluster. */
+  defaultClusterProfileId?: string;
   storageIdentities?: Record<string, string>;
 };
 

@@ -45,12 +45,12 @@ describe('dshTranslate (sdk SessionEvent)', () => {
     expect(state.lastAssistantText).toBe('，世界');
   });
 
-  it('emits reasoning blocks as reasoning events without touching accumulated text', () => {
+  it('emits reasoning blocks before content events without touching accumulated text', () => {
     const { sent, translator, state } = setup();
     translator.translateEvent(sdkEvent({ type: 'assistant/message', data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'reasoning', text: '先想' }, { type: 'text', text: '再说' }] } } }), state);
     expect(sent).toEqual([
-      { type: 'content', content: '再说' },
       { type: 'reasoning', content: '先想' },
+      { type: 'content', content: '再说' },
     ]);
     expect(state.accumulatedText).toBe('再说');
   });
@@ -288,6 +288,18 @@ describe('dshTranslate (sdk SessionEvent)', () => {
       name: 'run_command',
       result: 'JOBID 123 RUN',
       failed: false,
+    }));
+  });
+
+  it('translates DSH 0.3.0 plan/mode events into dsh_plan_mode and status updates', () => {
+    const { sent, translator, state } = setup();
+    translator.translateEvent(sdkEvent({ type: 'plan/mode', data: { active: true } }), state);
+    translator.translateEvent(sdkEvent({ type: 'plan/mode', data: { active: false } }), state);
+    expect(sent).toContainEqual({ type: 'dsh_plan_mode', active: true });
+    expect(sent).toContainEqual({ type: 'dsh_plan_mode', active: false });
+    expect(sent).toContainEqual(expect.objectContaining({
+      type: 'status',
+      message: expect.stringContaining('规划模式'),
     }));
   });
 });

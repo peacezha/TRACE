@@ -231,6 +231,7 @@ async function runResume(evt: ResumeJobEvent, binding: JobAgentBinding, deps: Re
     provider: 'deepseek-official',
     model: binding.profile?.model || 'deepseek-v4-pro',
     traceBaseUrl: deps.traceBaseUrl,
+    preserveActiveRuntimeTuning: true,
   });
   if (!sidecar.ok) {
     console.warn('[dsh-resume] sidecar 不可用，跳过作业 %s 唤醒: %s', evt.jobId, sidecar.reason || 'unknown');

@@ -522,13 +522,17 @@ const appendJobResumeConversation = async (
   conversationId: string,
   messages: Array<{ role: string; content: string; thoughtSteps?: Array<{ step: number; content: string }> }>,
   sessionId?: string,
+  extra?: { dshSessionId?: string },
 ): Promise<boolean> => {
   try {
     let store: AnyConversationStore = localConversationStore;
     if (sessionId && sessionId !== 'local-workbench') {
+      if (hasKnownSession(sessionId) && !hasSession(sessionId)) {
+        await ensureSessionConnected(sessionId, 10_000).catch(() => undefined);
+      }
       const s = getSession(sessionId);
       if (!s) return false;
-      store = clusterArchives(s);
+      store = await ensureClusterArchives(s);
     }
     const record = await store.get(conversationId);
     if (!record) return false;
@@ -537,6 +541,9 @@ const appendJobResumeConversation = async (
         const plan = findLatestAgentPlanCheckpoint([message]);
         if (plan) record.messages = upsertAgentPlanCheckpoint(record.messages as AIMessage[], plan);
       } else (record.messages as AIMessage[]).push(message);
+    }
+    if (extra?.dshSessionId) {
+      (record as ConversationRecord).dshSessionId = extra.dshSessionId;
     }
     await store.save(enrichConversation(record as ConversationRecord));
     return true;
@@ -547,10 +554,13 @@ const appendJobResumeConversation = async (
 };
 
 async function readJobResumeConversation(conversationId: string, sessionId: string): Promise<{ messages: AIMessage[]; summary?: string } | null> {
+  if (hasKnownSession(sessionId) && !hasSession(sessionId)) {
+    await ensureSessionConnected(sessionId, 10_000).catch(() => undefined);
+  }
   const s = getSession(sessionId);
   if (!s) return null;
   try {
-    const store = clusterArchives(s);
+    const store = await ensureClusterArchives(s);
     const record = await store.get(conversationId);
     return record ? { messages: record.messages as AIMessage[], summary: record.summary } : null;
   } catch (err) {
@@ -2026,6 +2036,52 @@ function clusterArchives(s: ActiveSession): ClusterConversationStore {
   return store;
 }
 
+/** 异步获取集群对话存储：若 SFTP 子系统尚未打开或中途断开，自动通过 ensureSftp() 重建。 */
+async function ensureClusterArchives(s: ActiveSession): Promise<ClusterConversationStore> {
+  const sftp = await s.cluster.ensureSftp();
+  let store = conversationStores.get(sftp);
+  if (!store) {
+    store = new ClusterConversationStore(new SftpFileService(sftp, s.home, s.cluster.exec.bind(s.cluster)), s.home);
+    conversationStores.set(sftp, store);
+  }
+  return store;
+}
+
+interface ConversationClusterBinding {
+  profileId: string;
+  host: string;
+  port: number;
+  username: string;
+  label?: string;
+}
+
+function clusterBindingForSession(s: ActiveSession): ConversationClusterBinding {
+  const host = String(s.info.host || '').trim();
+  const port = Number(s.info.port) || 22;
+  const username = String(s.info.username || '').trim();
+  return {
+    profileId: `${host.toLowerCase()}:${port}:${username}`,
+    host,
+    port,
+    username,
+    label: `${username}@${host}`,
+  };
+}
+
+function normalizeClusterBinding(value: unknown): ConversationClusterBinding | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const raw = value as Record<string, unknown>;
+  const host = typeof raw.host === 'string' ? raw.host.trim() : '';
+  const username = typeof raw.username === 'string' ? raw.username.trim() : '';
+  if (!host || !username) return undefined;
+  const port = Number(raw.port) || 22;
+  const profileId = typeof raw.profileId === 'string' && raw.profileId.trim()
+    ? raw.profileId.trim()
+    : `${host.toLowerCase()}:${port}:${username}`;
+  const label = typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : `${username}@${host}`;
+  return { profileId, host, port, username, label };
+}
+
 function conversationSaveError(res: Response, error: unknown) {
   if (error instanceof ConversationStorageError) {
     const { reason, stage, message } = error;
@@ -2040,6 +2096,8 @@ function conversationSaveError(res: Response, error: unknown) {
 interface ConversationRecord {
   id: string;
   contextKey?: string;
+  dshSessionId?: string;
+  clusterBinding?: ConversationClusterBinding;
   /** 对话归属的计算目标：'local-workbench' 或集群 sessionId；旧记录缺省按本地处理。 */
   scopeKey?: string;
   title: string;
@@ -2052,15 +2110,31 @@ interface ConversationRecord {
   updatedAt: number;
 }
 
-function clusterConversationStoreFor(req: Request): ClusterConversationStore | undefined {
-  const sessionId = resolveRequestSessionId({
+async function resolveClusterConversationTarget(req: Request): Promise<{ store: ClusterConversationStore; sessionId: string; session: ActiveSession } | undefined> {
+  const headerOrCookie = resolveRequestSessionId({
     cookie: (req.session as any)?.sshSessionId,
     header: req.get('X-SSH-Session-Id'),
     auth: undefined,
-  }, id => sessions.has(id));
-  const s = sessionId ? getSession(sessionId) : undefined;
+  }, id => hasKnownSession(id));
+  if (!headerOrCookie) return undefined;
+  if (!hasSession(headerOrCookie)) {
+    await ensureSessionConnected(headerOrCookie, 12_000).catch(() => undefined);
+  }
+  const s = getSession(headerOrCookie);
   if (!s) return undefined;
-  return clusterArchives(s);
+  try {
+    const store = await ensureClusterArchives(s);
+    return { store, sessionId: headerOrCookie, session: s };
+  } catch (error) {
+    if ((error as Error)?.message === 'SFTP is not ready') return undefined;
+    console.warn('[conversations] ensureClusterArchives failed: %s', error instanceof Error ? error.message : String(error));
+    return undefined;
+  }
+}
+
+async function clusterConversationStoreFor(req: Request): Promise<ClusterConversationStore | undefined> {
+  const target = await resolveClusterConversationTarget(req);
+  return target?.store;
 }
 
 /** 对话读写的统一形状：本地库与集群远程库同构。 */
@@ -2078,25 +2152,33 @@ function conversationScopeKey(req: Request): string {
 /**
  * 对话按计算目标物理分存：
  * - 本地工作台 → 本机数据目录（LocalConversationStore）；
- * - 集群目标且会话在线 → 写入该集群的 ~/trace_conversations（ClusterConversationStore），
- *   本地不再留副本，换机登录同一集群也能看到同样的对话；
- * - 集群目标但会话不在线 → 返回 null（调用方按"未连接"回应，不悄悄落到本地）。
+ * - 集群目标且会话在线 → 写入该集群的 ~/trace_lab_conversations（ClusterConversationStore），
+ *   跨设备登录同一集群也能看到同样的对话；
+ * - 集群目标但会话不在线 → 自动尝试重连与重建 SFTP；仍不可用则返回 null。
  */
-function conversationStoreFor(req: Request): AnyConversationStore | null {
-  const scope = conversationScopeKey(req);
-  return conversationStoreForTarget(scope === 'local-workbench' ? undefined : scope);
-}
-
-function conversationStoreForTarget(sessionId: string | undefined): AnyConversationStore | null {
-  if (!sessionId) return PUBLIC_WORKER ? null : localConversationStore;
+async function resolveConversationStoreForTarget(sessionId: string | undefined): Promise<{ store: AnyConversationStore; session?: ActiveSession } | null> {
+  if (!sessionId || sessionId === 'local-workbench') {
+    return PUBLIC_WORKER ? null : { store: localConversationStore };
+  }
+  if (hasKnownSession(sessionId) && !hasSession(sessionId)) {
+    await ensureSessionConnected(sessionId, 12_000).catch(() => undefined);
+  }
   const s = getSession(sessionId);
   if (!s) return null;
   try {
-    return clusterArchives(s);
+    const store = await ensureClusterArchives(s);
+    return { store, session: s };
   } catch (error) {
-    if ((error as Error)?.message === 'SFTP is not ready') return null;
+    const msg = (error as Error)?.message || '';
+    if (msg === 'SFTP is not ready' || /not connected|closed|sftp/i.test(msg)) return null;
     throw error;
   }
+}
+
+async function resolveConversationStoreFor(req: Request): Promise<{ store: AnyConversationStore; session?: ActiveSession; scope: string } | null> {
+  const scope = conversationScopeKey(req);
+  const resolved = await resolveConversationStoreForTarget(scope === 'local-workbench' ? undefined : scope);
+  return resolved ? { ...resolved, scope } : null;
 }
 
 function enrichConversation(record: ConversationRecord): ConversationRecord {
@@ -2113,7 +2195,7 @@ function enrichConversation(record: ConversationRecord): ConversationRecord {
 
 /** 空的本地库首次连接旧集群时导入远程记录；不删除远程副本。 */
 async function importClusterConversations(req: Request): Promise<void> {
-  const clusterStore = clusterConversationStoreFor(req);
+  const clusterStore = await clusterConversationStoreFor(req);
   if (!clusterStore) return;
   for (const summary of await clusterStore.list()) {
     try {
@@ -2125,28 +2207,29 @@ async function importClusterConversations(req: Request): Promise<void> {
 }
 
 app.post('/api/conversations', async (req, res) => {
-  const reqScope = conversationScopeKey(req);
-  if (reqScope && reqScope !== 'local-workbench' && hasKnownSession(reqScope) && !hasSession(reqScope)) {
-    await ensureSessionConnected(reqScope, 12_000);
-  }
-  const store = conversationStoreFor(req);
-  if (!store) {
+  const resolved = await resolveConversationStoreFor(req);
+  if (!resolved) {
     res.status(409).json({ success: false, error: '目标集群当前未连接，对话无法写入；请重新连接后再试' });
     return;
   }
   try {
-    const { title, messages, clusterInfo, contextKey } = req.body || {};
+    const { title, messages, clusterInfo, contextKey, dshSessionId, clusterBinding } = req.body || {};
     const id = createSessionId();
+    const effectiveBinding = resolved.session
+      ? clusterBindingForSession(resolved.session)
+      : normalizeClusterBinding(clusterBinding);
     const record = enrichConversation({
       id,
       contextKey: normalizeConversationContextKey(contextKey, `saved-${id}`),
-      scopeKey: conversationScopeKey(req),
+      ...(typeof dshSessionId === 'string' && dshSessionId.trim() ? { dshSessionId: dshSessionId.trim() } : {}),
+      ...(effectiveBinding ? { clusterBinding: effectiveBinding } : {}),
+      scopeKey: resolved.scope,
       title: title || '新对话',
       messages: Array.isArray(messages) ? messages : [],
       createdAt: Date.now(),
       updatedAt: Date.now(),
     });
-    await store.save(record);
+    await resolved.store.save(record);
     res.json({ success: true, conversation: { ...record, summary: record.summary || '', clusterInfo } });
   } catch (err) {
     conversationSaveError(res, err);
@@ -2167,17 +2250,17 @@ registerClusterConversationRoutes(app, {
 // 集群不在线时返回 connected:false + 空列表，不回退到本地（物理分离不混淆）
 app.get('/api/conversations', async (req, res) => {
   const scope = typeof req.query.scope === 'string' ? req.query.scope : '';
-  const store = conversationStoreFor(req);
-  if (!store) {
+  const resolved = await resolveConversationStoreFor(req);
+  if (!resolved) {
     res.json({ success: true, connected: false, conversations: [] });
     return;
   }
   try {
-    let conversations = await store.list();
+    let conversations = await resolved.store.list();
     if (!PUBLIC_WORKER && conversations.length === 0 && (!scope || scope === 'local-workbench')) {
       // 仅本地工作台保留旧版本"首次连接旧集群导入远程记录"的迁移行为
       await importClusterConversations(req);
-      conversations = await store.list();
+      conversations = await resolved.store.list();
     }
     if (!PUBLIC_WORKER && (scope === 'local-workbench' || !scope)) {
       conversations = filterConversationsByScope(conversations, 'local-workbench');
@@ -2206,7 +2289,7 @@ app.get('/api/conversations/all', async (_req, res) => {
       jobs.push((async () => {
         let list: Awaited<ReturnType<ClusterConversationStore['list']>> | null = null;
         try {
-          const store = clusterArchives(s);
+          const store = await ensureClusterArchives(s);
           list = await Promise.race([
             store.list(),
             new Promise<never>((_, reject) => setTimeout(() => reject(new Error('cluster conversation list timeout')), 20_000)),
@@ -2230,13 +2313,13 @@ app.get('/api/conversations/all', async (_req, res) => {
 });
 
 app.get('/api/conversations/:id', async (req, res) => {
-  const store = conversationStoreFor(req);
-  if (!store) {
+  const resolved = await resolveConversationStoreFor(req);
+  if (!resolved) {
     res.status(409).json({ success: false, error: '目标集群当前未连接，无法读取该对话' });
     return;
   }
   try {
-    const record = await store.get(String(req.params.id));
+    const record = await resolved.store.get(String(req.params.id));
     if (!record) {
       res.status(404).json({ success: false, error: '对话不存在' });
       return;
@@ -2248,13 +2331,13 @@ app.get('/api/conversations/:id', async (req, res) => {
 });
 
 app.delete('/api/conversations/:id', async (req, res) => {
-  const store = conversationStoreFor(req);
-  if (!store) {
+  const resolved = await resolveConversationStoreFor(req);
+  if (!resolved) {
     res.status(409).json({ success: false, error: '目标集群当前未连接，无法删除该对话' });
     return;
   }
   try {
-    await store.remove(String(req.params.id));
+    await resolved.store.remove(String(req.params.id));
     res.json({ success: true });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || String(err) });
@@ -2262,18 +2345,14 @@ app.delete('/api/conversations/:id', async (req, res) => {
 });
 
 app.put('/api/conversations/:id', async (req, res) => {
-  const reqScope = conversationScopeKey(req);
-  if (reqScope && reqScope !== 'local-workbench' && hasKnownSession(reqScope) && !hasSession(reqScope)) {
-    await ensureSessionConnected(reqScope, 12_000);
-  }
-  const store = conversationStoreFor(req);
-  if (!store) {
+  const resolved = await resolveConversationStoreFor(req);
+  if (!resolved) {
     res.status(409).json({ success: false, error: '目标集群当前未连接，无法保存该对话' });
     return;
   }
   try {
-    const existing = await store.get(String(req.params.id));
-    const { title, messages, contextKey, allowTruncate } = req.body || {};
+    const existing = await resolved.store.get(String(req.params.id)) as ConversationRecord | undefined;
+    const { title, messages, contextKey, dshSessionId, clusterBinding, allowTruncate } = req.body || {};
     if (!existing && (!Array.isArray(messages) || messages.length === 0)) {
       res.status(404).json({ success: false, error: '对话不存在，恢复保存需要完整消息快照' });
       return;
@@ -2283,11 +2362,11 @@ app.put('/api/conversations/:id', async (req, res) => {
     // 若服务端已有更长的前缀一致消息链且客户端未显式请求截断，保留服务端最新消息链并回传给前端同步。
     const mergedResult = Array.isArray(messages)
       ? mergeConversationMessagesForSave(
-          (existing as ConversationRecord | undefined)?.messages,
+          existing?.messages,
           messages,
           { allowTruncate: Boolean(allowTruncate) },
         )
-      : { messages: (existing as ConversationRecord | undefined)?.messages || [], mergedFromServer: false };
+      : { messages: existing?.messages || [], mergedFromServer: false };
     if (mergedResult.mergedFromServer) {
       console.log(
         '[conversations] preserved %d server-appended messages against stale PUT (%d -> %d) for id=%s',
@@ -2297,24 +2376,32 @@ app.put('/api/conversations/:id', async (req, res) => {
         String(req.params.id),
       );
     }
+    const effectiveBinding = resolved.session
+      ? clusterBindingForSession(resolved.session)
+      : (normalizeClusterBinding(clusterBinding) || existing?.clusterBinding);
+    const effectiveDshSessionId = (typeof dshSessionId === 'string' && dshSessionId.trim())
+      ? dshSessionId.trim()
+      : existing?.dshSessionId;
     // Auto-save is deliberately idempotent. A prior version could retain an
     // activeConversationId after the backing cluster file was moved, an index
     // was rebuilt, or the target reconnected; returning 404 then made every
     // subsequent save fail forever. Recreate the same safe id from the latest
     // in-memory snapshot instead of requiring manual conversation recovery.
     const record = enrichConversation({
-      ...(existing as ConversationRecord | undefined),
+      ...existing,
       id: String(req.params.id),
-      contextKey: (existing as ConversationRecord | undefined)?.contextKey
+      contextKey: existing?.contextKey
         || normalizeConversationContextKey(contextKey, `saved-${req.params.id}`),
+      ...(effectiveDshSessionId ? { dshSessionId: effectiveDshSessionId } : {}),
+      ...(effectiveBinding ? { clusterBinding: effectiveBinding } : {}),
       // 旧记录没有 scopeKey：首次保存时按当前请求的计算目标补齐
-      scopeKey: (existing as ConversationRecord | undefined)?.scopeKey || conversationScopeKey(req),
-      title: title || (existing as ConversationRecord | undefined)?.title || '新对话',
+      scopeKey: resolved.session ? resolved.scope : (existing?.scopeKey || resolved.scope),
+      title: title || existing?.title || '新对话',
       messages: mergedResult.messages,
-      createdAt: (existing as ConversationRecord | undefined)?.createdAt || now,
+      createdAt: existing?.createdAt || now,
       updatedAt: now,
     });
-    await store.save(record);
+    await resolved.store.save(record);
     res.json({
       success: true,
       mergedFromServer: mergedResult.mergedFromServer,
@@ -2329,21 +2416,51 @@ app.put('/api/conversations/:id', async (req, res) => {
 });
 
 app.post('/api/conversations/:id/sync', async (req, res) => {
-  const clusterStore = clusterConversationStoreFor(req);
-  if (!clusterStore) {
+  const target = await resolveClusterConversationTarget(req);
+  if (!target) {
     res.status(401).json({ success: false, error: '同步到集群需要活跃的 SSH 会话' });
     return;
   }
   try {
-    const record = await localConversationStore.get(String(req.params.id));
-    if (!record) {
+    const id = String(req.params.id);
+    const body = req.body || {};
+    const localRecord = await localConversationStore.get(id).catch(() => undefined) as ConversationRecord | undefined;
+    const inlineMessages = Array.isArray(body.messages) ? body.messages as AIMessage[] : undefined;
+    if (!localRecord && (!inlineMessages || inlineMessages.length === 0)) {
       res.status(404).json({ success: false, error: '对话不存在' });
       return;
     }
-    await clusterStore.save(record);
-    res.json({ success: true });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || String(err) });
+    const existingRemote = await target.store.get(id).catch(() => undefined) as ConversationRecord | undefined;
+    const incomingMessages = inlineMessages && inlineMessages.length > 0
+      ? inlineMessages
+      : (localRecord?.messages || []);
+    const merged = mergeConversationMessagesForSave(existingRemote?.messages, incomingMessages, { allowTruncate: false });
+    const now = Date.now();
+    const binding = clusterBindingForSession(target.session);
+    const dshSessionId = (typeof body.dshSessionId === 'string' && body.dshSessionId.trim())
+      ? body.dshSessionId.trim()
+      : (localRecord?.dshSessionId || existingRemote?.dshSessionId);
+    const record = enrichConversation({
+      ...existingRemote,
+      ...localRecord,
+      id,
+      contextKey: existingRemote?.contextKey
+        || localRecord?.contextKey
+        || normalizeConversationContextKey(body.contextKey, `saved-${id}`),
+      ...(dshSessionId ? { dshSessionId } : {}),
+      clusterBinding: binding,
+      scopeKey: target.sessionId,
+      title: (typeof body.title === 'string' && body.title.trim())
+        ? body.title.trim()
+        : (localRecord?.title || existingRemote?.title || '新对话'),
+      messages: merged.messages,
+      createdAt: existingRemote?.createdAt || localRecord?.createdAt || now,
+      updatedAt: now,
+    });
+    await target.store.save(record);
+    res.json({ success: true, mergedFromServer: merged.mergedFromServer, conversation: record });
+  } catch (err) {
+    conversationSaveError(res, err);
   }
 });
 
@@ -2564,8 +2681,10 @@ app.post('/api/ai/stream', async (req, res) => {
     abort: requestAbort,
   });
   // 若该对话正有后台作业自动续跑在执行，立即让出控制权，避免与用户新一轮追问并发冲突。
+  const streamConnectionKey = s ? `${s.info.username}@${s.info.host}:${s.info.port}` : undefined;
   const streamConversationKey = buildDshConversationKey({
     sshSessionId: sessionId || undefined,
+    connectionKey: streamConnectionKey,
     conversationContextId: req.body?.conversationContextId,
     conversationId: req.body?.conversationId,
     requestId: aiRequestId,
@@ -2698,13 +2817,21 @@ app.post('/api/ai/stream', async (req, res) => {
       : undefined;
     let fullConversationMessages: AIMessage[] = rawMessages;
     let savedMessages: AIMessage[] = [];
+    let persistedDshSessionId: string | undefined;
     let persistedConversationMemory = mergeConversationMemory({
       messages: rawMessages,
     } as ConversationWithMemory);
     if (requestedConversationId) {
-      const persistedStore = conversationStoreForTarget(sessionId);
-      const persisted = persistedStore ? await persistedStore.get(requestedConversationId).catch(() => null) : null;
+      const resolvedStore = await resolveConversationStoreForTarget(sessionId).catch(() => null);
+      let persisted = resolvedStore ? await resolvedStore.store.get(requestedConversationId).catch(() => null) : null;
+      if (!persisted && sessionId && !PUBLIC_WORKER) {
+        persisted = await localConversationStore.get(requestedConversationId).catch(() => null);
+      }
       if (persisted) {
+        const persistedRec = persisted as ConversationRecord;
+        if (typeof persistedRec.dshSessionId === 'string' && persistedRec.dshSessionId.trim()) {
+          persistedDshSessionId = persistedRec.dshSessionId.trim();
+        }
         savedMessages = messagesFromBody(persisted);
         fullConversationMessages = restoreConversationWindow(savedMessages, rawMessages);
         persistedConversationMemory = mergeConversationMemory({
@@ -2772,10 +2899,16 @@ app.post('/api/ai/stream', async (req, res) => {
     const previousAssistant = rawMessages.slice(0, -1).filter(m => m.role === 'assistant').at(-1);
     const answeringQuestion = /^(?:【需要你确认】|\[Decision needed\])/.test(previousAssistant?.content.trim() || '');
     const largeTask = requestsLargeTask(query) || (answeringQuestion && requestsLargeTask(rawMessages.filter(m => m.role === 'user').at(-2)?.content || ''));
-    const resumePlan = workflowRunContext ? undefined : resolveTurnPlan(req.body?.resumePlan, savedMessages, query);
+    const rawResumePlan = workflowRunContext ? undefined : resolveTurnPlan(req.body?.resumePlan, savedMessages, query);
+    // DSH 任务清单（source === 'dsh'）仅用于展示和进度存档，不触发强制切回原生引擎的审批劫持。
+    const resumePlan = (rawResumePlan as { source?: string } | undefined)?.source === 'dsh' ? undefined : rawResumePlan;
     const activePlanHints = nextPlanHints(resumePlan);
     const requestedEngine = String(req.body?.agentConfig?.engine || 'auto');
     const isDshSlash = requestedEngine === 'dsh' && isDshNativeSlashCommand(query);
+    const keepMultiStepOnDsh = requestedEngine === 'dsh'
+      && !resumePlan
+      && req.body?.agentConfig?.planReview !== 'always'
+      && req.body?.agentConfig?.planningPolicy !== 'always';
     const route = selectAgentEngine({
       mode,
       requestedEngine,
@@ -2784,7 +2917,7 @@ app.post('/api/ai/stream', async (req, res) => {
       connected: Boolean(s),
       hasWorkflowRunContext: Boolean(workflowRunContext),
       provider: profile.provider,
-      needsStructuredPlan: isDshSlash ? false : largeTask,
+      needsStructuredPlan: (isDshSlash || keepMultiStepOnDsh) ? false : largeTask,
       resumePlan: isDshSlash ? undefined : resumePlan,
       planReview: isDshSlash ? 'auto' : req.body?.agentConfig?.planReview,
       planningPolicy: isDshSlash ? 'auto' : req.body?.agentConfig?.planningPolicy,
@@ -2880,7 +3013,13 @@ app.post('/api/ai/stream', async (req, res) => {
         const rawEffort = req.body?.agentConfig?.dshReasoningEffort;
         const dshReasoningEffort = (rawEffort === 'off' || rawEffort === 'low' || rawEffort === 'high' || rawEffort === 'max')
           ? rawEffort : undefined;
-        const dshTodoReminder = req.body?.agentConfig?.dshTodoReminder === true;
+        const dshTodoReminder = req.body?.agentConfig?.dshTodoReminder !== false;
+        const requestedDshSessionId = typeof req.body?.dshSessionId === 'string' && req.body.dshSessionId.trim()
+          ? req.body.dshSessionId.trim()
+          : persistedDshSessionId;
+        // 若上一条系统记录来自原生引擎计划/步骤执行，说明期间发生过引擎切换，强制向 DSH 补灌近期上下文。
+        const tailSystemMsgs = fullConversationMessages.slice(-8).filter(m => m.role === 'system');
+        const hadInterveningNativeTurn = tailSystemMsgs.some(m => /^\[(?:Agent step|Agent 计划|计划进度)/.test(m.content));
         const allowedImageMimes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
         const rawDshImages = Array.isArray(req.body?.dshImages) ? req.body.dshImages.slice(0, 4) : [];
         const dshImages = rawDshImages
@@ -2910,16 +3049,17 @@ app.post('/api/ai/stream', async (req, res) => {
           userText: query,
           routingGuide: combinedDshGuide || undefined,
           summary: effectiveConversationSummary,
-          recentMessages: rawMessages.slice(-12),
+          recentMessages: fullConversationMessages,
           locale: requestLocale,
           sshSessionId: sessionId ?? undefined,
-          connectionKey: `${s.info.username}@${s.info.host}:${s.info.port}`,
+          connectionKey: streamConnectionKey,
           traceBaseUrl: `http://127.0.0.1:${PORT}`,
           workspace,
           conversationId: typeof req.body?.conversationId === 'string' ? req.body.conversationId : undefined,
+          dshSessionId: requestedDshSessionId,
+          forceHistoryReplay: hadInterveningNativeTurn,
           // dsh persists its own history. Scope that mapping to one TRACE
-          // conversation instead of the whole SSH session, otherwise separate
-          // sidebar chats silently share context.
+          // conversation + stable cluster connectionKey instead of ephemeral SSH sessionId.
           conversationKey: streamConversationKey,
           confirmationPolicy: req.body?.agentConfig?.confirmationPolicy,
           reasoningEffort: dshReasoningEffort,
@@ -3242,7 +3382,7 @@ app.post('/api/ai/stream', async (req, res) => {
         ...(activeRun.latestPlan ? [{ role: 'system', content: serializeAgentPlanCheckpoint(activeRun.latestPlan.plan) }] : []),
         ...unconsumedSteers.map(steerText => ({ role: 'user', content: steerText })),
         { role: 'assistant', content, ...(persistedThoughts.length > 0 ? { thoughtSteps: persistedThoughts } : {}) },
-      ], activeRun.sessionId).catch(err => {
+      ], activeRun.sessionId, { dshSessionId: activeRun.dshSessionId }).catch(err => {
         console.warn('[AI:%s] failed to persist detached run: %s', aiRequestId, err instanceof Error ? err.message : String(err));
       });
       finishActiveRun(activeRun, terminalKind, finalPersistedContent);
@@ -3860,7 +4000,7 @@ function launchQQBot(): boolean {
         // QQ 对话存档到当前集群的 ~/trace_conversations（与应用对话记录同库）
         const first = [...sessions.values()][0];
         if (!first) throw new Error('当前没有已连接的集群');
-        const store = clusterArchives(first);
+        const store = await ensureClusterArchives(first);
         await store.save(enrichConversation(record as ConversationRecord));
       },
       skillsDir: APP_SKILLS_DIR,

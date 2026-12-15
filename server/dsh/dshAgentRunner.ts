@@ -15,7 +15,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { bindDshSession, setDshSessionReadOnly, registerDshInteractionHandler, type DshConfirmationPolicy } from './bridgeState';
+import { bindDshSession, unbindDshSession, setDshSessionReadOnly, registerDshInteractionHandler, type DshConfirmationPolicy, type DshInteractionHandler } from './bridgeState';
 import { isClarificationRequest, normalizeQuestionAnswer, clarificationInstruction } from '../../shared/questionIntent';
 import { questionOptionDetails } from '../../shared/userQuestionMessage';
 import { getQuestionLoopGuard } from '../ai/questionLoopGuard';
@@ -56,6 +56,10 @@ export interface DshAgentOptions {
   conversationId?: string;
   /** TRACE 会话标识 → dsh sessionId 的持久化映射键 */
   conversationKey: string;
+  /** 可选：从对话存档或任务快照中恢复的已知 DSH sessionId（切换对话或重连集群后优先复用）。 */
+  dshSessionId?: string;
+  /** 若上一轮由原生引擎等外部通道执行，即使复用了旧 DSH 会话也补灌近期上下文防止断层。 */
+  forceHistoryReplay?: boolean;
   /** 可选注入的 TRACE 总调度路由卡（预匹配的正式流程、主技能与数据库/MCP 指引） */
   routingGuide?: string;
   /** 与内置 Agent 相同的命令/文件确认策略。 */
@@ -116,10 +120,100 @@ function newSessionId(): string {
   return `trace_lab-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
 }
 
-/** 识别应直通 DSH 0.3.0 session/query 的原生斜杠指令（/compact、/goal）。 */
+/** 识别应直通 DSH 0.3.0 session/query 的原生斜杠指令（/compact、/goal、/plan 及中文别名）。 */
 export function isDshNativeSlashCommand(text: string): boolean {
   const trimmed = text.trim();
-  return /^\/(?:compact|goal)(?:\s|$)/i.test(trimmed);
+  return /^\/(?:compact|goal|plan|计划|压缩|目标)(?:\s|$)/i.test(trimmed);
+}
+
+/**
+ * 构建发往 DSH 的历史对话回放文本：
+ * 先按角色过滤再截窗，避免 system 工具调用日志挤占 user/assistant 槽位导致历史上下文变空。
+ */
+export function buildDshPriorTurnsBlock(
+  recentMessages: Array<{ role: string; content: string }> | undefined,
+  zh: boolean,
+  reason: 'fresh' | 'resync' = 'fresh',
+): string {
+  if (!Array.isArray(recentMessages) || recentMessages.length <= 1) return '';
+  const historySlice = recentMessages.slice(0, -1);
+  const dialogTurns = historySlice
+    .filter(m => (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
+    .slice(-14);
+  if (dialogTurns.length === 0) return '';
+
+  // 从历史中抽取少量高价值执行线索（任务清单、目标、作业号、工具关键输出），避免完全丢失已执行状态。
+  const traceHints = historySlice
+    .filter(m => m.role === 'system' && typeof m.content === 'string' && m.content.trim())
+    .filter(m => /(?:📋|🎯|Agent 计划|计划进度|Job <\d+>|Submitted batch job|\[AI 执行命令\]|\[🔧)/.test(m.content))
+    .slice(-6)
+    .map(m => m.content.trim().replace(/\s+/g, ' ').slice(0, 220));
+
+  const maxTotalChars = 14_000;
+  const formatted: string[] = [];
+  let usedChars = 0;
+  for (let idx = dialogTurns.length - 1; idx >= 0; idx--) {
+    const m = dialogTurns[idx];
+    const fromEnd = dialogTurns.length - 1 - idx;
+    const perMsgLimit = fromEnd < 2 ? 2_400 : 1_000;
+    const label = m.role === 'user' ? (zh ? '用户' : 'User') : 'Assistant';
+    const body = m.content.trim().slice(0, perMsgLimit);
+    const entry = `[${label}]\n${body}`;
+    if (usedChars + entry.length > maxTotalChars && formatted.length >= 2) break;
+    formatted.unshift(entry);
+    usedChars += entry.length + 2;
+  }
+  const traceSection = traceHints.length > 0
+    ? (zh
+        ? `\n\n[近期执行与计划轨迹摘要]\n${traceHints.map(line => `- ${line}`).join('\n')}`
+        : `\n\n[Recent execution & plan trace]\n${traceHints.map(line => `- ${line}`).join('\n')}`)
+    : '';
+  const header = reason === 'resync'
+    ? (zh
+        ? '\n\n以下是本对话近期补充的上下文记录（含其他引擎或已保存的历史轮次，请严格基于此无缝衔接）：\n'
+        : '\n\nRecent conversation turns added since the last DSH turn (continue seamlessly from this context):\n')
+    : (zh
+        ? '\n\n以下是本对话之前的近期上下文（会话重建或切换后恢复，请务必延续此上下文，不要当成全新对话）：\n'
+        : '\n\nRecent conversation context from earlier turns in this conversation (continue seamlessly; do not treat this as a brand-new conversation):\n');
+  return `${header}${formatted.join('\n\n')}${traceSection}`;
+}
+
+function resolveMappedSessionId(
+  sessionMap: Record<string, string>,
+  opts: Pick<DshAgentOptions, 'dshSessionId' | 'conversationKey' | 'sshSessionId' | 'workspace'>,
+): string | undefined {
+  const explicit = typeof opts.dshSessionId === 'string' ? opts.dshSessionId.trim() : '';
+  if (explicit) return explicit;
+
+  const workspaceHash = opts.workspace
+    ? createHash('sha1').update(opts.workspace).digest('hex').slice(0, 10)
+    : '';
+  const directCandidates = [
+    opts.conversationKey,
+    ...(workspaceHash ? [`${opts.conversationKey}@${workspaceHash}`] : []),
+  ];
+  const colonIdx = opts.conversationKey.lastIndexOf(':');
+  const contextPart = colonIdx >= 0 ? opts.conversationKey.slice(colonIdx + 1) : '';
+  if (contextPart && opts.sshSessionId) {
+    directCandidates.push(`${opts.sshSessionId}:${contextPart}`);
+    if (workspaceHash) directCandidates.push(`${opts.sshSessionId}:${contextPart}@${workspaceHash}`);
+  }
+  for (const key of directCandidates) {
+    if (sessionMap[key]) return sessionMap[key];
+  }
+
+  // 兼容旧版按临时 sshSessionId 或 workspace 哈希写入的条目：
+  // 仅当 contextPart 具备唯一上下文标识长度（>=16，如 UUID）时按后缀匹配。
+  if (contextPart.length >= 16) {
+    const suffixExact = `:${contextPart}`;
+    const suffixHashed = `:${contextPart}@`;
+    const entries = Object.entries(sessionMap);
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const [key, value] = entries[i];
+      if (key.endsWith(suffixExact) || key.includes(suffixHashed)) return value;
+    }
+  }
+  return undefined;
 }
 
 /** 校验并回退为 IANA Area/Location 或 UTC 时区（避免向 DSH 0.3.0 传非法时区名报错）。 */
@@ -203,16 +297,14 @@ export async function runDshAgent(opts: DshAgentOptions): Promise<DshAgentOutcom
 
   const releaseLease = typeof acquireSidecarLease === 'function' ? acquireSidecarLease() : () => {};
   try {
-    // TRACE 会话 → dsh sessionId 映射落盘（读-改-写），重启后冷恢复上下文。
-    // 选了工作区时：cwd 用工作区（dsh 的本地文件/bash 工具落点），映射键带上
-    // 目录哈希——不同工作区是独立的 dsh 会话。若工作区目录已被删则回退 dataRoot。
+    // TRACE 会话 → dsh sessionId 映射落盘（读-改-写），重启或切换对话/重连集群后冷恢复上下文。
+    // 不再把 workspace 哈希拼入 mapKey，避免切换工作区目录把同一对话拆成全新空会话；
+    // cwd 变更直接通过 setWorkingDirectory 原地对齐。若工作区目录已被删则回退 dataRoot。
     const sessionCwd = opts.workspace && fs.existsSync(opts.workspace) ? opts.workspace : opts.dataRoot;
-    const mapKey = opts.workspace
-      ? `${opts.conversationKey}@${createHash('sha1').update(opts.workspace).digest('hex').slice(0, 10)}`
-      : opts.conversationKey;
+    const mapKey = opts.conversationKey;
     const mapFile = path.join(opts.dataRoot, 'dsh-sessions.json');
     const sessionMap = readSessionMap(mapFile);
-    const mappedSessionId = sessionMap[mapKey];
+    const mappedSessionId = resolveMappedSessionId(sessionMap, opts);
     let sessionId = mappedSessionId;
     let isFreshSession = false;
     if (sessionId && !(await resumeMappedSession(client, sessionId))) sessionId = undefined;
@@ -238,7 +330,7 @@ export async function runDshAgent(opts: DshAgentOptions): Promise<DshAgentOutcom
       }
     }
 
-    if (sessionId !== mappedSessionId) {
+    if (sessionMap[mapKey] !== sessionId) {
       sessionMap[mapKey] = sessionId;
       try {
         writeFileAtomic0600(mapFile, JSON.stringify(sessionMap, null, 2));
@@ -247,21 +339,28 @@ export async function runDshAgent(opts: DshAgentOptions): Promise<DshAgentOutcom
       }
     }
 
-    bindDshSession({
+    // 通知服务端与前端记住当前对话绑定的 dshSessionId，随对话持久化到集群/任务快照。
+    opts.send({ type: 'dsh_session', sessionId, requestId: opts.requestId });
+
+    const parentBinding = {
       dshSessionId: sessionId,
       sshSessionId: opts.sshSessionId,
       connectionKey: opts.connectionKey,
       workspaceRoot: sessionCwd,
       conversationKey: opts.conversationKey,
-      confirmationPolicy: opts.confirmationPolicy || 'dangerous',
+      confirmationPolicy: opts.confirmationPolicy || 'dangerous' as const,
       readOnly: isClarificationRequest(opts.userText),
       resume: { conversationId: opts.conversationId, locale: opts.locale,
         profile: { provider: opts.profile.provider, model: opts.profile.model, baseUrl: opts.profile.baseUrl } },
-    });
+    };
+    bindDshSession(parentBinding);
 
     const languageInstruction = zh
       ? '面向用户的内容使用中文。命令、路径、目录名、文件名、工具原始输出和科学标识符必须逐字原样引用，禁止翻译或改写。生物信息学固定术语、实验类型、软件名、参数名、文件格式和指标使用领域通行写法，不逐词硬译；ChIP-seq、ATAC-seq、DAP-seq、FRiP、SPOT、TSS enrichment、IDR、bigWig、deepTools 等原样保留，确需解释时首次写“规范中文解释（英文术语）”。'
       : 'Use English for all user-facing text. Keep commands, paths, directory names, filenames, raw tool output, scientific identifiers, assay names, software names, parameter flags, file formats, and established bioinformatics metrics unchanged — never translate or paraphrase them.';
+    const planningInstruction = zh
+      ? '任务规划规范：对于需要多步骤分析、生信流程、排障、脚本编写、科研绘图或多条命令协同的任务，必须先制定清晰的分步执行计划，并在执行前或首步探查后调用 todo_write 工具维护任务清单（当前步骤标为 in_progress，完成后立即改为 completed，方案变更时同步更新）；向用户输出时先用简明结构列出计划步骤与关键判断，再推进执行。仅纯单步简单问答可跳过清单。'
+      : 'TASK PLANNING: For multi-step analysis, bioinformatics pipelines, troubleshooting, plotting, or multi-command work, formulate a clear step-by-step plan and call todo_write to maintain a live checklist (mark active step in_progress, update to completed upon finishing, revise when needed). Briefly state your plan and key rationale before executing. Skip todo_write only for trivial single-step lookups.';
     const displayInstruction = zh
       ? '在对话中展示图片或图表时，直接用标准 Markdown 图片语法写文件路径（![描述](路径)）：集群绝对路径、本地绝对路径（C:\\...）和工作区相对路径都会被客户端自动内联渲染；不要为此启动临时 HTTP 服务，也不要 base64 内联。表格用标准 Markdown 表格语法。'
       : 'To show images or charts in chat, write standard Markdown image syntax with plain file paths (![desc](path)): cluster absolute paths, local absolute paths (C:\\...) and workspace-relative paths are all rendered inline by the client. Never start a temporary HTTP server or inline base64 for this. Use standard Markdown tables for tabular data.';
@@ -272,27 +371,20 @@ export async function runDshAgent(opts: DshAgentOptions): Promise<DshAgentOutcom
       ? '汇报先给出明确状态：已完成并验收、已提交等待作业、执行失败、或结果尚未核验。提交回执不等于分析完成，连接超时不等于集群作业失败。每个 QC 数值必须来自本轮读取的具体文件与字段，注明 reads/片段及过滤前后口径；同一指标的正文、表格、可视化必须一致。不得把生成的报告卡片当作实测证据，不能核实的参数和结论明确标为待确认。恢复前先查作业状态与已有产物，不重复提交仍存活的作业。'
       : 'Lead with an explicit outcome: completed and validated, submitted and awaiting jobs, failed, or not yet verified. A submission receipt does not prove analysis completion; a connection timeout does not prove a cluster job failed. Cite the exact file and field for each QC value read in this turn, distinguishing reads from fragments and pre-filter from post-filter counts. Keep narrative, tables and visualizations consistent. Generated report cards are not measured evidence. Label unverified parameters and conclusions explicitly. Check existing jobs and outputs before recovery; never resubmit a live job.';
     const finalInstruction = zh
-      ? '最后一条回复必须直接给出简短结果总结：完成了什么、证据是什么、还有什么阻碍。不要把内部推理、中间分析或重复思考当作最终答复。提交集群作业（bsub/sbatch/qsub/dsub）拿到 Job ID 后，只需核实一次提交状态便立即汇报作业号并结束本轮；TRACE 后台监控会自动跟进并在作业完成后唤醒你，严禁使用 sleep 循环或长命令阻塞等待作业结束。'
-      : 'End with a concise result summary: what completed, the evidence and any blocker. Never use internal reasoning, intermediate analysis or repeated thinking as the final answer. After submitting a scheduler job (bsub/sbatch/qsub/dsub), verify submission once, report the Job ID, and end the turn immediately — TRACE monitors jobs and auto-resumes on completion; never use sleep loops to poll running jobs.';
-    const priorTurnsBlock = (() => {
-      if (!isFreshSession || !Array.isArray(opts.recentMessages) || opts.recentMessages.length <= 1) return '';
-      const prior = opts.recentMessages
-        .slice(0, -1)
-        .filter(m => (m.role === 'user' || m.role === 'assistant') && m.content?.trim())
-        .slice(-8)
-        .map(m => `[${m.role === 'user' ? (zh ? '用户' : 'User') : 'Assistant'}]\n${m.content.trim().slice(0, 1200)}`)
-        .join('\n\n');
-      if (!prior) return '';
-      return zh
-        ? `\n\n以下是切换到 DSH 引擎之前的近期对话上下文（请无缝衔接）：\n${prior}`
-        : `\n\nRecent conversation context prior to switching to DSH (continue seamlessly):\n${prior}`;
-    })();
+      ? '最后一条回复必须清晰给出结构化总结：任务规划/当前进度、已完成事项与实测证据、以及下一步安排或阻碍。不要把零散的内部自言自语当作最终答复。提交集群作业（bsub/sbatch/qsub/dsub）拿到 Job ID 后，只需核实一次提交状态便立即汇报作业号并结束本轮；TRACE 后台监控会自动跟进并在作业完成后唤醒你，严禁使用 sleep 循环或长命令阻塞等待作业结束。'
+      : 'End with a clear structured summary: plan/progress status, completed work with verified evidence, and next steps or blockers. Do not output raw internal self-talk as the final reply. After submitting a scheduler job (bsub/sbatch/qsub/dsub), verify submission once, report the Job ID, and end the turn immediately — TRACE monitors jobs and auto-resumes on completion; never use sleep loops to poll running jobs.';
+    const priorTurnsBlock = isFreshSession
+      ? buildDshPriorTurnsBlock(opts.recentMessages, zh, 'fresh')
+      : opts.forceHistoryReplay
+        ? buildDshPriorTurnsBlock(opts.recentMessages, zh, 'resync')
+        : '';
     const isNativeSlash = isDshNativeSlashCommand(opts.userText);
     const text = isNativeSlash
       ? opts.userText.trim()
       : isFreshSession
       ? (
         languageInstruction
+        + '\n' + planningInstruction
         + '\n' + finalInstruction
         + '\nQUESTION POLICY: For one or more decisions needed from the user, call ask_user_question with all independent questions together in one request. Give each question a concise header and concrete options with short descriptions. Where there is a justified recommendation for a single-choice decision, put it first, mark its label as 推荐 (or Recommended in English), and explain why in its description. Reuse answers already given. Explain user follow-up questions before requesting a decision. Before asking, present a short public diagnosis with verified evidence, completed actions, remaining blocker and recommended next action, never private reasoning. Use concrete options naming the action and its effect, with a description of each option. Do not replace an explanation or repair plan with a question. Never repeat a question already answered unless a materially new input is missing. A request to explain is not authorization; approvals remain separate. After a valid answer, continue the existing safe task rather than asking the same permission again.'
         + (isClarificationRequest(opts.userText) ? '\n' + clarificationInstruction(opts.userText) : '')
@@ -308,15 +400,16 @@ export async function runDshAgent(opts: DshAgentOptions): Promise<DshAgentOutcom
         + `\n\n${opts.userText}`
       )
       : (
-        // 复用已有 DSH 会话追问时，会话内已保留首轮完整规则与历史，不再每次重复塞入 3500+ 字策略墙与旧摘要。
+        // 复用已有 DSH 会话追问时，会话内已保留首轮完整规则与历史，不再每次重复塞入 3500+ 字策略墙。
         (zh
-          ? '请继续在当前会话上下文中响应用户追问：用中文直接给出基于真实工具结果的简短结论，保留路径/命令/科学标识符原样；展示图片使用标准 Markdown 语法（![描述](路径)）。若新提交了集群作业，核实一次状态后立即回报作业号并结束本轮，禁止使用 sleep 循环等待作业。'
-          : 'Continue in the current session context: respond concisely in English grounded in real tool outputs, keep paths/commands/scientific identifiers verbatim, and render images with standard Markdown syntax (![desc](path)). If you submit a cluster job, verify once, report the Job ID, and end the turn immediately without sleep-polling.')
+          ? '请继续在当前会话上下文中响应用户追问：若用户提出新的多步骤任务或修改方案，先用 todo_write 更新任务规划清单并简明列出计划步骤；用中文给出基于真实工具结果的清晰结论，保留路径/命令/科学标识符原样；展示图片使用标准 Markdown 语法（![描述](路径)）。若新提交了集群作业，核实一次状态后立即回报作业号并结束本轮，禁止使用 sleep 循环等待作业。'
+          : 'Continue in the current session context: for new multi-step tasks or revised plans, update the checklist with todo_write and briefly state the plan; respond clearly in English grounded in real tool outputs, keep paths/commands/scientific identifiers verbatim, and render images with standard Markdown syntax (![desc](path)). If you submit a cluster job, verify once, report the Job ID, and end the turn immediately without sleep-polling.')
         + (isClarificationRequest(opts.userText) ? '\n' + clarificationInstruction(opts.userText) : '')
         + (opts.routingGuide ? `\n\n${opts.routingGuide}` : '')
+        + priorTurnsBlock
         + `\n\n${opts.userText}`
       );
-    return await runEventLoop(opts, client, sessionId, zh, text, isNativeSlash);
+    return await runEventLoop(opts, client, sessionId, zh, text, isNativeSlash, parentBinding);
   } catch (err) {
     const message = redactDshSensitiveText(err instanceof Error ? err.message : String(err));
     console.error('[dsh] 运行失败: %s', message);
@@ -338,12 +431,14 @@ function runEventLoop(
   zh: boolean,
   promptText: string,
   isNativeSlash = false,
+  parentBinding?: Parameters<typeof bindDshSession>[0],
 ): Promise<DshAgentOutcome> {
   return new Promise(resolve => {
     const state = createTranslateState(sessionId);
     let finished = false;
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
     let promptStarted = false;
+    let expectingCommandCompletion = isNativeSlash && typeof client.query === 'function';
     let activeCommandId: string | undefined;
     let activeCommandFallbackText = '';
     let lastTool = '';
@@ -351,6 +446,7 @@ function runEventLoop(
     let explainOnly = isClarificationRequest(opts.userText);
     let blockedQuestions = 0;
     const submittedJobIds = new Set<string>();
+    const childSessionCleanups = new Map<string, () => void>();
     const questionGuard = getQuestionLoopGuard(opts.dataRoot + ':' + opts.conversationKey);
     questionGuard.observeHistory(opts.recentMessages || []);
     if (!explainOnly) questionGuard.beginTurn(opts.userText);
@@ -360,7 +456,7 @@ function runEventLoop(
         jobIds: [...submittedJobIds], requestId: opts.requestId });
     };
 
-    const unregisterInteraction = registerDshInteractionHandler(sessionId, {
+    const interactionHandler: DshInteractionHandler = {
       onApproval: async req => {
         if (idleTimer) clearTimeout(idleTimer);
         try {
@@ -404,7 +500,14 @@ function runEventLoop(
           const forwarded: typeof questions = [];
           const corrections: Array<{ id: string; selected: string[]; custom: string }> = [];
           for (const question of questions) {
-            const decision = questionGuard.decide(String(question.question || ''), question.options, explainOnly);
+            const isPlanReview = question.intent?.kind === 'plan-review';
+            // /plan exit_plan_mode 修订后再次请求确认时，附带方案摘要指纹避免被误判为重复反问。
+            const guardKey = isPlanReview && question.detail
+              ? `${String(question.question || '')}::${createHash('sha1').update(question.detail).digest('hex').slice(0, 8)}`
+              : String(question.question || '');
+            const decision = isPlanReview
+              ? { allowed: true, feedback: '' }
+              : questionGuard.decide(guardKey, question.options, explainOnly);
             if (decision.allowed) {
               forwarded.push({ ...question, options: questionOptionDetails(question.options) });
             } else {
@@ -434,7 +537,7 @@ function runEventLoop(
           const responses = answer.answers.map(raw => {
             const normalized = normalizeQuestionAnswer(raw);
             const question = forwarded.find((q: any) => String(q.id) === String(raw.id));
-            if (question) questionGuard.answer(String(question.question || ''), normalized);
+            if (question && question.intent?.kind !== 'plan-review') questionGuard.answer(String(question.question || ''), normalized);
             if (normalized.intent === 'clarification') {
               explainOnly = true;
               setDshSessionReadOnly(sessionId, true);
@@ -447,7 +550,8 @@ function runEventLoop(
           if (!finished) armIdleTimer();
         }
       },
-    });
+    };
+    const unregisterInteraction = registerDshInteractionHandler(sessionId, interactionHandler);
 
     const finish = (result: DshAgentOutcome): void => {
       if (finished) return;
@@ -455,6 +559,8 @@ function runEventLoop(
       if (idleTimer) clearTimeout(idleTimer);
       opts.requestAbort.removeEventListener('abort', onAbort);
       unregisterInteraction();
+      for (const cleanup of childSessionCleanups.values()) cleanup();
+      childSessionCleanups.clear();
       unsubscribeEvents();
       unsubscribeQueryCompleted();
       unsubscribeSubagentStarted();
@@ -516,8 +622,8 @@ function runEventLoop(
           }
         }
         if (event.type === 'done' || event.type === 'error') {
-          // /goal 原生指令可能触发多轮自动推进（中间有多个 turn/end）；交由 session.query.completed 收尾。
-          if (activeCommandId && event.type === 'done') {
+          // /goal、/plan 等原生指令可能触发多轮自动推进（中间有多个 turn/end）；交由 session.query.completed 收尾。
+          if ((activeCommandId || expectingCommandCompletion) && event.type === 'done') {
             if (typeof event.content === 'string' && event.content.trim()) {
               activeCommandFallbackText = event.content;
             }
@@ -540,7 +646,7 @@ function runEventLoop(
 
     const unsubscribeQueryCompleted = typeof client.onQueryCompleted === 'function'
       ? client.onQueryCompleted(note => {
-          if (finished || note.sessionId !== sessionId) return;
+          if (finished || !promptStarted || note.sessionId !== sessionId) return;
           if (activeCommandId && note.commandId && note.commandId !== activeCommandId) return;
           const baseText = (note.finalResponse || '').trim()
             || activeCommandFallbackText
@@ -573,6 +679,17 @@ function runEventLoop(
       ? client.onSubagentStarted(note => {
           if (finished || !promptStarted || note.parentSessionId !== sessionId) return;
           armIdleTimer();
+          // 将子智能体会话绑定到父会话同一集群与交互通道，避免子智能体调用 run_command / cluster_fs 报 409。
+          if (parentBinding && note.childSessionId) {
+            try {
+              bindDshSession({ ...parentBinding, dshSessionId: note.childSessionId });
+              const unregChild = registerDshInteractionHandler(note.childSessionId, interactionHandler);
+              childSessionCleanups.set(note.childSessionId, () => {
+                unregChild();
+                unbindDshSession(note.childSessionId);
+              });
+            } catch { /* ignore */ }
+          }
           opts.send({
             type: 'dsh_subagent',
             status: 'started',
@@ -591,6 +708,11 @@ function runEventLoop(
       ? client.onSubagentFinished(note => {
           if (finished || !promptStarted || note.parentSessionId !== sessionId) return;
           armIdleTimer();
+          const childCleanup = childSessionCleanups.get(note.childSessionId);
+          if (childCleanup) {
+            childCleanup();
+            childSessionCleanups.delete(note.childSessionId);
+          }
           const preview = Array.isArray(note.lastAssistantMessage)
             ? note.lastAssistantMessage
                 .filter((b: any) => b?.type === 'text' && typeof b.text === 'string')
@@ -720,6 +842,8 @@ function runEventLoop(
             armIdleTimer();
             return;
           }
+          // query 返回非 command（如降级为普通对话）：恢复正常 turn/end 收尾。
+          expectingCommandCompletion = false;
         } else {
           await client.prompt({
             sessionId,

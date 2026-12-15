@@ -63,7 +63,7 @@ export function redactDshSensitiveText(value: unknown): string {
 
 export interface DshSettingsRepairResult {
   changed: boolean;
-  reason?: 'invalid-deepseek-base-url';
+  reason?: 'invalid-deepseek-base-url' | 'disabled-deepseek-thinking';
 }
 
 /**
@@ -97,4 +97,33 @@ export function repairInvalidDeepSeekBaseUrlSetting(settingsFile: string): DshSe
     writeFileAtomic0600(settingsFile, yamlDump(root, { lineWidth: -1, noRefs: true }));
     return { changed: true, reason: 'invalid-deepseek-base-url' };
   }
+}
+
+/**
+ * DSH 0.3.0 throws UNSUPPORTED_REASONING_EFFORT during initialize if ~/.dsh/settings.yaml
+ * sets llm-deepseek.thinking: disabled while TRACE passes a non-off reasoningEffort.
+ * Remove only that conflicting override when TRACE requests reasoning.
+ */
+export function repairConflictingDeepSeekThinkingSetting(
+  settingsFile: string,
+  requestedEffort?: string,
+): DshSettingsRepairResult {
+  if (!requestedEffort || requestedEffort === 'off') return { changed: false };
+  if (!fs.existsSync(settingsFile)) return { changed: false };
+  let parsed: unknown;
+  try {
+    parsed = yamlLoad(fs.readFileSync(settingsFile, 'utf8'));
+  } catch {
+    return { changed: false };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { changed: false };
+  const root = parsed as Record<string, unknown>;
+  const section = root['llm-deepseek'];
+  if (!section || typeof section !== 'object' || Array.isArray(section)) return { changed: false };
+  const deepSeek = section as Record<string, unknown>;
+  if (deepSeek.thinking !== 'disabled' && deepSeek.thinking !== false) return { changed: false };
+  delete deepSeek.thinking;
+  if (Object.keys(deepSeek).length === 0) delete root['llm-deepseek'];
+  writeFileAtomic0600(settingsFile, yamlDump(root, { lineWidth: -1, noRefs: true }));
+  return { changed: true, reason: 'disabled-deepseek-thinking' };
 }

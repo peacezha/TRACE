@@ -616,6 +616,7 @@ function registerIpcHandlers(port, desktopToken) {
       username: profile.username,
       password: credentials.password,
       verificationCode,
+      ...(credentials.totpSecret ? { totpSecret: credentials.totpSecret } : {}),
       expectedFingerprint: profile.fingerprint,
     });
 

@@ -69,17 +69,18 @@ export function createTranslator(hooks: TranslatorHooks): DshTranslator {
   const translateAssistantMessage = (data: any, state: TranslateState): void => {
     const content = data?.message?.content;
     if (!Array.isArray(content)) return;
+    // 先发出 reasoning 再发出 content：前端流式思考面板依赖 !streamingContent 判断是否自动展开。
+    const reasoning = content
+      .filter(block => block?.type === 'reasoning' && typeof block.text === 'string')
+      .map(block => block.text as string)
+      .join('');
+    if (reasoning) send({ type: 'reasoning', content: reasoning });
     const text = textOf(content);
     if (text) {
       state.lastAssistantText = text;
       state.accumulatedText += text;
       send({ type: 'content', content: text });
     }
-    const reasoning = content
-      .filter(block => block?.type === 'reasoning' && typeof block.text === 'string')
-      .map(block => block.text as string)
-      .join('');
-    if (reasoning) send({ type: 'reasoning', content: reasoning });
   };
 
   const translateToolCall = (data: any, state: TranslateState): void => {
@@ -260,6 +261,18 @@ export function createTranslator(hooks: TranslatorHooks): DshTranslator {
             args: data?.arguments,
             result: failed ? `[error] ${resultText}` : resultText,
             failed,
+          });
+          return;
+        }
+        case 'plan/mode': {
+          const active = data?.active === true || data?.mode === 'plan' || data?.enabled === true;
+          send({ type: 'dsh_plan_mode', active });
+          send({
+            type: 'status',
+            phase: 'working',
+            message: active
+              ? (zh ? 'DSH 已进入任务规划模式（只读勘察并制定方案）…' : 'DSH entered Plan Mode (read-only exploration and planning)…')
+              : (zh ? 'DSH 已退出任务规划模式，继续执行…' : 'DSH exited Plan Mode; continuing…'),
           });
           return;
         }

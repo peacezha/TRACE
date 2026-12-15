@@ -22,6 +22,7 @@ export interface ActiveRun {
   conversationContextId?: string;
   sessionId?: string;
   engine?: 'native' | 'dsh' | 'langgraph';
+  dshSessionId?: string;
   abort: AbortController;
   events: ActiveRunEvent[];
   latestPlan?: ActiveRunEvent;
@@ -203,6 +204,33 @@ export function pushRunEvent(run: ActiveRun, event: ActiveRunEvent): void {
     run.pendingInteractions.clear();
   }
   if ((event.type === 'plan' || event.type === 'plan_update') && event.plan) run.latestPlan = event;
+  if (event.type === 'dsh_session' && typeof event.sessionId === 'string' && event.sessionId.trim()) {
+    run.dshSessionId = event.sessionId.trim();
+  }
+  if (event.type === 'dsh_todo' && Array.isArray(event.todos) && event.todos.length > 0) {
+    const steps = event.todos
+      .filter((t: any) => t && typeof t.content === 'string' && t.content.trim())
+      .map((t: any, idx: number) => ({
+        id: `dsh-todo-${idx + 1}`,
+        title: String(t.content).trim(),
+        status: t.status === 'completed' ? 'done' : t.status === 'in_progress' ? 'running' : 'pending',
+      }));
+    if (steps.length > 0) {
+      const done = steps.every((s: any) => s.status === 'done');
+      run.latestPlan = {
+        type: 'plan_update',
+        plan: {
+          source: 'dsh',
+          goal: 'DSH 任务规划',
+          brief: `DSH 任务规划 · 共 ${steps.length} 步`,
+          status: done ? 'completed' : 'active',
+          createdAt: run.startedAt,
+          updatedAt: Date.now(),
+          steps,
+        },
+      };
+    }
+  }
   if (event.type === 'ask') run.latestAsk = event;
   if ((event.type === 'confirm' || event.type === 'ask' || event.type === 'plan_review') && typeof event.id === 'string')
     run.pendingInteractions.set(event.id, event);

@@ -126,6 +126,7 @@ export interface DshQuestionItem {
   header?: string;
   options?: Array<{ label: string; description?: string }>;
   multiSelect?: boolean;
+  intent?: { kind?: string; approve?: string; callId?: string };
 }
 
 export interface DshQuestionAnswerItem {

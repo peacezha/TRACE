@@ -5,13 +5,26 @@ import { io, type Socket } from 'socket.io-client';
 import LoginForm from './components/LoginForm';
 import LabSidebar from './lab/LabSidebar';
 import LabPanels, { LabHeader } from './lab/LabPanels';
-import { createTask, openTask, persistLabState, useLab, STORAGE_KEY } from './lab/store';
+import { createTask, openTask, persistLabState, useLab, STORAGE_KEY, type LabTask, type TaskClusterBinding } from './lab/store';
 import { pushRecentTaskId, selectMountedTaskIds } from './lab/mountedTasks';
 import { taskContextForResource } from './lab/resourceContext';
+import {
+  canonicalClusterProfileId,
+  clusterBindingFromConnInfo,
+  findConnectedClusterTab,
+  resolveDefaultClusterProfile,
+  resolveTaskClusterBinding,
+} from './lab/taskClusterSync';
 import {
   conversationStorageKey, findConversation, queueConversationWrite,
   readSaveResponse, saveErrorMessage, saveLocalCopy,
 } from './lab/conversationSave';
+import {
+  findMatchingLoginProfile,
+  getProfileSecrets,
+  listLoginProfiles,
+} from './services/loginProfiles';
+import { generateTOTP } from './services/totpStorage';
 import TerminalAI from './components/TerminalAI';
 import { TerminalHandle } from './components/Terminal';
 import AIChat from './components/AIChat';
@@ -58,7 +71,7 @@ import {
   requestClusterLogin,
 } from './loginTrust';
 import type { ClusterJobConfig } from '../shared/clusterJobConfig';
-import { saveLocalClusterJobConfig } from './services/clusterJobConfig';
+import { getLocalClusterJobConfig, saveLocalClusterJobConfig } from './services/clusterJobConfig';
 
 const WebApisPanel = lazy(() => import('./components/WebApisPanel'));
 const FigureStudioWorkspace = lazy(() => import('./features/figure-studio/FigureStudioWorkspace'));
@@ -115,6 +128,8 @@ interface ClusterTab {
   /** 独立于 SSH 会话的 AI 上下文键；新对话在首次保存前也必须有自己的键。 */
   conversationContextId: string;
   conversationSummary: string;
+  /** 持久化的 DSH SDK 会话 ID，切换对话或集群重连后直接复用原上下文。 */
+  dshSessionId?: string;
 }
 
 interface ClusterStatusPayload {
@@ -154,6 +169,8 @@ interface SaveFailure {
 interface TabCallbacks {
   executeCommand: (cmd: string, waitAndCapture?: boolean, silent?: boolean) => Promise<string>;
   onMessagesChange: (msgs: Message[]) => void;
+  onDshSessionIdChange: (dshSessionId: string) => void;
+  onTurnCompleted: () => void;
   onEnsureConversation: (msgs: Message[]) => Promise<string | null>;
   onRunningChange: (running: boolean) => void;
 }
@@ -180,7 +197,12 @@ export default function App() {
   const [tabs, setTabs] = useState<ClusterTab[]>(() => publicWeb ? [] : [createLocalWorkbenchTab()]);
   const [activeTabId, setActiveTabId] = useState<string | null>(publicWeb ? null : LOCAL_WORKBENCH_ID);
   const [addingCluster, setAddingCluster] = useState<false | 'compute' | 'storage'>(publicWeb ? 'compute' : false);
-  const openStorageConnection = useCallback(() => setAddingCluster('storage'), []);
+  const [loginInitialProfile, setLoginInitialProfile] = useState<{ host: string; port?: string | number; username: string } | null>(null);
+  const autoLoginInFlightRef = useRef<Map<string, Promise<string | null>>>(new Map());
+  const openStorageConnection = useCallback(() => {
+    setLoginInitialProfile(null);
+    setAddingCluster('storage');
+  }, []);
   setPublicCluster(publicWeb ? activeTabId : undefined);
   // 对话按计算目标隔离：本地工作台与每个集群各自持有自己的对话，
   // 切换目标即切换到该目标的对话（本地任务与集群任务不再共用上下文）。
@@ -760,18 +782,54 @@ export default function App() {
 
   const selectTaskCompute = useCallback((id: string) => {
     const current = tabsRef.current.find(tab => tab.sessionId === activeTabIdRef.current);
-    if (!current || id === current.sessionId || !tabsRef.current.some(tab => tab.sessionId === id)) return;
+    const target = tabsRef.current.find(tab => tab.sessionId === id);
+    if (!current || !target || id === current.sessionId) return;
     // 若当前任务正在运行中，切去查看其他计算资源时绝不重写当前任务的 conversationContextId / activeConversationId
     if (liveRunningTaskIdsRef.current.has(labStateRef.current.taskId)) {
       if (id !== LOCAL_WORKBENCH_ID) setViewedClusterSessionId(id);
       return;
     }
-    // Changing a resource must not expose that resource's previous task conversation.
     if (loadAbortRef.current) loadAbortRef.current.abort();
-    updateTab(id, taskContextForResource(current));
+    const targetBinding = target.kind === 'cluster' ? clusterBindingFromConnInfo(target.connInfo) : null;
+    // 切换计算资源时保留原 conversationContextId 与 dshSessionId，避免切去再切回把 DSH 上下文重置为空；
+    // 仅在物理存储切换时清空旧库 activeConversationId（由集群同步/自动保存重新落盘到目标集群）。
+    const carried = {
+      messages: current.messages.map(m => m.resourceSessionId ? m : { ...m, resourceSessionId: current.sessionId || LOCAL_WORKBENCH_ID }),
+      conversationSummary: current.conversationSummary,
+      conversationContextId: current.conversationContextId || createConversationContextId(),
+      activeConversationId: current.kind === 'cluster' && target.kind === 'cluster'
+        && canonicalClusterProfileId(current.connInfo) === canonicalClusterProfileId(target.connInfo)
+        ? current.activeConversationId
+        : (target.kind === 'cluster' ? current.activeConversationId : null),
+      ...(current.dshSessionId ? { dshSessionId: current.dshSessionId } : {}),
+    };
+    const activeTaskId = labStateRef.current.taskId;
+    if (targetBinding && activeTaskId) {
+      setLabState(s => ({
+        ...s,
+        defaultClusterProfileId: targetBinding.profileId,
+        tasks: s.tasks.map(t => t.id === activeTaskId
+          ? {
+              ...t,
+              clusterBinding: targetBinding,
+              snapshot: {
+                ...carried,
+                sessionId: id,
+              },
+            }
+          : t),
+      }));
+    }
+    updateTab(id, carried);
     setActiveTabId(id);
-    if (id !== LOCAL_WORKBENCH_ID) setViewedClusterSessionId(id);
-  }, [updateTab]);
+    if (id !== LOCAL_WORKBENCH_ID) {
+      setViewedClusterSessionId(id);
+      if (carried.messages.length > 0) {
+        const nextKey = `${id}\u0000${carried.conversationContextId}`;
+        pendingReconnectSavesRef.current.add(nextKey);
+      }
+    }
+  }, [updateTab, setLabState]);
 
   const updateConversationTab = useCallback((sessionId: string, contextId: string, patch: Partial<ClusterTab>, taskId?: string) => {
     setTabs(prev => {
@@ -785,11 +843,12 @@ export default function App() {
       });
       return changed ? next : prev;
     });
-    // 保活在后台运行的任务也可能不在当前 activeTab 中：同步把消息/ID/摘要写回对应 LabTask 快照，绝不丢弃后台更新
+    // 保活在后台运行的任务也可能不在当前 activeTab 中：同步把消息/ID/摘要/DSH会话写回对应 LabTask 快照，绝不丢弃后台更新
     if (
       patch.messages !== undefined
       || patch.activeConversationId !== undefined
       || patch.conversationSummary !== undefined
+      || patch.dshSessionId !== undefined
     ) {
       setLabState(state => {
         let changed = false;
@@ -805,6 +864,9 @@ export default function App() {
           const nextSummary = patch.conversationSummary !== undefined
             ? patch.conversationSummary
             : (prevSnap?.conversationSummary ?? '');
+          const nextDshSessionId = patch.dshSessionId !== undefined
+            ? patch.dshSessionId
+            : prevSnap?.dshSessionId;
           const nextSessionId = prevSnap?.sessionId || sessionId;
           if (
             prevSnap
@@ -813,6 +875,7 @@ export default function App() {
             && prevSnap.conversationSummary === nextSummary
             && prevSnap.conversationContextId === contextId
             && prevSnap.sessionId === nextSessionId
+            && prevSnap.dshSessionId === nextDshSessionId
           ) {
             return task;
           }
@@ -826,6 +889,7 @@ export default function App() {
               conversationContextId: contextId,
               conversationSummary: nextSummary,
               sessionId: nextSessionId,
+              ...(nextDshSessionId ? { dshSessionId: nextDshSessionId } : {}),
             },
           };
         });
@@ -886,23 +950,36 @@ export default function App() {
     id: string | null,
     sessionId: string,
     contextId: string,
+    extra?: { dshSessionId?: string; taskTitle?: string; clusterBinding?: TaskClusterBinding },
   ): Promise<string | null> => {
     if (msgs.length === 0) return id;
     try {
       let savedId = id;
+      const customTitle = extra?.taskTitle?.trim();
+      const hasCustomTitle = Boolean(customTitle && customTitle !== '新的研究任务' && customTitle !== '未命名任务');
+      const resolvedDshSessionId = extra?.dshSessionId?.trim() || undefined;
       if (id) {
-        const title = deriveConversationTitle(msgs, '对话');
+        const title = hasCustomTitle ? customTitle! : deriveConversationTitle(msgs, '对话');
         const res = await fetchWithRetry(`/api/conversations/${id}`, {
           method: 'PUT',
           credentials: 'include' as RequestCredentials,
           headers: sessionHeaders(sessionId),
-          body: JSON.stringify({ messages: msgs, title, contextKey: contextId }),
+          body: JSON.stringify({
+            messages: msgs,
+            title,
+            contextKey: contextId,
+            ...(resolvedDshSessionId ? { dshSessionId: resolvedDshSessionId } : {}),
+            ...(extra?.clusterBinding ? { clusterBinding: extra.clusterBinding } : {}),
+          }),
         });
         const data = await readSaveResponse(res, id);
         if (data.success && data.conversation) {
           const patch: Partial<ClusterTab> = {};
           if (data.conversation.summary !== undefined) {
             patch.conversationSummary = data.conversation.summary || '';
+          }
+          if (typeof data.conversation.dshSessionId === 'string' && data.conversation.dshSessionId.trim()) {
+            patch.dshSessionId = data.conversation.dshSessionId.trim();
           }
           // 服务端保留了后台续跑/detached 回写的新消息时，同步回当前标签，避免前端停留在旧快照
           const storageKey = `${sessionId}\u0000${contextId}`;
@@ -916,21 +993,50 @@ export default function App() {
           }
         }
       } else {
-        const title = deriveConversationTitle(msgs, '新对话');
+        const title = hasCustomTitle ? customTitle! : deriveConversationTitle(msgs, '新对话');
         const res = await fetchWithRetry('/api/conversations', {
           method: 'POST',
           credentials: 'include' as RequestCredentials,
           headers: sessionHeaders(sessionId),
-          body: JSON.stringify({ messages: msgs, title, contextKey: contextId }),
+          body: JSON.stringify({
+            messages: msgs,
+            title,
+            contextKey: contextId,
+            ...(resolvedDshSessionId ? { dshSessionId: resolvedDshSessionId } : {}),
+            ...(extra?.clusterBinding ? { clusterBinding: extra.clusterBinding } : {}),
+          }),
         });
         const data = await readSaveResponse(res);
         if (data.success) {
           updateConversationTab(sessionId, contextId, {
             activeConversationId: data.conversation.id,
             conversationSummary: data.conversation.summary || '',
+            ...(typeof data.conversation.dshSessionId === 'string' && data.conversation.dshSessionId.trim()
+              ? { dshSessionId: data.conversation.dshSessionId.trim() }
+              : {}),
           });
           savedId = data.conversation.id;
         }
+      }
+
+      // 若写入目标是集群，顺带记录该任务的 clusterBinding 与 clusterSyncedAt，便于侧栏显示与跨重启恢复
+      if (sessionId && sessionId !== LOCAL_WORKBENCH_ID) {
+        const hostTab = tabsRef.current.find(t => t.sessionId === sessionId && t.kind === 'cluster');
+        const binding = hostTab ? clusterBindingFromConnInfo(hostTab.connInfo) : extra?.clusterBinding;
+        const syncedAt = new Date().toISOString();
+        setLabState(state => {
+          let changed = false;
+          const tasks = state.tasks.map(t => {
+            if (t.snapshot?.conversationContextId !== contextId) return t;
+            changed = true;
+            return {
+              ...t,
+              ...(binding ? { clusterBinding: binding } : {}),
+              clusterSyncedAt: syncedAt,
+            };
+          });
+          return changed ? { ...state, tasks } : state;
+        });
       }
 
       // Refresh conversation list after save
@@ -946,7 +1052,7 @@ export default function App() {
       console.error('[saveConversation]', e);
       throw e;
     }
-  }, [updateConversationTab, findLatestCandidate]);
+  }, [updateConversationTab, findLatestCandidate, setLabState]);
 
   const reportSaveFailure = useCallback((tab: ClusterTab, error: unknown) => {
     const storageKey = conversationStorageKey(tab);
@@ -975,8 +1081,17 @@ export default function App() {
     const key = conversationStorageKey(tab);
     const knownId = autoSaveConversationIdsRef.current.get(key) ?? tab.activeConversationId;
     if (!tab.messages.length) return knownId;
+    const ownerTask = labStateRef.current.tasks.find(t => t.snapshot?.conversationContextId === tab.conversationContextId);
+    const binding = tab.kind === 'cluster'
+      ? clusterBindingFromConnInfo(tab.connInfo) ?? ownerTask?.clusterBinding
+      : ownerTask?.clusterBinding;
+    const dshSessionId = tab.dshSessionId || ownerTask?.snapshot?.dshSessionId;
     try {
-      const id = await saveConversation(tab.messages, knownId, tab.sessionId, tab.conversationContextId);
+      const id = await saveConversation(tab.messages, knownId, tab.sessionId, tab.conversationContextId, {
+        dshSessionId,
+        taskTitle: ownerTask?.title,
+        clusterBinding: binding ?? undefined,
+      });
       autoSaveConversationIdsRef.current.set(key, id);
       pendingReconnectSavesRef.current.delete(key);
       if (findLatestCandidate(key)?.messages === tab.messages) {
@@ -1080,6 +1195,7 @@ export default function App() {
         activeConversationId: snap.activeConversationId,
         conversationContextId: snap.conversationContextId,
         conversationSummary: snap.conversationSummary,
+        ...(snap.dshSessionId ? { dshSessionId: snap.dshSessionId } : {}),
       });
     }
 
@@ -1137,18 +1253,223 @@ export default function App() {
     }
   }, [tabs, labState.tasks, queueLatestSave, reportSaveFailure]);
 
-  useEffect(() => () => {
-    for (const timer of autoSaveTimersRef.current.values()) clearTimeout(timer);
-    autoSaveTimersRef.current.clear();
-  }, []);
+  useEffect(() => {
+    // 窗口关闭或刷新前，用 keepalive 尽力冲刷 1.2s 防抖窗口里尚未发出的保存请求，避免最后几轮丢失。
+    const flushPendingOnUnload = () => {
+      for (const [key, timer] of autoSaveTimersRef.current) {
+        clearTimeout(timer);
+        autoSaveTimersRef.current.delete(key);
+        const tab = findLatestCandidate(key);
+        if (!tab || !tab.messages.length) continue;
+        if (tab.kind === 'cluster' && (tab.connectionState ?? 'connected') !== 'connected') continue;
+        const knownId = autoSaveConversationIdsRef.current.get(key) ?? tab.activeConversationId;
+        const ownerTask = labStateRef.current.tasks.find(t => t.snapshot?.conversationContextId === tab.conversationContextId);
+        const title = ownerTask?.title && ownerTask.title !== '新的研究任务' && ownerTask.title !== '未命名任务'
+          ? ownerTask.title
+          : deriveConversationTitle(tab.messages, '对话');
+        const payload = JSON.stringify({
+          messages: tab.messages,
+          title,
+          contextKey: tab.conversationContextId,
+          ...(tab.dshSessionId || ownerTask?.snapshot?.dshSessionId ? { dshSessionId: tab.dshSessionId || ownerTask?.snapshot?.dshSessionId } : {}),
+        });
+        try {
+          void fetch(knownId ? `/api/conversations/${knownId}` : '/api/conversations', {
+            method: knownId ? 'PUT' : 'POST',
+            credentials: 'include',
+            keepalive: true,
+            headers: sessionHeaders(tab.sessionId),
+            body: payload,
+          });
+        } catch { /* ignore */ }
+      }
+    };
+    window.addEventListener('beforeunload', flushPendingOnUnload);
+    return () => {
+      window.removeEventListener('beforeunload', flushPendingOnUnload);
+      for (const timer of autoSaveTimersRef.current.values()) clearTimeout(timer);
+      autoSaveTimersRef.current.clear();
+    };
+  }, [findLatestCandidate]);
+
+  /** 将已连接集群与本地 Lab 任务做双向同步：
+   *  1) 属于该集群的任务重新绑定至新 sessionId 并将尚未同步的本地消息推送到集群 ~/trace_lab_conversations；
+   *  2) 拉取集群上已有的对话存档并合并进侧栏任务列表，实现跨设备/跨重启可见。 */
+  const syncTasksWithConnectedCluster = useCallback(async (clusterTab: ClusterTab) => {
+    if (clusterTab.kind !== 'cluster' || (clusterTab.connectionState ?? 'connected') !== 'connected') return;
+    const binding = clusterBindingFromConnInfo(clusterTab.connInfo);
+    if (!binding) return;
+
+    // 1) 重绑该集群名下任务并推送有消息的对话至集群
+    const state = labStateRef.current;
+    const tasksForCluster = state.tasks.filter(t => {
+      const resolved = resolveTaskClusterBinding(t, state.storageIdentities);
+      if (resolved?.profileId === binding.profileId) return true;
+      return t.snapshot?.sessionId === clusterTab.sessionId;
+    });
+    if (tasksForCluster.length > 0) {
+      setLabState(s => ({
+        ...s,
+        tasks: s.tasks.map(t => {
+          const resolved = resolveTaskClusterBinding(t, s.storageIdentities);
+          if (resolved?.profileId !== binding.profileId && t.snapshot?.sessionId !== clusterTab.sessionId) return t;
+          return {
+            ...t,
+            clusterBinding: binding,
+            ...(t.snapshot ? { snapshot: { ...t.snapshot, sessionId: clusterTab.sessionId } } : {}),
+          };
+        }),
+      }));
+    }
+
+    for (const task of tasksForCluster) {
+      const snap = task.snapshot;
+      if (!snap || snap.messages.length === 0) continue;
+      try {
+        const customTitle = task.title?.trim();
+        const title = customTitle && customTitle !== '新的研究任务' && customTitle !== '未命名任务'
+          ? customTitle
+          : deriveConversationTitle(snap.messages, '对话');
+        const targetId = snap.activeConversationId;
+        const res = targetId
+          ? await fetchWithRetry(`/api/conversations/${encodeURIComponent(targetId)}/sync`, {
+              method: 'POST',
+              credentials: 'include' as RequestCredentials,
+              headers: sessionHeaders(clusterTab.sessionId),
+              body: JSON.stringify({
+                title,
+                messages: snap.messages,
+                contextKey: snap.conversationContextId,
+                ...(snap.dshSessionId ? { dshSessionId: snap.dshSessionId } : {}),
+              }),
+            })
+          : await fetchWithRetry('/api/conversations', {
+              method: 'POST',
+              credentials: 'include' as RequestCredentials,
+              headers: sessionHeaders(clusterTab.sessionId),
+              body: JSON.stringify({
+                title,
+                messages: snap.messages,
+                contextKey: snap.conversationContextId,
+                clusterBinding: binding,
+                ...(snap.dshSessionId ? { dshSessionId: snap.dshSessionId } : {}),
+              }),
+            });
+        const data = await res.json().catch(() => null);
+        if (res.ok && data?.success && data.conversation?.id) {
+          const syncedId = String(data.conversation.id);
+          const syncedMessages: Message[] = Array.isArray(data.conversation.messages) && data.conversation.messages.length >= snap.messages.length
+            ? data.conversation.messages
+            : snap.messages;
+          const syncedDsh = typeof data.conversation.dshSessionId === 'string' && data.conversation.dshSessionId.trim()
+            ? data.conversation.dshSessionId.trim()
+            : snap.dshSessionId;
+          const syncedSummary = typeof data.conversation.summary === 'string'
+            ? data.conversation.summary
+            : snap.conversationSummary;
+          const nextKey = `${clusterTab.sessionId}\u0000${snap.conversationContextId}`;
+          autoSaveConversationIdsRef.current.set(nextKey, syncedId);
+          autoSaveSeenMessagesRef.current.set(nextKey, syncedMessages);
+          unsyncedRef.current.delete(nextKey);
+          dismissSaveFailure(nextKey);
+          const syncedAt = new Date().toISOString();
+          setLabState(s => ({
+            ...s,
+            tasks: s.tasks.map(t => t.id === task.id
+              ? {
+                  ...t,
+                  clusterBinding: binding,
+                  clusterSyncedAt: syncedAt,
+                  snapshot: {
+                    messages: syncedMessages,
+                    activeConversationId: syncedId,
+                    conversationContextId: snap.conversationContextId,
+                    conversationSummary: syncedSummary,
+                    sessionId: clusterTab.sessionId,
+                    ...(syncedDsh ? { dshSessionId: syncedDsh } : {}),
+                  },
+                }
+              : t),
+          }));
+          if (tabsRef.current.some(t => t.sessionId === clusterTab.sessionId && t.conversationContextId === snap.conversationContextId)) {
+            updateConversationTab(clusterTab.sessionId, snap.conversationContextId, {
+              activeConversationId: syncedId,
+              messages: syncedMessages,
+              conversationSummary: syncedSummary,
+              ...(syncedDsh ? { dshSessionId: syncedDsh } : {}),
+            }, task.id);
+          }
+        }
+      } catch (err) {
+        console.warn('[cluster-sync] failed pushing task %s to %s:', task.id, binding.label, err);
+      }
+    }
+
+    // 2) 拉取集群端已有对话摘要，把尚未出现在侧栏的远端对话补入任务列表
+    try {
+      const listRes = await fetch('/api/conversations/cluster', {
+        credentials: 'include' as RequestCredentials,
+        headers: { 'X-SSH-Session-Id': clusterTab.sessionId },
+      });
+      if (!listRes.ok) return;
+      const listData = await listRes.json().catch(() => null);
+      if (!listData?.success || !Array.isArray(listData.conversations)) return;
+      const remoteItems = listData.conversations as Array<{
+        id: string;
+        title?: string;
+        updatedAt?: number;
+        contextKey?: string;
+        dshSessionId?: string;
+      }>;
+      if (remoteItems.length === 0) return;
+      setLabState(s => {
+        const existingByConvId = new Set<string>();
+        const existingByContextKey = new Set<string>();
+        for (const t of s.tasks) {
+          if (t.snapshot?.activeConversationId) existingByConvId.add(t.snapshot.activeConversationId);
+          if (t.snapshot?.conversationContextId) existingByContextKey.add(t.snapshot.conversationContextId);
+        }
+        const added: LabTask[] = [];
+        const defaultProjectId = s.projectId || s.projects[0]?.id || 'quick';
+        for (const item of remoteItems.slice(0, 60)) {
+          if (!item?.id || existingByConvId.has(item.id)) continue;
+          if (item.contextKey && existingByContextKey.has(item.contextKey)) continue;
+          const contextId = item.contextKey || `saved-${item.id}`;
+          const ts = new Date(item.updatedAt || Date.now()).toISOString();
+          const newTask = createTask(defaultProjectId, item.title || '集群对话');
+          newTask.updatedAt = ts;
+          newTask.clusterBinding = binding;
+          newTask.clusterSyncedAt = ts;
+          newTask.snapshot = {
+            messages: [],
+            activeConversationId: item.id,
+            conversationContextId: contextId,
+            conversationSummary: '',
+            sessionId: clusterTab.sessionId,
+            ...(item.dshSessionId ? { dshSessionId: item.dshSessionId } : {}),
+          };
+          added.push(newTask);
+        }
+        if (added.length === 0) return s;
+        return { ...s, tasks: [...s.tasks, ...added] };
+      });
+      setConvListRefresh(k => k + 1);
+    } catch (err) {
+      console.warn('[cluster-sync] failed pulling cluster conversations:', err);
+    }
+  }, [setLabState, updateConversationTab, dismissSaveFailure]);
 
   // ─── Login ─────────────────────────────────────────────────────
   // 建立集群连接并新增标签页；返回错误信息（null = 成功）
-  const connectCluster = async (info: LoginCredentials, storageOnly = false): Promise<string | null> => {
+  const connectCluster = async (
+    info: LoginCredentials,
+    storageOnly = false,
+    options?: { attachTaskId?: string; silentFailure?: boolean },
+  ): Promise<string | null> => {
     setLoginError('');
     setIsLoggingIn(true);
     try {
-      const storedFingerprint = getStoredFingerprint(info);
+      const storedFingerprint = info.expectedFingerprint || getStoredFingerprint(info);
       const loginInfo = storedFingerprint ? { ...info, expectedFingerprint: storedFingerprint } : info;
       const { ok, data, trustedFingerprint } = await loginWithFingerprintConfirmation(loginInfo, {
         request: requestClusterLogin,
@@ -1170,34 +1491,123 @@ export default function App() {
             hydratePublicPreferences(data.sessionId, saved.preferences);
           } catch (error) { setAppNotice(`集群已连接，但设置加载失败：${error instanceof Error ? error.message : '网络错误'}。请重新连接后恢复设置。`); }
         }
-        if (trustedFingerprint) storeTrustedFingerprint(info, trustedFingerprint);
+        const binding = clusterBindingFromConnInfo({ host: info.host, port: info.port, username: info.username });
+        if (trustedFingerprint) {
+          storeTrustedFingerprint(info, trustedFingerprint);
+          if (binding && window.traceDesktop?.profiles?.trustFingerprint) {
+            void window.traceDesktop.profiles.trustFingerprint(binding.profileId, trustedFingerprint).catch(() => {});
+          }
+        }
         if (data.jobConfig && !storageOnly && !publicWeb) {
           saveLocalClusterJobConfig({ host: info.host, port: info.port, username: info.username }, data.jobConfig);
         }
+
+        // 决定新连接集群标签的初始对话上下文：
+        // 若由点击某任务自动登录触发（attachTaskId），或当前活跃任务本就属于该集群，则原样保留其
+        // activeConversationId / conversationContextId / dshSessionId / messages，绝不重置上下文。
+        const currentLab = labStateRef.current;
+        const targetTask = options?.attachTaskId
+          ? currentLab.tasks.find(t => t.id === options.attachTaskId)
+          : currentLab.tasks.find(t => t.id === currentLab.taskId);
+        const targetBinding = resolveTaskClusterBinding(targetTask, currentLab.storageIdentities);
+        const sameCluster = Boolean(binding && targetBinding && targetBinding.profileId === binding.profileId);
+        const activeFallback = tabsRef.current.find(t => t.sessionId === activeTabIdRef.current);
+        let initialContext: {
+          messages: Message[];
+          activeConversationId: string | null;
+          conversationContextId: string;
+          conversationSummary: string;
+          dshSessionId?: string;
+        };
+        if (targetTask?.snapshot) {
+          const snap = targetTask.snapshot;
+          initialContext = {
+            messages: snap.messages,
+            activeConversationId: sameCluster || snap.sessionId === LOCAL_WORKBENCH_ID ? snap.activeConversationId : snap.activeConversationId,
+            conversationContextId: snap.conversationContextId || createConversationContextId(),
+            conversationSummary: snap.conversationSummary || '',
+            ...(snap.dshSessionId ? { dshSessionId: snap.dshSessionId } : {}),
+          };
+        } else if (activeFallback) {
+          initialContext = {
+            messages: activeFallback.messages,
+            activeConversationId: activeFallback.activeConversationId,
+            conversationContextId: activeFallback.conversationContextId || createConversationContextId(),
+            conversationSummary: activeFallback.conversationSummary || '',
+            ...(activeFallback.dshSessionId ? { dshSessionId: activeFallback.dshSessionId } : {}),
+          };
+        } else {
+          initialContext = {
+            messages: [],
+            activeConversationId: null,
+            conversationContextId: createConversationContextId(),
+            conversationSummary: '',
+          };
+        }
+
         const tab: ClusterTab = {
           kind: 'cluster',
           sessionId: data.sessionId,
           connInfo: { host: info.host, port: String(info.port), username: info.username },
           home: data.home || '',
-          ...taskContextForResource(tabsRef.current.find(t => t.sessionId === activeTabIdRef.current) || {messages:[],conversationSummary:''}),
+          ...initialContext,
           scheduler: data.scheduler,
           schedulerLabel: data.schedulerLabel,
           jobConfig: data.jobConfig ?? info.jobConfig,
           connectionState: 'connected',
         };
+        const storageKey = conversationStorageKey(tab);
+        if (tab.activeConversationId) {
+          autoSaveConversationIdsRef.current.set(storageKey, tab.activeConversationId);
+        }
+        autoSaveSeenMessagesRef.current.set(storageKey, tab.messages);
         setTabs(prev => [...prev, tab]);
         if (!storageOnly) {
-          setActiveTabId(data.sessionId);
-          setWorkspaceView('chat');
+          const shouldFocusTab = !options?.attachTaskId || labStateRef.current.taskId === options.attachTaskId;
+          if (shouldFocusTab) {
+            setActiveTabId(data.sessionId);
+            setWorkspaceView('chat');
+          }
+          if (binding) {
+            setLabState(s => ({
+              ...s,
+              defaultClusterProfileId: binding.profileId,
+              tasks: s.tasks.map(t => {
+                const isTarget = targetTask && t.id === targetTask.id;
+                const resolved = resolveTaskClusterBinding(t, s.storageIdentities);
+                if (!isTarget && resolved?.profileId !== binding.profileId) return t;
+                return {
+                  ...t,
+                  clusterBinding: binding,
+                  ...(isTarget
+                    ? {
+                        snapshot: {
+                          ...initialContext,
+                          sessionId: data.sessionId,
+                        },
+                      }
+                    : t.snapshot
+                      ? { snapshot: { ...t.snapshot, sessionId: data.sessionId } }
+                      : {}),
+                };
+              }),
+            }));
+          }
+          // 异步双向同步：推送本地未同步消息到集群，并拉取集群上的历史对话
+          void syncTasksWithConnectedCluster(tab).then(() => {
+            if (targetTask?.snapshot?.activeConversationId && targetTask.snapshot.messages.length === 0) {
+              void handleLoadConversation(targetTask.snapshot.activeConversationId);
+            }
+          });
         }
         return null;
       }
       const error = data.error || (data.code === 'HOST_FINGERPRINT_REQUIRED' ? '未确认主机指纹，登录已取消' : '登录失败');
-      setLoginError(error);
+      if (!options?.silentFailure) setLoginError(error);
       return error;
     } catch (error) {
       const message = error instanceof Error ? error.message : '建立集群会话失败，请重新连接。';
-      setLoginError(message);
+      if (!options?.silentFailure) setLoginError(message);
       return message;
     } finally {
       setIsLoggingIn(false);
@@ -1206,7 +1616,10 @@ export default function App() {
 
   const handleAddCluster = async (info: LoginCredentials) => {
     const error = await connectCluster(info, addingCluster === 'storage');
-    if (!error) setAddingCluster(false);
+    if (!error) {
+      setAddingCluster(false);
+      setLoginInitialProfile(null);
+    }
     return error;
   };
 
@@ -1273,17 +1686,23 @@ export default function App() {
     if (!current) return;
     const storageKey = conversationStorageKey(current);
     const timer = autoSaveTimersRef.current.get(storageKey);
-    if (timer) clearTimeout(timer);
-    autoSaveTimersRef.current.delete(storageKey);
+    if (timer) {
+      clearTimeout(timer);
+      autoSaveTimersRef.current.delete(storageKey);
+      if (current.messages.length > 0 && (current.kind === 'local' || (current.connectionState ?? 'connected') === 'connected')) {
+        void saveConversationSnapshot(current).catch(() => {});
+      }
+    }
     autoSaveEpochRef.current.set(storageKey, (autoSaveEpochRef.current.get(storageKey) || 0) + 1);
     updateTab(conversationTabId, seed ?? {
       activeConversationId: null,
       conversationContextId: createConversationContextId(),
       conversationSummary: '',
+      dshSessionId: undefined,
       messages: [],
     });
     setLoadingConversationId(null);
-  }, [updateTab]);
+  }, [updateTab, saveConversationSnapshot]);
 
   const handleLoadConversation = useCallback(async (id: string) => {
     const tabId = activeTabIdRef.current || LOCAL_WORKBENCH_ID;
@@ -1291,8 +1710,13 @@ export default function App() {
     if (!current) return;
     const currentStorageKey = conversationStorageKey(current);
     const pendingSave = autoSaveTimersRef.current.get(currentStorageKey);
-    if (pendingSave) clearTimeout(pendingSave);
-    autoSaveTimersRef.current.delete(currentStorageKey);
+    if (pendingSave) {
+      clearTimeout(pendingSave);
+      autoSaveTimersRef.current.delete(currentStorageKey);
+      if (current.messages.length > 0 && (current.kind === 'local' || (current.connectionState ?? 'connected') === 'connected')) {
+        void saveConversationSnapshot(current).catch(() => {});
+      }
+    }
     autoSaveEpochRef.current.set(currentStorageKey, (autoSaveEpochRef.current.get(currentStorageKey) || 0) + 1);
     // Abort any in-flight load
     if (loadAbortRef.current) {
@@ -1325,6 +1749,9 @@ export default function App() {
       if (controller.signal.aborted) return;
       if (data.success && Array.isArray(data.conversation?.messages)) {
         const loadedContextId = String(data.conversation.contextKey || `saved-${id}`);
+        const loadedDshSessionId = typeof data.conversation.dshSessionId === 'string' && data.conversation.dshSessionId.trim()
+          ? data.conversation.dshSessionId.trim()
+          : undefined;
         const loadedStorageKey = `${tabId}\u0000${loadedContextId}`;
         autoSaveConversationIdsRef.current.set(loadedStorageKey, id);
         autoSaveSeenMessagesRef.current.set(loadedStorageKey, data.conversation.messages);
@@ -1332,6 +1759,7 @@ export default function App() {
           activeConversationId: id,
           conversationContextId: loadedContextId,
           conversationSummary: data.conversation.summary || '',
+          ...(loadedDshSessionId ? { dshSessionId: loadedDshSessionId } : {}),
           messages: data.conversation.messages,
         });
       } else {
@@ -1382,6 +1810,9 @@ export default function App() {
       );
       if (serverMessages.length === 0) return;
       const summary = String(data.conversation.summary || '');
+      const loadedDshSessionId = typeof data.conversation.dshSessionId === 'string' && data.conversation.dshSessionId.trim()
+        ? data.conversation.dshSessionId.trim()
+        : undefined;
       const resolvedContextId = expectedContextId || String(data.conversation.contextKey || `saved-${conversationId}`);
       const key = conversationStorageKey({ sessionId: targetSessionId, conversationContextId: resolvedContextId });
       if (unsyncedRef.current.has(key)) return;
@@ -1395,14 +1826,15 @@ export default function App() {
         const shouldReplace = serverMessages.length > matchingTab.messages.length
           || (serverMessages.length === matchingTab.messages.length
             && serverMessages.at(-1)?.content !== matchingTab.messages.at(-1)?.content);
-        if (shouldReplace) {
+        if (shouldReplace || (loadedDshSessionId && loadedDshSessionId !== matchingTab.dshSessionId)) {
           const sk = conversationStorageKey(matchingTab);
           autoSaveConversationIdsRef.current.set(sk, conversationId);
-          autoSaveSeenMessagesRef.current.set(sk, serverMessages);
+          if (shouldReplace) autoSaveSeenMessagesRef.current.set(sk, serverMessages);
           updateConversationTab(matchingTab.sessionId, matchingTab.conversationContextId, {
             activeConversationId: conversationId,
-            messages: serverMessages,
+            ...(shouldReplace ? { messages: serverMessages } : {}),
             ...(summary ? { conversationSummary: summary } : {}),
+            ...(loadedDshSessionId ? { dshSessionId: loadedDshSessionId } : {}),
           });
         }
       }
@@ -1420,7 +1852,8 @@ export default function App() {
           const shouldUpdateMsgs = serverMessages.length > prevMsgs.length
             || (serverMessages.length === prevMsgs.length && serverMessages.at(-1)?.content !== prevMsgs.at(-1)?.content);
           const needsId = task.snapshot?.activeConversationId !== conversationId;
-          if (!shouldUpdateMsgs && !needsId) return task;
+          const needsDsh = Boolean(loadedDshSessionId && task.snapshot?.dshSessionId !== loadedDshSessionId);
+          if (!shouldUpdateMsgs && !needsId && !needsDsh) return task;
           changed = true;
           return {
             ...task,
@@ -1431,6 +1864,7 @@ export default function App() {
               conversationContextId: task.snapshot?.conversationContextId || resolvedContextId,
               conversationSummary: summary || task.snapshot?.conversationSummary || '',
               sessionId: task.snapshot?.sessionId || targetSessionId,
+              ...(loadedDshSessionId || task.snapshot?.dshSessionId ? { dshSessionId: loadedDshSessionId || task.snapshot?.dshSessionId } : {}),
             },
           };
         });
@@ -1565,6 +1999,163 @@ export default function App() {
     return () => clearInterval(timer);
   }, [hasBackgroundRuns, liveRunningTaskIds.size, refreshBackgroundRuns]);
 
+  /** 点击对话或启动恢复时：解析该对话所属集群（或默认集群），已连接则直切并同步，
+   *  未连接且用户已保存账号密码时自动登录并挂载该对话上下文。 */
+  const autoConnectClusterForTask = useCallback(async (
+    task: LabTask,
+    explicitBinding?: TaskClusterBinding | null,
+    opts?: { interactive?: boolean },
+  ) => {
+    if (publicWeb) return;
+    // 显式本地副本（local-backup-*）留在本地工作台
+    if (task.snapshot?.activeConversationId?.startsWith('local-backup-')) return;
+
+    const state = labStateRef.current;
+    let binding = explicitBinding ?? resolveTaskClusterBinding(task, state.storageIdentities);
+    const profiles = await listLoginProfiles().catch(() => []);
+    if (!binding) {
+      const defaultProfile = resolveDefaultClusterProfile(profiles, state.defaultClusterProfileId, {
+        host: localStorage.getItem('ssh_host') || '',
+        port: localStorage.getItem('ssh_port') || '22',
+        username: localStorage.getItem('ssh_username') || '',
+      });
+      if (defaultProfile) {
+        binding = clusterBindingFromConnInfo(defaultProfile, defaultProfile.name);
+      }
+    }
+    if (!binding) return;
+
+    // 1) 该集群已经在线：直接切到对应标签，原样恢复上下文并同步
+    const connected = findConnectedClusterTab(tabsRef.current, binding, task.snapshot?.sessionId);
+    if (connected) {
+      const snap = task.snapshot;
+      const restored = snap
+        ? {
+            messages: snap.messages,
+            activeConversationId: snap.activeConversationId,
+            conversationContextId: snap.conversationContextId || createConversationContextId(),
+            conversationSummary: snap.conversationSummary || '',
+            ...(snap.dshSessionId ? { dshSessionId: snap.dshSessionId } : {}),
+          }
+        : {
+            messages: [],
+            activeConversationId: null,
+            conversationContextId: createConversationContextId(),
+            conversationSummary: '',
+          };
+      const nextKey = `${connected.sessionId}\u0000${restored.conversationContextId}`;
+      autoSaveSeenMessagesRef.current.set(nextKey, restored.messages);
+      if (restored.activeConversationId) autoSaveConversationIdsRef.current.set(nextKey, restored.activeConversationId);
+      setLabState(s => ({
+        ...s,
+        tasks: s.tasks.map(t => t.id === task.id
+          ? { ...t, clusterBinding: binding!, snapshot: { ...restored, sessionId: connected.sessionId } }
+          : t),
+      }));
+      if (labStateRef.current.taskId === task.id) {
+        updateTab(connected.sessionId, restored);
+        setActiveTabId(connected.sessionId);
+      }
+      if (restored.activeConversationId && restored.messages.length === 0) {
+        void handleLoadConversation(restored.activeConversationId);
+      } else {
+        void syncTasksWithConnectedCluster(connected);
+      }
+      return;
+    }
+
+    // 2) 集群离线：查找匹配档案，如保存了密码则静默自动登录
+    const profile = findMatchingLoginProfile(profiles, {
+      host: binding.host,
+      port: String(binding.port),
+      username: binding.username,
+    });
+    const label = binding.label || profile?.name || `${binding.username}@${binding.host}`;
+    if (!profile || !profile.hasSavedPassword) {
+      if (opts?.interactive) {
+        setLoginInitialProfile({ host: binding.host, port: binding.port, username: binding.username });
+        setAppNotice(`对话所属集群 ${label} 尚未登录（未保存密码），请登录后自动同步。`);
+      }
+      return;
+    }
+
+    const inFlight = autoLoginInFlightRef.current.get(profile.id);
+    if (inFlight) {
+      const err = await inFlight;
+      if (!err) {
+        const nowConnected = findConnectedClusterTab(tabsRef.current, binding);
+        if (nowConnected && labStateRef.current.taskId === task.id) {
+          const latestTask = labStateRef.current.tasks.find(t => t.id === task.id) ?? task;
+          const snap = latestTask.snapshot;
+          if (snap) {
+            updateTab(nowConnected.sessionId, {
+              messages: snap.messages,
+              activeConversationId: snap.activeConversationId,
+              conversationContextId: snap.conversationContextId,
+              conversationSummary: snap.conversationSummary,
+              ...(snap.dshSessionId ? { dshSessionId: snap.dshSessionId } : {}),
+            });
+          }
+          setActiveTabId(nowConnected.sessionId);
+        }
+      }
+      return;
+    }
+
+    const runAutoLogin = (async (): Promise<string | null> => {
+      try {
+        const secrets = await getProfileSecrets(profile.id);
+        if (!secrets?.password) return '未读取到已保存的密码';
+        const verificationCode = secrets.totpSecret ? await generateTOTP(secrets.totpSecret) : '';
+        const expectedFingerprint = profile.fingerprint
+          || getStoredFingerprint({ host: profile.host, port: String(profile.port), username: profile.username });
+        const jobConfig = getLocalClusterJobConfig({
+          host: profile.host,
+          port: String(profile.port),
+          username: profile.username,
+        }) ?? undefined;
+        setAppNotice(`正在自动登录默认集群 ${label}…`);
+        const err = await connectCluster({
+          host: profile.host,
+          port: String(profile.port),
+          username: profile.username,
+          password: secrets.password,
+          verificationCode,
+          ...(secrets.totpSecret ? { totpSecret: secrets.totpSecret } : {}),
+          ...(expectedFingerprint ? { expectedFingerprint } : {}),
+          ...(jobConfig ? { jobConfig } : {}),
+        }, false, { attachTaskId: task.id, silentFailure: true });
+        if (!err) {
+          setAppNotice(`已自动登录集群 ${label} 并同步对话上下文`);
+          return null;
+        }
+        if (opts?.interactive) {
+          setLoginInitialProfile({ host: profile.host, port: profile.port, username: profile.username });
+          setLoginError(`自动登录 ${label} 失败：${err}`);
+          setAddingCluster('compute');
+        }
+        setAppNotice(`自动登录 ${label} 失败（${err}），请确认账号密码或动态验证码。`);
+        return err;
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : '自动登录异常';
+        if (opts?.interactive) {
+          setLoginInitialProfile({ host: binding.host, port: binding.port, username: binding.username });
+          setAppNotice(`自动登录 ${label} 失败（${msg}），请手动登录。`);
+        }
+        return msg;
+      }
+    })();
+
+    autoLoginInFlightRef.current.set(profile.id, runAutoLogin);
+    try {
+      await runAutoLogin;
+    } finally {
+      if (autoLoginInFlightRef.current.get(profile.id) === runAutoLogin) {
+        autoLoginInFlightRef.current.delete(profile.id);
+      }
+    }
+  }, [publicWeb, setLabState, updateTab, handleLoadConversation, syncTasksWithConnectedCluster]);
+
   // A task owns its complete conversation context, independently of project metadata.
   useEffect(() => {
     const select = (event: Event) => {
@@ -1572,29 +2163,42 @@ export default function App() {
       const task = state.tasks.find(t => t.id === (event as CustomEvent<string>).detail);
       if (!task || task.id === state.taskId) return;
       const saved = task.snapshot;
-      // 新建空白任务沿用当前激活的计算目标（若已连接集群，新建任务默认仍在当前集群而非突然踢回本地）
-      const targetId = saved?.sessionId && tabsRef.current.some(t => t.sessionId === saved.sessionId)
-        ? saved.sessionId
+      const old = tabsRef.current.find(t => t.sessionId === activeTabIdRef.current);
+      // 切走前先冲刷原任务防抖队列里的待保存写入，避免最后几秒内容未同步到集群
+      if (old && old.messages.length > 0) {
+        const oldKey = conversationStorageKey(old);
+        if (autoSaveTimersRef.current.has(oldKey) && (old.kind === 'local' || (old.connectionState ?? 'connected') === 'connected')) {
+          void queueLatestSave(oldKey).catch(() => {});
+        }
+      }
+
+      const taskBinding = resolveTaskClusterBinding(task, state.storageIdentities);
+      const matchedClusterTab = findConnectedClusterTab(tabsRef.current, taskBinding, saved?.sessionId);
+      // 优先跳转到该对话对应（或同账号重连后）的在线集群标签；若未连接，先展示原快照并触发后台自动登录，
+      // 绝不再调用 taskContextForResource 清空 activeConversationId / conversationContextId / dshSessionId！
+      const targetId = matchedClusterTab
+        ? matchedClusterTab.sessionId
         : !saved
           ? (activeTabIdRef.current ?? tabsRef.current.find(t => t.kind === 'local')?.sessionId ?? null)
           : (tabsRef.current.find(t => t.kind === 'local')?.sessionId ?? activeTabIdRef.current);
       if (!targetId) return;
-      const old = tabsRef.current.find(t => t.sessionId === activeTabIdRef.current);
-      const isSavedRunning = Boolean(
-        liveRunningTaskIdsRef.current.has(task.id)
-        || (saved?.activeConversationId && backgroundRunningKeysRef.current.has(saved.activeConversationId))
-        || (saved?.conversationContextId && backgroundRunningKeysRef.current.has(saved.conversationContextId)),
-      );
+
       const restored = saved
-        ? (targetId === saved.sessionId || isSavedRunning)
-          ? {
-              messages: saved.messages,
-              activeConversationId: saved.activeConversationId,
-              conversationContextId: saved.conversationContextId,
-              conversationSummary: saved.conversationSummary,
-            }
-          : taskContextForResource(saved)
-        : { messages: [], activeConversationId: null, conversationContextId: createConversationContextId(), conversationSummary: '' };
+        ? {
+            messages: saved.messages,
+            activeConversationId: saved.activeConversationId,
+            conversationContextId: saved.conversationContextId || createConversationContextId(),
+            conversationSummary: saved.conversationSummary || '',
+            ...(saved.dshSessionId ? { dshSessionId: saved.dshSessionId } : {}),
+          }
+        : {
+            messages: [],
+            activeConversationId: null,
+            conversationContextId: createConversationContextId(),
+            conversationSummary: '',
+          };
+
+      const oldBinding = old?.kind === 'cluster' ? clusterBindingFromConnInfo(old.connInfo) : undefined;
       setLabState(s => ({
         ...s,
         taskId: task.id,
@@ -1603,21 +2207,30 @@ export default function App() {
           if (t.id === s.taskId && old) {
             return {
               ...t,
+              ...(oldBinding ? { clusterBinding: oldBinding } : {}),
               snapshot: {
                 messages: old.messages,
                 activeConversationId: old.activeConversationId,
                 conversationContextId: old.conversationContextId,
                 conversationSummary: old.conversationSummary,
-                sessionId: old.sessionId,
+                // 若旧任务有离线集群绑定，切走时不要把 snapshot.sessionId 覆写成 local-workbench
+                sessionId: old.sessionId === LOCAL_WORKBENCH_ID && t.clusterBinding && t.snapshot?.sessionId && t.snapshot.sessionId !== LOCAL_WORKBENCH_ID
+                  ? t.snapshot.sessionId
+                  : old.sessionId,
+                ...(old.dshSessionId || t.snapshot?.dshSessionId ? { dshSessionId: old.dshSessionId || t.snapshot?.dshSessionId } : {}),
               },
             };
           }
-          if (t.id === task.id && !t.snapshot) {
+          if (t.id === task.id) {
+            const effectiveSessionId = matchedClusterTab
+              ? matchedClusterTab.sessionId
+              : (t.snapshot?.sessionId || targetId);
             return {
               ...t,
+              ...(taskBinding ? { clusterBinding: taskBinding } : {}),
               snapshot: {
                 ...restored,
-                sessionId: targetId,
+                sessionId: effectiveSessionId,
               },
             };
           }
@@ -1634,20 +2247,23 @@ export default function App() {
       setActiveTabId(targetId);
       updateTab(targetId, restored);
       setWorkspaceView('chat'); setWorkbenchSidebarTab('conversations');
-      if (saved?.activeConversationId && targetId === saved.sessionId && !liveRunningTaskIdsRef.current.has(task.id)) {
-        if (saved.messages.length === 0) {
-          if (targetId === activeTabIdRef.current) void handleLoadConversation(saved.activeConversationId);
-          else pendingConversationLoadRef.current = saved.activeConversationId;
+      if (matchedClusterTab && restored.activeConversationId && !liveRunningTaskIdsRef.current.has(task.id)) {
+        if (restored.messages.length === 0) {
+          if (targetId === activeTabIdRef.current) void handleLoadConversation(restored.activeConversationId);
+          else pendingConversationLoadRef.current = restored.activeConversationId;
         } else {
           // 即使本地快照已有消息，也后台拉取一次服务端存档，及时带回切走期间完成的 AI 答复
-          void syncConversationFromServer(saved.activeConversationId, targetId, saved.conversationContextId, task.id);
+          void syncConversationFromServer(restored.activeConversationId, targetId, restored.conversationContextId, task.id);
         }
+      } else if (!matchedClusterTab) {
+        // 目标集群（或默认集群）尚未连接：尝试用已保存账号密码自动登录并跳转同步
+        void autoConnectClusterForTask(task, taskBinding, { interactive: true });
       }
       void refreshBackgroundRuns();
     };
     window.addEventListener('lab-task-open', select);
     return () => window.removeEventListener('lab-task-open', select);
-  }, [setLabState, updateTab, handleLoadConversation, syncConversationFromServer, refreshBackgroundRuns]);
+  }, [setLabState, updateTab, handleLoadConversation, syncConversationFromServer, refreshBackgroundRuns, queueLatestSave, autoConnectClusterForTask]);
   useEffect(() => {
     const current = activeTab;
     if (!current) return;
@@ -1655,13 +2271,23 @@ export default function App() {
       const target = s.tasks.find(task => task.id === s.taskId);
       if (!target) return s;
       const prev = target.snapshot;
+      const nextDsh = current.dshSessionId ?? prev?.dshSessionId;
+      const currentBinding = current.kind === 'cluster' ? clusterBindingFromConnInfo(current.connInfo) : null;
+      // 当任务绑定了离线集群且暂时借用 local-workbench 展示等待自动登录时，保留原 clusterBinding 与原非本地 sessionId 指针
+      const preserveOfflineClusterSession = current.sessionId === LOCAL_WORKBENCH_ID
+        && Boolean(target.clusterBinding || resolveTaskClusterBinding(target, s.storageIdentities))
+        && Boolean(prev?.sessionId && prev.sessionId !== LOCAL_WORKBENCH_ID)
+        && prev?.messages === current.messages;
+      const nextSessionId = preserveOfflineClusterSession ? prev!.sessionId : current.sessionId;
       if (
         prev
         && prev.messages === current.messages
         && prev.activeConversationId === current.activeConversationId
         && prev.conversationContextId === current.conversationContextId
         && prev.conversationSummary === current.conversationSummary
-        && prev.sessionId === current.sessionId
+        && prev.sessionId === nextSessionId
+        && prev.dshSessionId === nextDsh
+        && (!currentBinding || target.clusterBinding?.profileId === currentBinding.profileId)
       ) {
         return s;
       }
@@ -1670,27 +2296,46 @@ export default function App() {
         tasks: s.tasks.map(task => task.id === s.taskId
           ? {
               ...task,
+              ...(currentBinding ? { clusterBinding: currentBinding } : {}),
               snapshot: {
                 messages: current.messages,
                 activeConversationId: current.activeConversationId,
                 conversationContextId: current.conversationContextId,
                 conversationSummary: current.conversationSummary,
-                sessionId: current.sessionId,
+                sessionId: nextSessionId,
+                ...(nextDsh ? { dshSessionId: nextDsh } : {}),
               },
             }
           : task),
       };
     });
-  }, [activeTab?.messages, activeTab?.activeConversationId, activeTab?.conversationContextId, activeTab?.conversationSummary, activeTab?.sessionId, setLabState]);
+  }, [activeTab?.messages, activeTab?.activeConversationId, activeTab?.conversationContextId, activeTab?.conversationSummary, activeTab?.sessionId, activeTab?.dshSessionId, setLabState]);
   const restoredLab = useRef(false);
   useEffect(() => {
-    if(restoredLab.current) return; restoredLab.current=true;
-    const task=labStateRef.current.tasks.find(t=>t.id===labStateRef.current.taskId);
-    if (task?.snapshot && !publicWeb) {
-      const saved = task.snapshot;
-      updateTab(LOCAL_WORKBENCH_ID, saved.sessionId === LOCAL_WORKBENCH_ID ? saved : taskContextForResource(saved));
+    if (restoredLab.current) return;
+    restoredLab.current = true;
+    const task = labStateRef.current.tasks.find(t => t.id === labStateRef.current.taskId);
+    if (!publicWeb && task) {
+      if (task.snapshot) {
+        const saved = task.snapshot;
+        const localKey = `${LOCAL_WORKBENCH_ID}\u0000${saved.conversationContextId}`;
+        autoSaveSeenMessagesRef.current.set(localKey, saved.messages);
+        if (saved.activeConversationId) {
+          autoSaveConversationIdsRef.current.set(localKey, saved.activeConversationId);
+        }
+        // 启动恢复时绝不调用 taskContextForResource 破坏 activeConversationId / conversationContextId / dshSessionId
+        updateTab(LOCAL_WORKBENCH_ID, {
+          messages: saved.messages,
+          activeConversationId: saved.activeConversationId,
+          conversationContextId: saved.conversationContextId || createConversationContextId(),
+          conversationSummary: saved.conversationSummary || '',
+          ...(saved.dshSessionId ? { dshSessionId: saved.dshSessionId } : {}),
+        });
+      }
+      // 若当前活跃任务绑定了集群（或存在已保存凭据的默认集群），启动时自动连接并同步上下文
+      void autoConnectClusterForTask(task, undefined, { interactive: false });
     }
-  },[publicWeb,updateTab]);
+  }, [publicWeb, updateTab, autoConnectClusterForTask]);
 
   const forkFromMessage = useCallback((index: number) => {
     const current = tabsRef.current.find(tab => tab.sessionId === activeTabIdRef.current);
@@ -1984,13 +2629,28 @@ export default function App() {
           { messages: msgs.map(message => message.resourceSessionId ? message : { ...message, resourceSessionId: executionSessionId }) },
           taskId,
         ),
+        onDshSessionIdChange: dshSessionId => updateConversationTab(
+          storageSessionId,
+          contextId,
+          { dshSessionId },
+          taskId,
+        ),
+        onTurnCompleted: () => {
+          // 回合结束立即清掉陈旧后台运行占位并冲刷自动保存，防止 backgroundRunningKeysRef 竞态漏存最后一条答复。
+          const sk = `${storageSessionId}\u0000${contextId}`;
+          backgroundRunningKeysRef.current.delete(contextId);
+          const knownConvId = autoSaveConversationIdsRef.current.get(sk)
+            ?? findLatestCandidate(sk)?.activeConversationId;
+          if (knownConvId) backgroundRunningKeysRef.current.delete(knownConvId);
+          void queueLatestSave(sk).catch(() => {});
+        },
         onEnsureConversation: msgs => ensureConversationSaved(msgs, { sessionId: storageSessionId, contextId, taskId }),
         onRunningChange: running => handleTaskRunningChange(taskId, running),
       };
       tabCallbacksRef.current.set(callbackKey, cbs);
     }
     return cbs;
-  }, [updateConversationTab, ensureConversationSaved, handleTaskRunningChange]);
+  }, [updateConversationTab, ensureConversationSaved, handleTaskRunningChange, findLatestCandidate, queueLatestSave]);
 
   useEffect(() => {
     if (tabCallbacksRef.current.size > 24) tabCallbacksRef.current.clear();
@@ -2142,6 +2802,7 @@ export default function App() {
       contextId: string;
       activeConversationId: string | null;
       conversationSummary: string;
+      dshSessionId?: string;
       messages: Message[];
       clusterTab: ClusterTab | null;
     }> = [];
@@ -2157,6 +2818,7 @@ export default function App() {
           contextId: conversationTab.conversationContextId,
           activeConversationId: conversationTab.activeConversationId,
           conversationSummary: conversationTab.conversationSummary,
+          dshSessionId: conversationTab.dshSessionId || task.snapshot?.dshSessionId,
           messages: conversationTab.messages,
           clusterTab: activeClusterTab,
         });
@@ -2170,6 +2832,7 @@ export default function App() {
           contextId: snap.conversationContextId,
           activeConversationId: snap.activeConversationId,
           conversationSummary: snap.conversationSummary,
+          dshSessionId: snap.dshSessionId,
           messages: snap.messages,
           clusterTab: hostTab?.kind === 'cluster' ? hostTab : null,
         });
@@ -2183,13 +2846,36 @@ export default function App() {
       <LabSidebar
         onOpenAiSettings={() => {setWorkspaceView('chat');chatActionsRef.current?.openSettings();}}
         onSaveTask={async () => {
-          const current=tabsRef.current.find(tab=>tab.sessionId===activeTabIdRef.current);
-          const state=labStateRef.current;
-          const snapshot=current ? {messages:current.messages,activeConversationId:current.activeConversationId,conversationContextId:current.conversationContextId,conversationSummary:current.conversationSummary,sessionId:current.sessionId} : undefined;
-          const next={...state,tasks:state.tasks.map(task=>task.id===state.taskId?{...task,...(snapshot?{snapshot}:{}),updatedAt:new Date().toISOString()}:task)};
+          const current = tabsRef.current.find(tab => tab.sessionId === activeTabIdRef.current);
+          const state = labStateRef.current;
+          const binding = current?.kind === 'cluster' ? clusterBindingFromConnInfo(current.connInfo) : undefined;
+          const snapshot = current ? {
+            messages: current.messages,
+            activeConversationId: current.activeConversationId,
+            conversationContextId: current.conversationContextId,
+            conversationSummary: current.conversationSummary,
+            sessionId: current.sessionId,
+            ...(current.dshSessionId ? { dshSessionId: current.dshSessionId } : {}),
+          } : undefined;
+          const next = {
+            ...state,
+            tasks: state.tasks.map(task => task.id === state.taskId
+              ? { ...task, ...(binding ? { clusterBinding: binding } : {}), ...(snapshot ? { snapshot } : {}), updatedAt: new Date().toISOString() }
+              : task),
+          };
           persistLabState(next);
           setLabState(next);
-          if(current) await queueLatestSave(conversationStorageKey(current));
+          if (current) await queueLatestSave(conversationStorageKey(current));
+        }}
+        onSyncClusterConversations={async () => {
+          const connectedClusters = tabsRef.current.filter(
+            t => t.kind === 'cluster' && (t.connectionState ?? 'connected') === 'connected',
+          );
+          if (connectedClusters.length === 0) return;
+          for (const clusterTab of connectedClusters) {
+            await syncTasksWithConnectedCluster(clusterTab);
+          }
+          setAppNotice(`已完成与 ${connectedClusters.length} 台集群的对话双向同步`);
         }}
         activeTab={workbenchSidebarTab}
         fileTransferOpen={fileTransferOpen}
@@ -2247,6 +2933,7 @@ export default function App() {
         }}
         onAddCluster={() => {
           setComputeBackendOpen(false);
+          setLoginInitialProfile(null);
           setAddingCluster('compute');
         }}
         onOpenComputeBackend={() => setComputeBackendOpen(true)}
@@ -2369,6 +3056,9 @@ export default function App() {
                   aiClusterControl={!!entry.clusterTab && aiClusterControl}
                   activeConversationId={entry.activeConversationId}
                   conversationContextId={entry.contextId}
+                  dshSessionId={entry.dshSessionId}
+                  onDshSessionIdChange={entryCallbacks.onDshSessionIdChange}
+                  onTurnCompleted={entryCallbacks.onTurnCompleted}
                   loadingConversationId={entry.isActiveTask ? loadingConversationId : null}
                   conversationSummary={entry.conversationSummary}
                   onPickRemoteFolder={entry.clusterTab ? requestRemotePath : undefined}
@@ -2595,6 +3285,7 @@ export default function App() {
         }}
         onAddCluster={() => {
           setComputeBackendOpen(false);
+          setLoginInitialProfile(null);
           setAddingCluster('compute');
         }}
         onDisconnect={id => void handleCloseTab(id)}
@@ -2645,7 +3336,7 @@ export default function App() {
             exit={{ opacity: 0 }}
             transition={{ duration: 0.15 }}
             className="fixed inset-0 z-[80] bg-scholar-950/80 flex items-center justify-center p-4 backdrop-blur-sm"
-            onClick={() => setAddingCluster(false)}
+            onClick={() => { setAddingCluster(false); setLoginInitialProfile(null); }}
           >
             {/* 内容超高时可滚动，否则下方的账号下拉/输入框够不到 */}
             <motion.div
@@ -2662,7 +3353,8 @@ export default function App() {
                 loginError={loginError}
                 embedded
                 storageOnly={addingCluster === 'storage'}
-                onCancel={() => setAddingCluster(false)}
+                initialProfile={loginInitialProfile}
+                onCancel={() => { setAddingCluster(false); setLoginInitialProfile(null); }}
               />
             </motion.div>
           </motion.div>

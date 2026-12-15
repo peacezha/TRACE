@@ -50,14 +50,16 @@ interface LoginFormProps {
  embedded?: boolean;
  /** 仅添加远程存储目录，不切换计算目标 */
  storageOnly?: boolean;
+ /** 可选预填集群身份（点击某对话需要手动补充密码/验证码时自动定位该账号） */
+ initialProfile?: { host: string; port?: string | number; username: string } | null;
  onCancel?: () => void;
 }
 
-export default function LoginForm({ onLogin, isLoggingIn, loginError, embedded = false, storageOnly = false, onCancel }: LoginFormProps) {
+export default function LoginForm({ onLogin, isLoggingIn, loginError, embedded = false, storageOnly = false, initialProfile = null, onCancel }: LoginFormProps) {
  const { t } = useI18n();
- const [host, setHost] = useState(isPublicWeb() ? '' : localStorage.getItem("ssh_host") || "");
- const [port, setPort] = useState(isPublicWeb() ? '22' : localStorage.getItem("ssh_port") || "22");
- const [username, setUsername] = useState(isPublicWeb() ? '' : localStorage.getItem("ssh_username") || "");
+ const [host, setHost] = useState(initialProfile?.host || (isPublicWeb() ? '' : localStorage.getItem("ssh_host") || ""));
+ const [port, setPort] = useState(initialProfile?.port ? String(initialProfile.port) : (isPublicWeb() ? '22' : localStorage.getItem("ssh_port") || "22"));
+ const [username, setUsername] = useState(initialProfile?.username || (isPublicWeb() ? '' : localStorage.getItem("ssh_username") || ""));
  const [password, setPassword] = useState("");
  const [verificationCode, setVerificationCode] = useState("");
  const [showPassword, setShowPassword] = useState(false);

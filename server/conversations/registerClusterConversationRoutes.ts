@@ -10,7 +10,7 @@ import type { ClusterConversationStore, ConversationSummary } from './clusterCon
 import type { LocalConversationStore } from './localConversations';
 
 export interface ClusterConversationRouteDeps {
-  clusterConversationStoreFor: (req: Request) => ClusterConversationStore | undefined;
+  clusterConversationStoreFor: (req: Request) => ClusterConversationStore | undefined | Promise<ClusterConversationStore | undefined>;
   localStore: LocalConversationStore;
 }
 
@@ -24,7 +24,7 @@ export interface ClusterConversationSummary extends ConversationSummary {
 export function registerClusterConversationRoutes(app: Express, deps: ClusterConversationRouteDeps): void {
   // 注意：必须在 /api/conversations/:id 之前注册，否则 'cluster' 会被当成对话 id。
   app.get('/api/conversations/cluster', async (req, res) => {
-    const clusterStore = deps.clusterConversationStoreFor(req);
+    const clusterStore = await deps.clusterConversationStoreFor(req);
     if (!clusterStore) {
       // 无活跃会话不是错误：前端把远程来源视为不可用，仅展示本地列表
       res.json({ success: true, connected: false, conversations: [] });
@@ -46,7 +46,7 @@ export function registerClusterConversationRoutes(app: Express, deps: ClusterCon
   });
 
   app.post('/api/conversations/:id/import', async (req, res) => {
-    const clusterStore = deps.clusterConversationStoreFor(req);
+    const clusterStore = await deps.clusterConversationStoreFor(req);
     if (!clusterStore) {
       res.status(401).json({ success: false, error: '从计算资源导入需要活跃的 SSH 会话' });
       return;

@@ -99,7 +99,7 @@ const fakeClient = {
   }),
 };
 
-import { runDshAgent } from './dshAgentRunner';
+import { buildDshPriorTurnsBlock, isDshNativeSlashCommand, runDshAgent } from './dshAgentRunner';
 import { ensureSidecar } from './dshSidecar';
 import { getDshSessionBinding, getDshInteractionHandler } from './bridgeState';
 import { initJobAgentBindings } from './jobAgentBindings';
@@ -617,5 +617,73 @@ describe('runDshAgent (sdk channel)', () => {
     expect(run.sent).toContainEqual(expect.objectContaining({ type: 'dsh_subagent', status: 'started', childSessionId: 'child-12345678' }));
     expect(run.sent).toContainEqual(expect.objectContaining({ type: 'dsh_subagent', status: 'finished', outcome: 'ok', preview: '子任务核查通过' }));
     expect(run.sent).toContainEqual(expect.objectContaining({ type: 'done', content: '主任务已汇总' }));
+  });
+
+  it('reuses persisted dshSessionId across reconnects/workspace changes, emits dsh_session, and instructs todo_write planning', async () => {
+    const first = pendingRun({
+      conversationKey: 'user@hpc.test:22:ctx-durable-uuid-0001',
+      sshSessionId: 'ssh-old',
+      userText: '帮我规划并执行 RNA-seq 质控与比对流程',
+    });
+    await waitForPrompt();
+    const sessionId = fakeClient.prompt.mock.calls[0][0].sessionId;
+    expect(harness.lastPromptText).toContain('todo_write');
+    expect(harness.lastPromptText).toContain('任务规划规范');
+    expect(first.sent).toContainEqual(expect.objectContaining({ type: 'dsh_session', sessionId }));
+    emit(sessionId, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已制定计划' }] } } });
+    emit(sessionId, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+    await first.promise;
+
+    // 集群重连更换了 sshSessionId，但 conversationKey / dshSessionId 持久复用同一 DSH 会话
+    const second = pendingRun({
+      conversationKey: 'user@hpc.test:22:ctx-durable-uuid-0001',
+      sshSessionId: 'ssh-new',
+      dshSessionId: sessionId,
+      dataRoot: first.dataRoot,
+      userText: '继续第二步',
+    });
+    await vi.waitFor(() => expect(fakeClient.prompt).toHaveBeenCalledTimes(2));
+    expect(fakeClient.prompt.mock.calls[1][0].sessionId).toBe(sessionId);
+    emit(sessionId, { type: 'turn/end', data: { reason: { kind: 'aborted' } } });
+    await second.promise;
+  });
+
+  it('reconstructs prior user/assistant turns without letting system tool traces crowd them out', () => {
+    const messages = [
+      { role: 'user', content: '请分析小麦 RNA-seq 样本 WT vs KO' },
+      { role: 'assistant', content: '已制定 3 步计划：1) FastQC 2) HISAT2 比对 3) DESeq2 差异分析。' },
+      ...Array.from({ length: 16 }, (_, i) => ({ role: 'system', content: `[AI 执行命令] step-${i} bjobs -w` })),
+      { role: 'system', content: '[📋 DSH 任务清单]\n✓ FastQC 质控\n▸ HISAT2 比对' },
+      { role: 'user', content: '现在接着跑第三步差异分析' },
+    ];
+    const block = buildDshPriorTurnsBlock(messages, true, 'fresh');
+    expect(block).toContain('请分析小麦 RNA-seq 样本 WT vs KO');
+    expect(block).toContain('已制定 3 步计划');
+    expect(block).toContain('DSH 任务清单');
+    expect(block).not.toContain('现在接着跑第三步差异分析');
+  });
+
+  it('recognizes /plan slash commands and binds child subagents to the parent cluster session', async () => {
+    expect(isDshNativeSlashCommand('/plan 设计 ChIP-seq 流程')).toBe(true);
+    expect(isDshNativeSlashCommand('/计划 设计 ChIP-seq 流程')).toBe(true);
+
+    const run = pendingRun({ conversationKey: 'subagent-bind-test', sshSessionId: 'ssh-parent' });
+    await waitForPrompt();
+    const parentSid = fakeClient.prompt.mock.calls[0][0].sessionId;
+    emitSubagentStarted({ parentSessionId: parentSid, childSessionId: 'child-sub-999' });
+    expect(getDshSessionBinding('child-sub-999')?.sshSessionId).toBe('ssh-parent');
+    expect(getDshInteractionHandler('child-sub-999')).toBeDefined();
+
+    emitSubagentFinished({
+      parentSessionId: parentSid,
+      childSessionId: 'child-sub-999',
+      agentId: 'child-sub-999',
+      provider: 'spawn',
+      status: 'ok',
+      stopReason: 'completed',
+    });
+    expect(getDshSessionBinding('child-sub-999')).toBeUndefined();
+    emit(parentSid, { type: 'turn/end', data: { reason: { kind: 'aborted' } } });
+    await run.promise;
   });
 });

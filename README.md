@@ -1,4 +1,6 @@
-# TRACE Lab 2.4.2
+# TRACE Lab 2.4.3
+
+2.4.3 全面修复 DSH 切换对话上下文丢失、任务规划与思考缺失、对话未同步到集群以及点击对话无法自动跳转登录默认集群等四大问题：DSH 会话键改用稳定集群标识（`user@host:port`）与持久化 `dshSessionId`（不再因临时 `sshSessionId` 变更、切任务或换工作区丢失上下文），彻底修复后台作业续跑导致 `reasoningEffort` 来回变更反复重启 sidecar 的问题，升级历史上下文回放先按角色过滤防止工具日志挤空对话记录，并为子智能体继承父会话集群绑定；强化 DSH 任务规划提示词、默认启用 `todoReminder`、将 DSH `todo_write` 实时同步至可见的 `AgentPlanPanel` 任务规划面板、接入 DSH 0.3.0 原生 `/plan` 规划模式，并修正 `reasoning` 先于 `content` 发射以自动展开思考过程；后端集群对话读写全面接入 `ensureSftp()` 自动重建 SFTP 与双向同步（连入集群自动推送未同步对话并拉取 `~/trace_lab_conversations` 远端历史），前端消除离线任务被降级到 `local-workbench` 及回合末竞态漏存；新增任务持久化 `clusterBinding` 与默认集群记忆，点击任意对话即自动切换至对应集群（若已保存账号密码与 TOTP 则静默自动登录并恢复上下文，同时修复凭据库更新时误清主机指纹的问题）。
 
 2.4.2 全面修复集群断线后无法自动重连与恢复的问题：取消 2.6 分钟后永久放弃重连的上限，快速退避后转入每 60 秒持续后台恢复心跳，睡眠/休眠/VPN 中断后也能自动恢复；修复重连阶段读取主目录短暂失败误触 `local-close` 导致自动重连器被永久取消的隐患；区分真实 2FA/OTP 集群与纯密码集群，避免瞬时 PAM 认证抖动被误判为需要手动验证码，并对已保存 TOTP 密钥的集群自动对齐 30 秒动态口令窗口防重放拒绝，同时登录时直接透传并规范化 `totpSecret`；新增 SSH `end` 监听、SFTP 子系统自动重建及 `probeAlive()` 半开僵尸连接探测；在 Electron 主进程接入 `powerMonitor` 系统唤醒/解锁探测与前端切回前台主动探测，并在终端、AI 对话、DSH 工具桥及会话保存链路接入按需透明重连（`ensureSessionConnected`）。
 
@@ -32,7 +34,7 @@
 
 ## 使用
 
-运行 `release-lab-2.4.2/TRACE-Lab-Setup-2.4.2-x64.exe` 安装。也可运行 `release-lab-2.4.2/win-unpacked/TRACE Lab.exe`。
+运行 `release-lab-2.4.3/TRACE-Lab-Setup-2.4.3-x64.exe` 安装。也可运行 `release-lab-2.4.3/win-unpacked/TRACE Lab.exe`。
 TRACE Lab 同系列版本使用独立的 Lab 数据目录。从原 TRACE 首次进入 Lab 时需要单独配置 AI 服务和集群账号。
 
 ## 2.3.2 的工具桥

@@ -1177,8 +1177,9 @@ export function apply(ctx, config = {}) {
       '- 科研绘图优先采用内置主方案 scientific-figures（读取 scientific-figures/SKILL.md 与 references/production.md，复用 scripts/palettes.py 八组学术色卡、scripts/studio.py 毫米精准多子图拼版与 scripts/vectorart.py 矢量插画；遵循白底黑细轴 0.55–0.65 pt、粗体小写分面字母、可编辑 SVG/PDF 输出规范），按需配合 matplotlib/seaborn/ggplot2。检查原始数据和计算环境依赖，在任务目录生成图文件，核实格式和尺寸后给出可预览或下载的文件链接。\n' +
       '- 公共生信数据（基因/蛋白/通路/化合物/变异/文献等）用 call_web_api 查 55+ 个公共数据库的真实数据：' +
       '先 hpclaw_api_get 取 /api/webapis 目录找到服务与端点 id，再按参数说明调用；回答必须标注数据来源。\n' +
-      '- DSH 0.3.0 原生能力协同：本地脚本与文本精准编辑优先用 apply_patch；本地 Word/PPT/Excel/PDF 报告生成与解析可用内置 office 技能及 document_* 工具；' +
-      '多步骤复杂任务用 todo_write 维护进度清单，可独立并行的只读分析可通过 subagent 委派；需排查运行时版本或已加载插件时可用 cordis_inspect。',
+      '- DSH 0.3.0 原生能力协同：收到多步骤分析、生信流程、排障或绘图任务时，先进行思路规划并用 todo_write 建立清晰的步骤清单，每完成一步及时更新进度，向用户简明说明计划与下一步安排；' +
+      '本地脚本与文本精准编辑优先用 apply_patch；本地 Word/PPT/Excel/PDF 报告生成与解析可用内置 office 技能及 document_* 工具；' +
+      '可独立并行的只读分析可通过 subagent 委派；需排查运行时版本或已加载插件时可用 cordis_inspect。',
   })
 
   /* ------------- 浏览器控制工具组（browser.js，零依赖 CDP） ------------- */
@@ -1230,6 +1231,7 @@ export function apply(ctx, config = {}) {
           ? { options: q.options.map(o => ({ label: String(o?.label ?? ''), ...(typeof o?.description === 'string' ? { description: o.description } : {}) })) }
           : {}),
         ...(q?.multiSelect === true ? { multiSelect: true } : {}),
+        ...(q?.intent && typeof q.intent === 'object' ? { intent: q.intent } : {}),
       })),
       requestId: randomUUID(),
     }, req?.signal)
