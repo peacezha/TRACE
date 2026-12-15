@@ -346,65 +346,77 @@ interface MarkdownMessageProps {
   workspace?: string;
 }
 
+const REMARK_PLUGINS = [remarkGfm, remarkHighlight];
+
+const MarkdownTable = ({ children }: { children?: React.ReactNode }) => (
+  <div className="trace-table-scroll"><table className="trace-data-table">{children}</table></div>
+);
+
 const MarkdownMessage = React.memo(function MarkdownMessage({ content, onOpenWebPanel, sessionId, workspace }: MarkdownMessageProps) {
   const [lightbox, setLightbox] = useState<{ src: string; title?: string } | null>(null);
+  const normalizedContent = React.useMemo(
+    () => protectWindowsImagePaths(normalizeAgentMarkup(content)),
+    [content],
+  );
+  const markdownComponents = React.useMemo(() => ({
+    pre: ChatPre,
+    blockquote: ChatBlockquote,
+    table: MarkdownTable,
+    a: ({ children, href, ...props }: React.AnchorHTMLAttributes<HTMLAnchorElement> & { children?: React.ReactNode }) => {
+      const isWebLink = !!href && /^https?:\/\//i.test(href);
+      const linkKind = classifyLinkKind(href);
+      const LinkIcon = linkKind === 'database' ? Database : linkKind === 'paper' ? BookOpen : linkKind === 'code' ? Code2 : null;
+      return (
+        <>
+          <a
+            {...props}
+            href={href}
+            target="_blank"
+            rel="noreferrer"
+            data-link-kind={isWebLink ? linkKind : undefined}
+            className={isWebLink ? `trace-link trace-link-${linkKind}` : undefined}
+          >
+            {isWebLink && LinkIcon && <LinkIcon className="trace-link-icon" aria-hidden="true" />}
+            {children}
+          </a>
+          {isWebLink && onOpenWebPanel && (
+            <button
+              type="button"
+              className="inline-flex items-center align-middle ml-0.5 p-0.5 rounded text-accent/70 hover:text-accent hover:bg-accent/10"
+              title="在侧边打开"
+              aria-label="在侧边打开"
+              onClick={(event) => {
+                event.preventDefault();
+                onOpenWebPanel({ url: href, title: typeof children === 'string' ? children : undefined });
+              }}
+            >
+              <PanelRightOpen className="w-3 h-3" />
+            </button>
+          )}
+        </>
+      );
+    },
+    img: ({ src, alt }: React.ImgHTMLAttributes<HTMLImageElement>) => (
+      <ChatImage
+        key={typeof src === 'string' ? src : ''}
+        src={typeof src === 'string' ? src : ''}
+        alt={typeof alt === 'string' ? alt : ''}
+        sessionId={sessionId}
+        workspace={workspace}
+        onOpenWebPanel={onOpenWebPanel}
+        onExpandImage={(resolved, title) => setLightbox({ src: resolved, title })}
+      />
+    ),
+  }), [onOpenWebPanel, sessionId, workspace]);
+
   return (
     <div className="trace-markdown text-sm leading-6 break-words">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkHighlight]}
+        remarkPlugins={REMARK_PLUGINS}
         urlTransform={chatUrlTransform}
-        components={{
-          pre: ChatPre,
-          blockquote: ChatBlockquote,
-          table: ({ children }) => <div className="trace-table-scroll"><table className="trace-data-table">{children}</table></div>,
-          a: ({ children, href, ...props }) => {
-            const isWebLink = !!href && /^https?:\/\//i.test(href);
-            const linkKind = classifyLinkKind(href);
-            const LinkIcon = linkKind === 'database' ? Database : linkKind === 'paper' ? BookOpen : linkKind === 'code' ? Code2 : null;
-            return (
-              <>
-                <a
-                  {...props}
-                  href={href}
-                  target="_blank"
-                  rel="noreferrer"
-                  data-link-kind={isWebLink ? linkKind : undefined}
-                  className={isWebLink ? `trace-link trace-link-${linkKind}` : undefined}
-                >
-                  {isWebLink && LinkIcon && <LinkIcon className="trace-link-icon" aria-hidden="true" />}
-                  {children}
-                </a>
-                {isWebLink && onOpenWebPanel && (
-                  <button
-                    type="button"
-                    className="inline-flex items-center align-middle ml-0.5 p-0.5 rounded text-accent/70 hover:text-accent hover:bg-accent/10"
-                    title="在侧边打开"
-                    aria-label="在侧边打开"
-                    onClick={(event) => {
-                      event.preventDefault();
-                      onOpenWebPanel({ url: href, title: typeof children === 'string' ? children : undefined });
-                    }}
-                  >
-                    <PanelRightOpen className="w-3 h-3" />
-                  </button>
-                )}
-              </>
-            );
-          },
-          img: ({ src, alt }) => (
-            <ChatImage
-              key={typeof src === 'string' ? src : ''}
-              src={typeof src === 'string' ? src : ''}
-              alt={typeof alt === 'string' ? alt : ''}
-              sessionId={sessionId}
-              workspace={workspace}
-              onOpenWebPanel={onOpenWebPanel}
-              onExpandImage={(resolved, title) => setLightbox({ src: resolved, title })}
-            />
-          ),
-        }}
+        components={markdownComponents}
       >
-        {protectWindowsImagePaths(normalizeAgentMarkup(content))}
+        {normalizedContent}
       </ReactMarkdown>
       {lightbox && (
         <ImageLightbox

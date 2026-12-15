@@ -132,6 +132,16 @@ export function getCachedClusterSkills(cacheKey: string): SkillMetadata[] {
   return scanCache.get(cacheKey)?.skills ?? [];
 }
 
+export function clearClusterSkillsCache(cacheKey?: string): void {
+  if (cacheKey === undefined) {
+    scanCache.clear();
+    activeScans.clear();
+  } else {
+    scanCache.delete(cacheKey);
+    activeScans.delete(cacheKey);
+  }
+}
+
 async function refreshClusterSkills(
   exec: (cmd: string, timeout?: number) => Promise<string>,
   cacheKey: string,

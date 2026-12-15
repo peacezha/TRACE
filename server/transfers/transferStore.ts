@@ -96,7 +96,7 @@ let saveQueue: Promise<void> = Promise.resolve();
  * the same sibling .tmp; snapshots are captured before queuing to avoid mutation.
  */
 export function saveTasks(tasks: TransferTask[]): Promise<void> {
-  const data = JSON.stringify(tasks.map(toPersisted), null, 2);
+  const data = JSON.stringify(tasks.map(toPersisted));
   const write = async (): Promise<void> => {
     const dir = path.dirname(STORE_PATH);
     await fs.mkdir(dir, { recursive: true });

@@ -529,6 +529,7 @@ export default function App() {
   const [clusterJobsOpen, setClusterJobsOpen] = useState(true);
   const [aiClusterControl, setAiClusterControl] = useState(true); // AI cluster command execution toggle (default ON)
   const [fileTransferOpen, setFileTransferOpen] = useState(false);
+  const fileTransferMountedRef = useRef(false);
   const [fileTransferMaximized, setFileTransferMaximized] = useState(false);
   const [fileTransferLocation, setFileTransferLocation] = useState<{
     sessionId: string;
@@ -2696,7 +2697,7 @@ export default function App() {
   }, [endpoints, setLabState]);
 
   // ─── Render ─────────────────────────────────────────────────────
-  const computeTargets = tabs.map(t => {
+  const computeTargets = useMemo(() => tabs.map(t => {
     const connState = t.kind === 'cluster' ? (t.connectionState ?? 'connected') : 'connected';
     const stateLabel = connState === 'reconnecting'
       ? `正在自动重连${t.reconnectAttempt && t.reconnectMaxAttempts ? ` (${t.reconnectAttempt}/${t.reconnectMaxAttempts})` : '…'}`
@@ -2714,7 +2715,14 @@ export default function App() {
       disconnectError: t.disconnectError,
       otpRequired: t.otpRequired,
     };
-  });
+  }), [tabs]);
+  const figureStudioClusters = useMemo(() => tabs
+    .filter(tab => tab.kind === 'cluster')
+    .map(tab => ({
+      sessionId: tab.sessionId,
+      label: `${tab.connInfo.username}@${tab.connInfo.host}`,
+      home: tab.home,
+    })), [tabs]);
   const activeClusterConnectionState = activeClusterTab ? (activeClusterTab.connectionState ?? 'connected') : 'disconnected';
   const transferSocket = eventSocket
     || (activeClusterTab && sockets[activeClusterTab.sessionId])
@@ -3240,13 +3248,7 @@ export default function App() {
           <PersistentWorkspace active={workspaceView === 'figures'}>
             <FigureStudioWorkspace
               openProjectRequest={openFigure}
-              clusters={tabs
-                .filter(tab => tab.kind === 'cluster')
-                .map(tab => ({
-                  sessionId: tab.sessionId,
-                  label: `${tab.connInfo.username}@${tab.connInfo.host}`,
-                  home: tab.home,
-                }))}
+              clusters={figureStudioClusters}
               activeClusterSessionId={activeClusterTab?.sessionId ?? null}
               onOpenAiSettings={() => {
                 setWorkspaceView('chat');
@@ -3301,9 +3303,9 @@ export default function App() {
         }}
       />
 
-      {/* ── File Transfer Workspace (overlay)：常驻挂载，关闭只是隐藏 ──
+      {/* ── File Transfer Workspace (overlay)：有集群连接或首次打开后常驻挂载，关闭只是隐藏 ──
           关闭后传输在后台继续，面板路径/队列/编辑会话全部保留；左右面板各自可切换端点 ── */}
-      {!publicWeb && <Suspense fallback={fileTransferOpen ? <div className="fixed inset-0 z-30 bg-scholar-950/80 flex items-center justify-center text-scholar-400 text-sm">加载中…</div> : null}>
+      {!publicWeb && (fileTransferMountedRef.current = fileTransferMountedRef.current || fileTransferOpen || connectedComputeCount > 0) && <Suspense fallback={fileTransferOpen ? <div className="fixed inset-0 z-30 bg-scholar-950/80 flex items-center justify-center text-scholar-400 text-sm">加载中…</div> : null}>
         <MemoFileTransferWorkspace
           sessionId={activeClusterTab?.sessionId ?? null}
           connectionState={activeClusterConnectionState}
@@ -3391,7 +3393,7 @@ export default function App() {
 
       {!showUpdateCenter && updateBanner && updateBannerDismissedVersion !== `${updateBanner.phase}:${updateBanner.version}` && (
         <div
-          className="fixed bottom-4 right-4 z-40 flex max-w-sm items-center gap-3 rounded-xl border border-accent/40 bg-scholar-900/95 px-3.5 py-2.5 text-xs text-scholar-100 shadow-xl backdrop-blur-md"
+          className="fixed bottom-4 right-4 z-40 flex max-w-sm items-center gap-3 rounded-xl border border-accent/40 bg-scholar-900/95 px-3.5 py-2.5 text-xs text-scholar-100 shadow-xl"
           data-testid="update-available-banner"
         >
           <div className="min-w-0 flex-1">
@@ -3436,7 +3438,7 @@ export default function App() {
         <div
           role="alert"
           data-testid="app-notice-banner"
-          className="fixed left-1/2 top-3 z-[92] flex max-w-lg -translate-x-1/2 items-center gap-3 rounded-lg border border-amber-500/40 bg-scholar-900/95 px-4 py-2.5 text-xs text-scholar-100 shadow-xl backdrop-blur-md"
+          className="fixed left-1/2 top-3 z-[92] flex max-w-lg -translate-x-1/2 items-center gap-3 rounded-lg border border-amber-500/40 bg-scholar-900/95 px-4 py-2.5 text-xs text-scholar-100 shadow-xl"
         >
           <span className="flex-1 break-words">{appNotice}</span>
           <button

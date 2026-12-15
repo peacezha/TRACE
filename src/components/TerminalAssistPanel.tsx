@@ -62,7 +62,7 @@ export default function TerminalAssistPanel({
   return (
     <div
       data-testid="terminal-assist-panel"
-      className="pointer-events-auto w-72 rounded-lg border border-scholar-600 bg-scholar-900/95 shadow-2xl backdrop-blur text-xs text-scholar-200"
+      className="pointer-events-auto w-72 rounded-lg border border-scholar-600 bg-scholar-900/95 shadow-2xl text-xs text-scholar-200"
     >
       {/* 头部 */}
       <div className="flex items-center gap-1.5 px-3 py-2 border-b border-scholar-700/60">

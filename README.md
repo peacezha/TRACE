@@ -1,4 +1,6 @@
-# TRACE Lab 2.4.3
+# TRACE Lab 2.4.4
+
+2.4.4 全面排查并根治软件运行时的系统卡顿、高 CPU 占用、磁盘 I/O 风暴与界面掉帧问题：将 Windows 下无条件禁用硬件加速（此前强迫 Chromium 走 CPU 软件光栅化 `d3d11-warp-webgl`）升级为默认启用 GPU 硬件加速 + 崩溃自动回退机制（60 秒内 GPU 进程连续异常才落盘 `gpu-disabled.flag` 回退，支持 `TRACE_DISABLE_GPU=1` / `TRACE_ENABLE_GPU=1` 手动覆写），并卸载关闭状态下的 `ComputeBackendDrawer` 全屏常驻 `backdrop-blur` 遮罩；将 Electron 主进程日志写入由每块同步 `fs.appendFileSync` 改为异步缓冲流 + 运行期 5 MB 轮转 + 渲染器连续重复报错折叠；修复 DSH sidecar `materializeAsset` 误判 `app.asar.unpacked` 为未解包归档导致每次启停同步复制 2,100+ 文件的磁盘风暴，关闭 `skill-filesystem` 100ms 后台轮询与 chokidar 监控，新增 20 分钟无活动自动休眠释放 ~150 MB 常驻内存，并在插件卸载时自动关闭受控浏览器与限流子进程缓冲；消除技能库每 5 秒同步遍历 2,055 个只读文件与 `SkillGraphBuilder` 重复 `gray-matter` 解析；消除 `listMonitoredJobs` 每次清空缓存同步读盘、`collectJobsSummary` 新增 10 秒单飞缓存、传输队列批量写盘防抖合批、对话保存去重回传及本地大文件异步流式读取；前端重构全局 `i18n` `MutationObserver`（子树 `FILTER_REJECT` 剪枝 + 中文快速路径 + 跳过 SVG/代码/用户内容）、消除 `LabPanels` `O(M²)` 工作目录正则扫描与重复 `localStorage` 解析、`LabProvider` 持久化剥离冗余 `thoughtSteps` 并放宽防抖至 1.5s、`MarkdownMessage` 稳定化插件与组件引用、`AIChat` 流式滚动 rAF 合批、`useAllClusterJobs` 静默比对免整树重渲染、`Terminal` 关闭透明混合并暂停隐藏光标与 rAF 批量写入。
 
 2.4.3 全面修复 DSH 切换对话上下文丢失、任务规划与思考缺失、对话未同步到集群以及点击对话无法自动跳转登录默认集群等四大问题：DSH 会话键改用稳定集群标识（`user@host:port`）与持久化 `dshSessionId`（不再因临时 `sshSessionId` 变更、切任务或换工作区丢失上下文），彻底修复后台作业续跑导致 `reasoningEffort` 来回变更反复重启 sidecar 的问题，升级历史上下文回放先按角色过滤防止工具日志挤空对话记录，并为子智能体继承父会话集群绑定；强化 DSH 任务规划提示词、默认启用 `todoReminder`、将 DSH `todo_write` 实时同步至可见的 `AgentPlanPanel` 任务规划面板、接入 DSH 0.3.0 原生 `/plan` 规划模式，并修正 `reasoning` 先于 `content` 发射以自动展开思考过程；后端集群对话读写全面接入 `ensureSftp()` 自动重建 SFTP 与双向同步（连入集群自动推送未同步对话并拉取 `~/trace_lab_conversations` 远端历史），前端消除离线任务被降级到 `local-workbench` 及回合末竞态漏存；新增任务持久化 `clusterBinding` 与默认集群记忆，点击任意对话即自动切换至对应集群（若已保存账号密码与 TOTP 则静默自动登录并恢复上下文，同时修复凭据库更新时误清主机指纹的问题）。
 
@@ -34,7 +36,7 @@
 
 ## 使用
 
-运行 `release-lab-2.4.3/TRACE-Lab-Setup-2.4.3-x64.exe` 安装。也可运行 `release-lab-2.4.3/win-unpacked/TRACE Lab.exe`。
+运行 `release-lab-2.4.4/TRACE-Lab-Setup-2.4.4-x64.exe` 安装。也可运行 `release-lab-2.4.4/win-unpacked/TRACE Lab.exe`。
 TRACE Lab 同系列版本使用独立的 Lab 数据目录。从原 TRACE 首次进入 Lab 时需要单独配置 AI 服务和集群账号。
 
 ## 2.3.2 的工具桥

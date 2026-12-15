@@ -16,8 +16,15 @@ const ERROR = /(?:报错|失败|异常|超时|内存不足|权限|不存在|erro
 const RESULT = /(?:完成|成功|通过|产出|结果|提交|已写入|已生成|done|success|passed|created|submitted)/i;
 const METHOD = /(?:参数|命令|流程|方法|模型|队列|线程|内存|版本|工具|软件|parameter|command|pipeline|model|queue|thread|memory|version|tool)/i;
 
+const MAX_SCAN_CHARS = 12_000;
+
+function scanSlice(text: string): string {
+  return text.length > MAX_SCAN_CHARS ? text.slice(0, MAX_SCAN_CHARS) : text;
+}
+
 function hasActualError(text: string): boolean {
-  return ERROR.test(text) && !NEGATED_ERROR.test(text);
+  const sample = scanSlice(text);
+  return ERROR.test(sample) && !NEGATED_ERROR.test(sample);
 }
 
 function clean(value: string): string {
@@ -25,12 +32,13 @@ function clean(value: string): string {
 }
 
 function clip(value: string, maxChars: number): string {
-  const compact = clean(value);
+  const sample = value.length > maxChars * 4 ? value.slice(0, maxChars * 4) : value;
+  const compact = clean(sample);
   return compact.length > maxChars ? `${compact.slice(0, Math.max(0, maxChars - 3))}...` : compact;
 }
 
 function meaningfulMessages(messages: AIMessage[]): AIMessage[] {
-  return messages.filter(msg => msg.role !== 'system' && clean(msg.content || ''));
+  return messages.filter(msg => msg.role !== 'system' && Boolean((msg.content || '').trim()));
 }
 
 function uniqueByText<T>(items: T[], text: (item: T) => string, limit: number): T[] {
@@ -50,29 +58,30 @@ function uniqueLatestByText<T>(items: T[], text: (item: T) => string, limit: num
   return uniqueByText([...items].reverse(), text, limit).reverse();
 }
 
-function taskFromMessages(messages: AIMessage[]): string {
-  const users = meaningfulMessages(messages).filter(msg => msg.role === 'user');
-  if (users.length === 0) return '';
+function taskFromUseful(useful: AIMessage[]): string {
+  const firstUser = useful.find(msg => msg.role === 'user');
+  if (!firstUser) return '';
   // A conversation is an isolation boundary. Preserve its original goal and let
   // the recent-turn section carry later refinements instead of silently replacing it.
-  return clip(users[0].content, 320);
+  return clip(firstUser.content, 320);
 }
 
-function salientMessages(messages: AIMessage[]): AIMessage[] {
-  const useful = meaningfulMessages(messages);
-  const highSignal = useful.filter(msg => PATH_OR_JOB.test(msg.content) || DECISION.test(msg.content)
-    || hasActualError(msg.content) || RESULT.test(msg.content));
+function salientFromUseful(useful: AIMessage[]): AIMessage[] {
+  const highSignal = useful.filter(msg => {
+    const sample = scanSlice(msg.content);
+    return PATH_OR_JOB.test(sample) || DECISION.test(sample) || hasActualError(sample) || RESULT.test(sample);
+  });
   const initialGoal = useful.find(msg => msg.role === 'user');
   return uniqueByText(
     [...(initialGoal ? [initialGoal] : []), ...highSignal.slice(-8), ...useful.slice(-10)],
-    item => `${item.role}:${item.content}`,
+    item => `${item.role}:${scanSlice(item.content)}`,
     14,
   );
 }
 
-export function summarizeConversation(messages: AIMessage[] = [], maxChars = 1_200): string {
-  const task = taskFromMessages(messages);
-  const recent = meaningfulMessages(messages).slice(-8);
+function summarizeFromUseful(useful: AIMessage[], maxChars = 1_200): string {
+  const task = taskFromUseful(useful);
+  const recent = useful.slice(-8);
   const lines: string[] = [];
   if (task) lines.push(`目标: ${task}`);
   for (const msg of recent) {
@@ -82,20 +91,27 @@ export function summarizeConversation(messages: AIMessage[] = [], maxChars = 1_2
   return summary.length > maxChars ? `${summary.slice(0, Math.max(0, maxChars - 3))}...` : summary;
 }
 
+export function summarizeConversation(messages: AIMessage[] = [], maxChars = 1_200): string {
+  return summarizeFromUseful(meaningfulMessages(messages), maxChars);
+}
+
 function inferFactCategory(text: string): KeyFact['category'] {
-  if (RESULT.test(text)) return 'result';
-  if (DECISION.test(text)) return 'preference';
-  if (METHOD.test(text)) return 'method';
-  if (PATH_OR_JOB.test(text)) return 'environment';
+  const sample = scanSlice(text);
+  if (RESULT.test(sample)) return 'result';
+  if (DECISION.test(sample)) return 'preference';
+  if (METHOD.test(sample)) return 'method';
+  if (PATH_OR_JOB.test(sample)) return 'environment';
   return 'data';
 }
 
-export function buildStructuredConversationMemory(messages: AIMessage[] = []): StructuredMemory {
-  const useful = meaningfulMessages(messages);
+function buildStructuredFromUseful(messages: AIMessage[], useful: AIMessage[]): StructuredMemory {
   const toolSignals = messages
-    .filter(msg => msg.role === 'system'
-      && /^\[(?:AI 执行命令|命令输出|📋|🔧|已保存技能)/.test((msg.content || '').trim())
-      && (PATH_OR_JOB.test(msg.content || '') || hasActualError(msg.content || '')))
+    .filter(msg => {
+      if (msg.role !== 'system') return false;
+      const sample = scanSlice(msg.content || '');
+      return /^\[(?:AI 执行命令|命令输出|📋|🔧|已保存技能)/.test(sample.trim())
+        && (PATH_OR_JOB.test(sample) || hasActualError(sample));
+    })
     .slice(-6)
     .map(msg => ({
       category: inferFactCategory(msg.content || ''),
@@ -105,8 +121,11 @@ export function buildStructuredConversationMemory(messages: AIMessage[] = []): S
 
   const facts = uniqueByText(
     [
-      ...salientMessages(messages)
-        .filter(msg => PATH_OR_JOB.test(msg.content) || DECISION.test(msg.content) || hasActualError(msg.content) || RESULT.test(msg.content))
+      ...salientFromUseful(useful)
+        .filter(msg => {
+          const sample = scanSlice(msg.content);
+          return PATH_OR_JOB.test(sample) || DECISION.test(sample) || hasActualError(sample) || RESULT.test(sample);
+        })
         .map(msg => ({
           category: inferFactCategory(msg.content),
           fact: `${msg.role === 'user' ? '用户' : '助手'}: ${clip(msg.content, 260)}`,
@@ -120,7 +139,7 @@ export function buildStructuredConversationMemory(messages: AIMessage[] = []): S
 
   const decisions = uniqueByText(
     useful
-      .filter(msg => DECISION.test(msg.content))
+      .filter(msg => DECISION.test(scanSlice(msg.content)))
       .slice(-8)
       .map(msg => ({
         what: clip(msg.content, 220),
@@ -137,9 +156,10 @@ export function buildStructuredConversationMemory(messages: AIMessage[] = []): S
       .slice(-5)
       .map(({ msg, index }) => {
         const next = useful.slice(index + 1).find(item => item.role === 'assistant');
+        const nextSample = next ? scanSlice(next.content) : '';
         return {
           error: clip(msg.content, 180),
-          resolution: next && (RESULT.test(next.content) || /(?:修复|解决|改为|原因|fix|resolv)/i.test(next.content))
+          resolution: next && (RESULT.test(nextSample) || /(?:修复|解决|改为|原因|fix|resolv)/i.test(nextSample))
             ? clip(next.content, 220)
             : '尚无已验证的解决记录',
         };
@@ -148,13 +168,22 @@ export function buildStructuredConversationMemory(messages: AIMessage[] = []): S
     4,
   );
 
-  const assistants = useful.filter(msg => msg.role === 'assistant');
+  let userCount = 0;
+  let assistantCount = 0;
+  let lastAssistant: AIMessage | undefined;
+  for (const msg of useful) {
+    if (msg.role === 'user') userCount += 1;
+    else if (msg.role === 'assistant') {
+      assistantCount += 1;
+      lastAssistant = msg;
+    }
+  }
   return {
-    task: taskFromMessages(messages),
+    task: taskFromUseful(useful),
     progress: {
-      phase: Math.max(1, useful.filter(msg => msg.role === 'user').length),
-      description: assistants.length > 0 ? clip(assistants[assistants.length - 1].content, 240) : '等待开始',
-      completed: assistants.length,
+      phase: Math.max(1, userCount),
+      description: lastAssistant ? clip(lastAssistant.content, 240) : '等待开始',
+      completed: assistantCount,
     },
     keyFacts: facts,
     decisions,
@@ -162,6 +191,10 @@ export function buildStructuredConversationMemory(messages: AIMessage[] = []): S
     errors,
     generatedAt: Date.now(),
   };
+}
+
+export function buildStructuredConversationMemory(messages: AIMessage[] = []): StructuredMemory {
+  return buildStructuredFromUseful(messages, meaningfulMessages(messages));
 }
 
 function mergeStructuredMemory(existing: StructuredMemory | undefined, incoming: StructuredMemory): StructuredMemory {
@@ -177,7 +210,7 @@ function mergeStructuredMemory(existing: StructuredMemory | undefined, incoming:
   };
 }
 
-function formatPersistentMemory(messages: AIMessage[], memory: StructuredMemory, maxChars = 2_400): string {
+function formatPersistentMemory(useful: AIMessage[], memory: StructuredMemory, maxChars = 2_400): string {
   const lines: string[] = [];
   if (memory.task) lines.push(`当前目标: ${memory.task}`);
   if (memory.keyFacts.length > 0) {
@@ -188,7 +221,7 @@ function formatPersistentMemory(messages: AIMessage[], memory: StructuredMemory,
     lines.push('已确认决策:');
     for (const decision of memory.decisions.slice(-5)) lines.push(`- ${decision.what}（${decision.why}）`);
   }
-  lines.push('最近进展:', summarizeConversation(messages, 1_000));
+  lines.push('最近进展:', summarizeFromUseful(useful, 1_000));
   const result = lines.filter(Boolean).join('\n');
   return result.length > maxChars ? `${result.slice(0, Math.max(0, maxChars - 3))}...` : result;
 }
@@ -196,28 +229,33 @@ function formatPersistentMemory(messages: AIMessage[], memory: StructuredMemory,
 export function extractSkillHints(messages: AIMessage[] = []): string[] {
   const hints = new Set<string>();
   for (const msg of messages) {
-    const text = msg.content || '';
-    for (const match of text.matchAll(/<search_skill>([\s\S]*?)<\/search_skill>/g)) {
-      const value = clean(match[1]).slice(0, 80);
-      if (value) hints.add(value);
+    const text = scanSlice(msg.content || '');
+    if (!text) continue;
+    if (text.includes('<search_skill>')) {
+      for (const match of text.matchAll(/<search_skill>([\s\S]*?)<\/search_skill>/g)) {
+        const value = clean(match[1]).slice(0, 80);
+        if (value) hints.add(value);
+      }
     }
     for (const match of text.matchAll(/\b(?:fastqc|multiqc|bsub|sbatch|samtools|bcftools|blast|rnaseq|RNA-seq|lsf|slurm|nextflow|snakemake)\b/gi)) {
       hints.add(match[0].toLowerCase());
     }
+    if (hints.size >= 20) break;
   }
   return [...hints].slice(0, 20);
 }
 
 export function mergeConversationMemory<T extends ConversationWithMemory>(conversation: T): T & Required<Pick<ConversationWithMemory, 'summary' | 'memory' | 'skillHints' | 'structuredMemory'>> {
   const messages = conversation.messages || [];
+  const useful = meaningfulMessages(messages);
   const structuredMemory = mergeStructuredMemory(
     conversation.structuredMemory,
-    buildStructuredConversationMemory(messages),
+    buildStructuredFromUseful(messages, useful),
   );
   return {
     ...conversation,
-    summary: summarizeConversation(messages),
-    memory: formatPersistentMemory(messages, structuredMemory),
+    summary: summarizeFromUseful(useful),
+    memory: formatPersistentMemory(useful, structuredMemory),
     skillHints: structuredMemory.skillsUsed,
     structuredMemory,
   };

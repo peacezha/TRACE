@@ -52,6 +52,30 @@ function normalizeEntries(value: unknown): AllClusterJobsEntry[] {
   });
 }
 
+function entriesEqual(
+  prev: Record<string, AllClusterJobsEntry>,
+  nextEntries: AllClusterJobsEntry[],
+): boolean {
+  const prevKeys = Object.keys(prev);
+  if (prevKeys.length !== nextEntries.length) return false;
+  for (let i = 0; i < nextEntries.length; i += 1) {
+    const next = nextEntries[i];
+    const old = prev[next.sessionId];
+    if (
+      !old
+      || old.running !== next.running
+      || old.pending !== next.pending
+      || old.scheduler !== next.scheduler
+      || old.error !== next.error
+      || old.host !== next.host
+      || old.username !== next.username
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function useAllClusterJobs({
   enabled,
   pollIntervalMs = 30_000,
@@ -60,29 +84,40 @@ export function useAllClusterJobs({
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
-  const refresh = useCallback(async () => {
-    setLoading(true);
+  const runFetch = useCallback(async (background: boolean) => {
+    if (!background) setLoading(true);
     try {
       const res = await fetch('/api/jobs/summary/all');
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
       const entries = normalizeEntries(data?.clusters);
-      setBySessionId(Object.fromEntries(entries.map(entry => [entry.sessionId, entry])));
-      setError('');
+      // 数据未变化时保持原对象引用，避免每 25~30s 触发根组件整树无意义重渲染。
+      setBySessionId(prev => (
+        entriesEqual(prev, entries)
+          ? prev
+          : Object.fromEntries(entries.map(entry => [entry.sessionId, entry]))
+      ));
+      setError(prev => (prev ? '' : prev));
     } catch (cause) {
       // 只记录错误，不清空已缓存的各集群数据
-      setError(cause instanceof Error ? cause.message : String(cause));
+      const msg = cause instanceof Error ? cause.message : String(cause);
+      setError(prev => (prev === msg ? prev : msg));
     } finally {
-      setLoading(false);
+      if (!background) setLoading(false);
     }
   }, []);
 
+  const refresh = useCallback(() => runFetch(false), [runFetch]);
+
   useEffect(() => {
     if (!enabled) return;
-    void refresh();
-    const timer = window.setInterval(() => void refresh(), pollIntervalMs);
+    void runFetch(false);
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void runFetch(true);
+    }, pollIntervalMs);
     return () => window.clearInterval(timer);
-  }, [enabled, pollIntervalMs, refresh]);
+  }, [enabled, pollIntervalMs, runFetch]);
 
   return { bySessionId, error, loading, refresh };
 }

@@ -40,6 +40,8 @@ export interface SkillMetadata {
   relatedTo?: string[];
   usedWith?: string[];
   solves?: string[];
+  /** True when frontmatter relation fields have already been extracted by the indexer. */
+  relationsParsed?: boolean;
 }
 
 export interface SkillIndex {

@@ -86,15 +86,48 @@ let activeNormalizedConfig: {
 } | undefined;
 let activeSidecarLeases = 0;
 let ensureQueue: Promise<void> = Promise.resolve();
+let idleShutdownTimer: ReturnType<typeof setTimeout> | undefined;
+
+const DEFAULT_IDLE_SHUTDOWN_MS = 20 * 60_000;
+
+function idleShutdownMs(): number {
+  const raw = Number(process.env.TRACE_DSH_IDLE_SHUTDOWN_MS);
+  if (Number.isFinite(raw) && raw >= 0) return raw;
+  return DEFAULT_IDLE_SHUTDOWN_MS;
+}
+
+function clearIdleShutdownTimer(): void {
+  if (!idleShutdownTimer) return;
+  clearTimeout(idleShutdownTimer);
+  idleShutdownTimer = undefined;
+}
+
+function scheduleIdleShutdown(): void {
+  clearIdleShutdownTimer();
+  const timeoutMs = idleShutdownMs();
+  if (timeoutMs <= 0 || status !== 'ready' || activeSidecarLeases > 0) return;
+  idleShutdownTimer = setTimeout(() => {
+    idleShutdownTimer = undefined;
+    if (status === 'ready' && activeSidecarLeases === 0) {
+      console.log('[dsh-sidecar] idle for %d min with 0 active turns; stopping sidecar to free memory', Math.round(timeoutMs / 60_000));
+      stopSidecar();
+    }
+  }, timeoutMs);
+  idleShutdownTimer.unref?.();
+}
 
 /** 供 dshAgentRunner / dshJobResumer 在整轮执行期间持有租约，防止并发请求触发 sidecar 重启误杀在途会话。 */
 export function acquireSidecarLease(): () => void {
+  clearIdleShutdownTimer();
   activeSidecarLeases += 1;
   let released = false;
   return () => {
     if (released) return;
     released = true;
     activeSidecarLeases = Math.max(0, activeSidecarLeases - 1);
+    if (activeSidecarLeases === 0) {
+      scheduleIdleShutdown();
+    }
   };
 }
 
@@ -409,6 +442,7 @@ async function ensureLoop(opts: EnsureSidecarOptions): Promise<EnsureSidecarResu
 }
 
 export function stopSidecar(): void {
+  clearIdleShutdownTimer();
   intentionalStop = true;
   restarts = 0;
   failReason = undefined;
@@ -456,6 +490,7 @@ async function boot(opts: EnsureSidecarOptions): Promise<EnsureSidecarResult> {
   status = 'ready';
   sdkClient = started.client;
   failReason = undefined;
+  scheduleIdleShutdown();
   return { ok: true, baseUrl: SDK_CHANNEL_SENTINEL };
 }
 
@@ -465,14 +500,19 @@ function quoteArg(value: string): string {
   return `"${value.replace(/"/g, '\\"')}"`;
 }
 
-/** .asar 内路径对 dsh/pnpm 不可读，先递归拷到 DATA_ROOT/dsh-assets 下再使用；其余路径原样返回。 */
-function materializeAsset(sourceDir: string, destDir: string): string | undefined {
-  if (!sourceDir.includes('.asar')) {
-    return fs.existsSync(sourceDir) ? sourceDir : undefined;
-  }
-  // 经 Electron asar 补丁 readdir 在部分路径形态下会抛 ENOENT（实测踩中）；
-  // 凡是需要外部进程读取的资产一律 asarUnpack，这里映射到 app.asar.unpacked 的真实路径。
+/** 判断路径是否仍位于未解包的 .asar 归档内（app.asar.unpacked 属于真实磁盘目录，无需拷贝）。 */
+export function isInsideAsarArchive(targetPath: string): boolean {
+  const normalized = targetPath.replace(/\\/g, '/').toLowerCase();
+  return (normalized.includes('.asar/') && !normalized.includes('.asar.unpacked/'))
+    || normalized.endsWith('.asar');
+}
+
+/** .asar 归档内路径对 dsh/pnpm 不可读，先递归拷到 DATA_ROOT/dsh-assets 下再使用；真实目录及 app.asar.unpacked 直接复用，避免每次启动同步复制数千文件。 */
+export function materializeAsset(sourceDir: string, destDir: string): string | undefined {
   const realSource = toUnpackedPath(sourceDir);
+  if (!isInsideAsarArchive(realSource)) {
+    return fs.existsSync(realSource) ? realSource : undefined;
+  }
   if (!fs.existsSync(realSource)) return undefined;
   fs.rmSync(destDir, { recursive: true, force: true });
   ensureDir(path.dirname(destDir));
@@ -739,8 +779,10 @@ async function provision(opts: EnsureSidecarOptions): Promise<{ ok: true; reason
 
   // DSH 0.3.0-rc.1 的 dsh-sdk-app 已内置 tool-ask-user；升级老用户时主动移除旧补丁里的重复行，
   // 否则 Cordis loader 会报 duplicate loader entry id。
+  // 禁用 skill-filesystem 的 watch（默认 chokidar + 100ms fs.watchFile 轮询 2000+ 只读内置技能文件），
+  // 避免后台持续占用磁盘与 CPU。
   const patchOverrides: PatchInsertEntry[] = [
-    { id: 'skill-filesystem', config: { customSkillDirs: materializedSkillDirs } },
+    { id: 'skill-filesystem', config: { customSkillDirs: materializedSkillDirs, watch: false } },
     {
       id: 'tool-todo',
       config: {
@@ -942,8 +984,11 @@ export function mergeCordisPatch(patchFile: string, ops: PatchOps): void {
   // 4) override 条目以顶层 op 形式重写（整体替换 config）。
   for (const entry of ops.override) root.push({ id: entry.id, config: entry.config });
 
+  const nextContent = header + yamlDump(root, { lineWidth: -1, noRefs: true });
+  if (nextContent === original) return;
+
   backupPatchFile(patchFile);
-  writeFileAtomic0600(patchFile, header + yamlDump(root, { lineWidth: -1, noRefs: true }));
+  writeFileAtomic0600(patchFile, nextContent);
 }
 
 /* ---------------- spawn / initialize 握手 / 崩溃重启 ---------------- */

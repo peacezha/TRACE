@@ -289,7 +289,7 @@ const TerminalComponent = forwardRef<TerminalHandle, Props>(
 
         try {
           const term = new Terminal({
-          cursorBlink: true,
+          cursorBlink: Boolean(isActive),
           theme: {
             background: '#1e2026',
             foreground: '#e2e6eb',
@@ -298,7 +298,7 @@ const TerminalComponent = forwardRef<TerminalHandle, Props>(
           },
           fontFamily: '"JetBrains Mono", "Sarasa Mono SC", "Noto Sans Mono CJK SC", "Microsoft YaHei", "Fira Code", monospace',
           fontSize: 16,
-          allowTransparency: true,
+          allowTransparency: false,
           scrollback: 5000,
         });
 
@@ -440,6 +440,26 @@ const TerminalComponent = forwardRef<TerminalHandle, Props>(
           }, 3000);
         });
 
+        let pendingWriteChunks: string[] = [];
+        let writeFlushRaf: number | null = null;
+        const flushTermWrites = () => {
+          writeFlushRaf = null;
+          if (pendingWriteChunks.length === 0) return;
+          const batch = pendingWriteChunks.length === 1 ? pendingWriteChunks[0] : pendingWriteChunks.join('');
+          pendingWriteChunks = [];
+          term.write(batch);
+        };
+        const enqueueTermWrite = (chunk: string) => {
+          if (typeof requestAnimationFrame !== 'function') {
+            term.write(chunk);
+            return;
+          }
+          pendingWriteChunks.push(chunk);
+          if (writeFlushRaf === null) {
+            writeFlushRaf = requestAnimationFrame(flushTermWrites);
+          }
+        };
+
         socket.on('data', (data: string) => {
           if (silentModeRef.current.active) {
             silentModeRef.current.buffer += data;
@@ -468,7 +488,7 @@ const TerminalComponent = forwardRef<TerminalHandle, Props>(
             return;
           }
 
-          term.write(data);
+          enqueueTermWrite(data);
           if (captureRef.current.active) {
             captureRef.current.buffer.push(data);
             if (captureRef.current.timeoutId) {
@@ -537,6 +557,11 @@ const TerminalComponent = forwardRef<TerminalHandle, Props>(
 
         // Store cleanup function
         cleanupRef.current = () => {
+          if (writeFlushRaf !== null && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(writeFlushRaf);
+            writeFlushRaf = null;
+          }
+          pendingWriteChunks = [];
           containerObserver?.disconnect();
           window.removeEventListener('resize', handleResize);
           if (resizeTimer) {
@@ -572,9 +597,12 @@ const TerminalComponent = forwardRef<TerminalHandle, Props>(
       }
     }, [isSidebarOpen, isLoggedIn]);
 
-    // 标签页从隐藏切回可见：容器尺寸从 0 恢复，必须重新 fit 并同步远端 pty 尺寸。
-    // 注意：AI 侧栏打开时不主动抢焦点，避免打断用户正在进行的聊天输入
+    // 标签页从隐藏切回可见：容器尺寸从 0 恢复，必须重新 fit 并同步远端 pty 尺寸；
+    // 隐藏标签页暂停光标闪烁，避免隐藏终端持续触发 600ms 重绘定时器。
     useEffect(() => {
+      if (xtermRef.current) {
+        xtermRef.current.options.cursorBlink = Boolean(isActive);
+      }
       if (isActive && isLoggedIn) {
         setTimeout(() => {
           if (fitAddonRef.current && xtermRef.current) {

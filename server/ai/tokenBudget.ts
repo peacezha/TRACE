@@ -55,8 +55,7 @@ export function resolveModelWindow(model: string): number {
   return DEFAULT_WINDOW;
 }
 
-function isCJK(char: string): boolean {
-  const code = char.charCodeAt(0);
+function isCJKCode(code: number): boolean {
   return (code >= 0x4E00 && code <= 0x9FFF) ||
     (code >= 0x3400 && code <= 0x4DBF) ||
     (code >= 0x3040 && code <= 0x309F) ||
@@ -68,11 +67,18 @@ export function estimateTokens(text: string): number {
   if (!text) return 0;
   let cjkCount = 0;
   let otherCount = 0;
-  for (const char of text) {
-    if (isCJK(char)) {
-      cjkCount++;
+  const len = text.length;
+  for (let i = 0; i < len; i += 1) {
+    const code = text.charCodeAt(i);
+    if (isCJKCode(code)) {
+      cjkCount += 1;
     } else {
-      otherCount++;
+      otherCount += 1;
+      // Skip low surrogate of a surrogate pair so astral code points count as 1 unit like `for..of`.
+      if (code >= 0xD800 && code <= 0xDBFF && i + 1 < len) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xDC00 && next <= 0xDFFF) i += 1;
+      }
     }
   }
   return Math.ceil(cjkCount / 1.5) + Math.ceil(otherCount / 4);
@@ -85,16 +91,35 @@ export function clipByTokens(text: string, maxTokens: number, marker = '\n...[tr
   const suffix = estimateTokens(marker) < maxTokens ? marker : '';
   let cjk = 0;
   let other = 0;
-  for (const char of suffix) {
-    if (isCJK(char)) cjk++;
-    else other++;
+  for (let i = 0; i < suffix.length; i += 1) {
+    const code = suffix.charCodeAt(i);
+    if (isCJKCode(code)) {
+      cjk += 1;
+    } else {
+      other += 1;
+      if (code >= 0xD800 && code <= 0xDBFF && i + 1 < suffix.length) {
+        const next = suffix.charCodeAt(i + 1);
+        if (next >= 0xDC00 && next <= 0xDFFF) i += 1;
+      }
+    }
   }
   let end = 0;
-  for (const char of text) {
-    if (isCJK(char)) cjk++;
-    else other++;
+  const len = text.length;
+  for (let i = 0; i < len; ) {
+    const code = text.charCodeAt(i);
+    let step = 1;
+    if (isCJKCode(code)) {
+      cjk += 1;
+    } else {
+      other += 1;
+      if (code >= 0xD800 && code <= 0xDBFF && i + 1 < len) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xDC00 && next <= 0xDFFF) step = 2;
+      }
+    }
     if (Math.ceil(cjk / 1.5) + Math.ceil(other / 4) > maxTokens) break;
-    end += char.length;
+    i += step;
+    end = i;
   }
   return text.slice(0, end) + suffix;
 }

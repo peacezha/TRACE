@@ -106,15 +106,40 @@ function runProcess(command, argv, signal, timeoutMs) {
     if (signal?.aborted) return onAbort()
     signal?.addEventListener('abort', onAbort, { once: true })
 
-    child.stdout.on('data', (d) => { stdout += d })
-    child.stderr.on('data', (d) => { stderr += d })
+    const MAX_CAPTURE_CHARS = OUTPUT_CAP + 4096
+    let stdoutOmitted = 0
+    let stderrOmitted = 0
+    child.stdout.on('data', (d) => {
+      const chunk = String(d)
+      if (stdout.length < MAX_CAPTURE_CHARS) {
+        const remaining = MAX_CAPTURE_CHARS - stdout.length
+        stdout += chunk.slice(0, remaining)
+        if (chunk.length > remaining) stdoutOmitted += chunk.length - remaining
+      } else {
+        stdoutOmitted += chunk.length
+      }
+    })
+    child.stderr.on('data', (d) => {
+      const chunk = String(d)
+      if (stderr.length < MAX_CAPTURE_CHARS) {
+        const remaining = MAX_CAPTURE_CHARS - stderr.length
+        stderr += chunk.slice(0, remaining)
+        if (chunk.length > remaining) stderrOmitted += chunk.length - remaining
+      } else {
+        stderrOmitted += chunk.length
+      }
+    })
     child.on('error', (err) => finish(() => reject(new Error(`failed to start ${command}: ${err.message}`))))
-    child.on('close', (code) => finish(() => resolve({
-      ok: code === 0,
-      exitCode: code ?? -1,
-      stdout: clip(stdout.trim()),
-      stderr: clip(stderr.trim()),
-    })))
+    child.on('close', (code) => finish(() => {
+      const trimmedOut = clip(stdout.trim()) + (stdoutOmitted > 0 ? `\n...[stream truncated, +${stdoutOmitted} chars omitted]` : '')
+      const trimmedErr = clip(stderr.trim()) + (stderrOmitted > 0 ? `\n...[stream truncated, +${stderrOmitted} chars omitted]` : '')
+      resolve({
+        ok: code === 0,
+        exitCode: code ?? -1,
+        stdout: trimmedOut,
+        stderr: trimmedErr,
+      })
+    }))
   })
 }
 

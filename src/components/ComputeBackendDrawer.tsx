@@ -56,6 +56,8 @@ export default function ComputeBackendDrawer({
   onOpenFileTransfer,
   onOpenTerminal,
 }: ComputeBackendDrawerProps) {
+  if (!open) return null;
+
   const activeTarget = targets.find(target => target.id === activeTargetId) ?? targets[0];
   const clusterActive = activeTarget?.kind === 'cluster';
 
@@ -65,15 +67,10 @@ export default function ComputeBackendDrawer({
         type="button"
         aria-label="关闭算力后台"
         onClick={onClose}
-        className={`fixed inset-0 z-40 bg-black/30 backdrop-blur-[1px] transition-opacity duration-200 ${
-          open ? 'opacity-100' : 'pointer-events-none opacity-0'
-        }`}
+        className="fixed inset-0 z-40 bg-black/35 transition-opacity duration-200"
       />
       <aside
-        className={`fixed inset-y-0 right-0 z-50 flex w-[min(760px,92vw)] flex-col border-l border-scholar-700 bg-scholar-900 shadow-lg transition-transform duration-200 ${
-          open ? 'translate-x-0' : 'translate-x-full'
-        }`}
-        aria-hidden={!open}
+        className="fixed inset-y-0 right-0 z-50 flex w-[min(760px,92vw)] flex-col border-l border-scholar-700 bg-scholar-900 shadow-lg transition-transform duration-200"
       >
         <div className="flex h-14 shrink-0 items-center justify-between border-b border-scholar-700 px-4">
           <div className="flex min-w-0 items-center gap-3">

@@ -34,7 +34,7 @@ export default function JobToastStack({ toasts, onActivate, onDismiss }: JobToas
               onActivate(toast);
             }
           }}
-          className="cursor-pointer rounded-lg border border-scholar-600 bg-scholar-900/95 p-3 shadow-xl backdrop-blur transition-colors hover:border-accent/50"
+          className="cursor-pointer rounded-lg border border-scholar-600 bg-scholar-900/95 p-3 shadow-xl transition-colors hover:border-accent/50"
         >
           <div className="flex items-start gap-2">
             <span className="mt-0.5 shrink-0 text-accent">

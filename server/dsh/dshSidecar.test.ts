@@ -10,6 +10,8 @@ import {
   ensurePluginLink,
   getActiveSidecarLeaseCount,
   getBundledDshVersion,
+  isInsideAsarArchive,
+  materializeAsset,
   mergeCordisPatch,
   resolveBundledDshBinForRoot,
 } from './dshSidecar';
@@ -187,5 +189,30 @@ describe('dshSidecar packaged path & plugin provisioning', () => {
     expect(getActiveSidecarLeaseCount()).toBe(baseline + 1);
     releaseB();
     expect(getActiveSidecarLeaseCount()).toBe(baseline);
+  });
+
+  it('reuses app.asar.unpacked directories directly without copying thousands of files and skips no-op cordis.patch.yml rewrites', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'trace-dsh-perf-'));
+    tempDirs.push(root);
+    const unpackedDir = path.join(root, 'app.asar.unpacked', 'skills');
+    const destDir = path.join(root, 'copied-skills');
+    fs.mkdirSync(unpackedDir, { recursive: true });
+    fs.writeFileSync(path.join(unpackedDir, 'demo.md'), '# demo');
+
+    expect(isInsideAsarArchive(unpackedDir)).toBe(false);
+    expect(isInsideAsarArchive(path.join(root, 'app.asar', 'skills'))).toBe(true);
+    expect(materializeAsset(unpackedDir, destDir)).toBe(unpackedDir);
+    expect(fs.existsSync(destDir)).toBe(false);
+
+    const patchFile = path.join(root, 'cordis.patch.yml');
+    const ops = {
+      insert: [{ id: 'trace-tools', name: 'trace-dsh-plugin', config: { traceBaseUrl: 'http://127.0.0.1:3017' } }],
+      override: [{ id: 'skill-filesystem', config: { customSkillDirs: [unpackedDir], watch: false } }],
+    };
+    mergeCordisPatch(patchFile, ops);
+    const backupsBefore = fs.readdirSync(root).filter(f => f.startsWith('cordis.patch.yml.bak-'));
+    mergeCordisPatch(patchFile, ops);
+    const backupsAfter = fs.readdirSync(root).filter(f => f.startsWith('cordis.patch.yml.bak-'));
+    expect(backupsAfter).toEqual(backupsBefore);
   });
 });

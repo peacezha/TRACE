@@ -57,10 +57,23 @@ const LOCAL_WORKBENCH_SENTINELS = new Set(['local-workbench', 'local', 'none']);
 
 // 聚合接口整体 15s 上限：各集群并发采集，单条 exec 自带 15s 超时，这里再兜一层
 const ALL_SUMMARY_TIMEOUT_MS = 15_000;
+// 作业摘要短 TTL + 单飞去重：避免侧边栏、顶部状态条与页面刷新同时向同一集群并发 exec 多次 bjobs/squeue
+const JOBS_SUMMARY_CACHE_TTL_MS = 10_000;
+
+interface JobsSummaryCacheEntry {
+  expiresAt: number;
+  value?: { scheduler: SchedulerType; jobs: JobEntry[] };
+  inFlight?: Promise<{ scheduler: SchedulerType; jobs: JobEntry[] }>;
+}
+
+type CollectJobsSummaryFn = (
+  cluster: NotifyRouteSession['cluster'],
+  bypassCache?: boolean,
+) => Promise<{ scheduler: SchedulerType; jobs: JobEntry[] }>;
 
 /** 单会话作业采集：/api/jobs/summary 与 /api/jobs/summary/all 共用，
  *  会话登录探测打标签的调度器优先，旧会话回退全局配置。 */
-async function collectJobsSummary(
+async function collectJobsSummaryUncached(
   cluster: NotifyRouteSession['cluster'],
 ): Promise<{ scheduler: SchedulerType; jobs: JobEntry[] }> {
   const scheduler = cluster.scheduler ?? await loadSchedulerType();
@@ -72,7 +85,10 @@ function countByStatus(jobs: JobEntry[], status: JobEntry['status']): number {
   return jobs.filter(job => job.status === status).length;
 }
 
-async function collectClusterSummary(listed: ListedClusterSession): Promise<ClusterJobsSummaryEntry> {
+async function collectClusterSummary(
+  listed: ListedClusterSession,
+  collectJobsSummary: CollectJobsSummaryFn,
+): Promise<ClusterJobsSummaryEntry> {
   try {
     const { scheduler, jobs } = await collectJobsSummary(listed.cluster);
     return {
@@ -101,7 +117,10 @@ async function collectClusterSummary(listed: ListedClusterSession): Promise<Clus
 }
 
 /** 单集群采集加 15s 上限：超时降级为该条目 error，Promise.all 整体因此也在 15s 内返回 */
-function collectClusterSummaryWithTimeout(listed: ListedClusterSession): Promise<ClusterJobsSummaryEntry> {
+function collectClusterSummaryWithTimeout(
+  listed: ListedClusterSession,
+  collectJobsSummary: CollectJobsSummaryFn,
+): Promise<ClusterJobsSummaryEntry> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<ClusterJobsSummaryEntry>(resolve => {
     timer = setTimeout(() => {
@@ -119,7 +138,7 @@ function collectClusterSummaryWithTimeout(listed: ListedClusterSession): Promise
     }, ALL_SUMMARY_TIMEOUT_MS);
     timer.unref?.();
   });
-  return Promise.race([collectClusterSummary(listed), timeout]).finally(() => {
+  return Promise.race([collectClusterSummary(listed, collectJobsSummary), timeout]).finally(() => {
     if (timer) clearTimeout(timer);
   });
 }
@@ -175,12 +194,41 @@ export function registerNotificationRoutes(
     return session;
   };
 
+  const summaryCache = new WeakMap<NotifyRouteSession['cluster'], JobsSummaryCacheEntry>();
+  const collectJobsSummary: CollectJobsSummaryFn = async (cluster, bypassCache = false) => {
+    const now = Date.now();
+    let entry = summaryCache.get(cluster);
+    if (!bypassCache && entry?.value && entry.expiresAt > now) {
+      return entry.value;
+    }
+    if (!bypassCache && entry?.inFlight) {
+      return entry.inFlight;
+    }
+    const pending = collectJobsSummaryUncached(cluster)
+      .then(value => {
+        summaryCache.set(cluster, { expiresAt: Date.now() + JOBS_SUMMARY_CACHE_TTL_MS, value });
+        return value;
+      })
+      .catch(err => {
+        const current = summaryCache.get(cluster);
+        if (current?.inFlight === pending) {
+          if (current.value) summaryCache.set(cluster, { expiresAt: current.expiresAt, value: current.value });
+          else summaryCache.delete(cluster);
+        }
+        throw err;
+      });
+    entry = { expiresAt: entry?.expiresAt ?? 0, value: entry?.value, inFlight: pending };
+    summaryCache.set(cluster, entry);
+    return pending;
+  };
+
   // 对话工作台顶部的轻量状态条只需要调度器作业，不应每次轮询都额外执行 ps。
   app.get('/api/jobs/summary', async (req, res) => {
     const session = withSession(req, res);
     if (!session) return;
     try {
-      const { scheduler, jobs } = await collectJobsSummary(session.cluster);
+      const bypass = req.query.fresh === '1';
+      const { scheduler, jobs } = await collectJobsSummary(session.cluster, bypass);
       res.json({
         success: true,
         jobs,
@@ -194,12 +242,15 @@ export function registerNotificationRoutes(
 
   // 全部已连接集群的作业概况（左侧边栏多集群状态行）：无需会话头，遍历注入的会话表；
   // 单集群失败/超时降级为该条目 error，本地工作台哨兵与未连接会话跳过。
-  app.get('/api/jobs/summary/all', async (_req, res) => {
+  app.get('/api/jobs/summary/all', async (req, res) => {
     try {
+      const bypass = req.query.fresh === '1';
       const listed = (listSessions?.() ?? []).filter(
         session => session.state === 'connected' && !LOCAL_WORKBENCH_SENTINELS.has(session.sessionId),
       );
-      const clusters = await Promise.all(listed.map(collectClusterSummaryWithTimeout));
+      const clusters = await Promise.all(
+        listed.map(item => collectClusterSummaryWithTimeout(item, (c) => collectJobsSummary(c, bypass))),
+      );
       res.json({ success: true, clusters });
     } catch (err: any) {
       sendError(res, 500, err.message || String(err));
@@ -264,6 +315,7 @@ export function registerNotificationRoutes(
         const key = schedulerTagKey(session.info);
         await saveSchedulerTag(key, { kind: scheduler });
         session.cluster.scheduler = scheduler as SchedulerType;
+        summaryCache.delete(session.cluster);
         try {
           session.cluster.jobConfig = await patchClusterJobConfig(key, {
             scheduler: scheduler as Exclude<ClusterSchedulerChoice, 'auto'>,

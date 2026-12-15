@@ -9,9 +9,16 @@ export function normalizeAgentWorkspaces(value: unknown): string[] {
   return [...new Set(source.map(item => normalizeAgentWorkspace(item).trim()).filter(Boolean))].slice(0, 20);
 }
 
+let cachedRawWorkspace: string | null | undefined;
+let cachedParsedWorkspaces: string[] = [];
+
 export function loadAgentWorkspaces(): string[] {
   try {
-    return normalizeAgentWorkspaces(JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]'));
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw === cachedRawWorkspace) return cachedParsedWorkspaces;
+    cachedRawWorkspace = raw;
+    cachedParsedWorkspaces = normalizeAgentWorkspaces(JSON.parse(raw || '[]'));
+    return cachedParsedWorkspaces;
   } catch {
     return [];
   }
@@ -19,7 +26,10 @@ export function loadAgentWorkspaces(): string[] {
 
 export function saveAgentWorkspaces(paths: string[]): string[] {
   const normalized = normalizeAgentWorkspaces(paths);
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized));
+  const raw = JSON.stringify(normalized);
+  localStorage.setItem(STORAGE_KEY, raw);
+  cachedRawWorkspace = raw;
+  cachedParsedWorkspaces = normalized;
   return normalized;
 }
 
@@ -35,6 +45,8 @@ export function saveAgentWorkspace(path: string): string {
 
 export function clearAgentWorkspace(): void {
   localStorage.removeItem(STORAGE_KEY);
+  cachedRawWorkspace = null;
+  cachedParsedWorkspaces = [];
 }
 
 /**

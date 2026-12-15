@@ -1263,9 +1263,28 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
   const [atBottom, setAtBottom] = useState(true);
   const scrollConversation = conversationContextId ?? activeConversationId;
 
-  const scrollToBottom = useCallback(() => {
+  const scrollRafRef = useRef<number | null>(null);
+  const scrollToBottomNow = useCallback(() => {
     const pane = messagesContainerRef.current;
     if (pane?.clientHeight && stickToBottomRef.current) pane.scrollTop = pane.scrollHeight;
+  }, []);
+  const scrollToBottom = useCallback(() => {
+    if (!stickToBottomRef.current) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      scrollToBottomNow();
+      return;
+    }
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      scrollToBottomNow();
+    });
+  }, [scrollToBottomNow]);
+  useEffect(() => () => {
+    if (scrollRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(scrollRafRef.current);
+      scrollRafRef.current = null;
+    }
   }, []);
   const handleMessagesScroll = (event: React.UIEvent<HTMLDivElement>) => {
     const pane = event.currentTarget;
@@ -1277,7 +1296,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
   };
   const jumpToBottom = () => {
     stickToBottomRef.current = true;
-    scrollToBottom();
+    scrollToBottomNow();
     setAtBottom(true);
   };
 
@@ -1301,7 +1320,8 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
     return () => observer.disconnect();
   }, [activeTab, isAiSetup, isOpen, scrollConversation, scrollToBottom]);
 
-  useLayoutEffect(scrollToBottom, [messages, streamingContent, streamingThoughtSteps, isStreaming, loadingConversationId, scrollToBottom]);
+  useLayoutEffect(scrollToBottomNow, [messages, loadingConversationId, scrollToBottomNow]);
+  useEffect(scrollToBottom, [streamingContent, streamingThoughtSteps, isStreaming, scrollToBottom]);
 
   const clearTurnPreview = () => {
     setIsAiLoading(false);
@@ -1576,13 +1596,13 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
     };
     const schedulePreviewFlush = () => {
       const elapsed = Date.now() - lastPreviewFlushAt;
-      if (elapsed >= 50) {
+      if (elapsed >= 80) {
         flushPreviewNow();
       } else if (!previewFlushTimer) {
         previewFlushTimer = setTimeout(() => {
           previewFlushTimer = null;
           flushPreviewNow();
-        }, Math.max(16, 50 - elapsed));
+        }, Math.max(16, 80 - elapsed));
       }
     };
     const clearPreviewTimer = () => {

@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { Message } from '../App';
 
 export type LabLayoutMode = 'all' | 'focus' | 'results';
@@ -157,8 +157,29 @@ function minimalStateForQuota(state: LabState): LabState {
   };
 }
 
+/** Strip large transient thoughtSteps before the initial JSON.stringify (server archive keeps full chain). */
+function stripThoughtStepsForStorage(state: LabState): LabState {
+  let changed = false;
+  const tasks = state.tasks.map(task => {
+    const msgs = task.snapshot?.messages;
+    if (!msgs?.length) return task;
+    let taskChanged = false;
+    const stripped = msgs.map(msg => {
+      if (!msg.thoughtSteps || msg.thoughtSteps.length === 0) return msg;
+      taskChanged = true;
+      const { thoughtSteps: _omit, ...rest } = msg;
+      return rest;
+    });
+    if (!taskChanged) return task;
+    changed = true;
+    return { ...task, snapshot: { ...task.snapshot!, messages: stripped } };
+  });
+  return changed ? { ...state, tasks } : state;
+}
+
 export function persistLabState(state: LabState): void {
-  const fullSerialized = JSON.stringify(state);
+  const prepared = stripThoughtStepsForStorage(state);
+  const fullSerialized = JSON.stringify(prepared);
   if (fullSerialized.length <= SOFT_LOCAL_STORAGE_CHARS) {
     try {
       localStorage.setItem(STORAGE_KEY, fullSerialized);
@@ -168,12 +189,12 @@ export function persistLabState(state: LabState): void {
     }
   }
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(compactStateForQuota(state)));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(compactStateForQuota(prepared)));
     return;
   } catch {
     // fall through to Tier 2 minimal snapshot
   }
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(minimalStateForQuota(state)));
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(minimalStateForQuota(prepared)));
 }
 
 interface LabContextValue {
@@ -253,7 +274,7 @@ export function LabProvider({ children }: { children: React.ReactNode }) {
       } catch {
         setError('工作台保存失败，请导出任务备份并检查磁盘空间。');
       }
-    }, 250);
+    }, 1500);
     return () => window.clearTimeout(timer);
   }, [state]);
 
@@ -265,8 +286,13 @@ export function LabProvider({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener('beforeunload', flush);
   }, []);
 
+  const contextValue = useMemo<LabContextValue>(
+    () => ({ state, setState, error, layout, setLayout, panelsOpen, setPanelsOpen, togglePanels }),
+    [state, error, layout, setLayout, panelsOpen, togglePanels],
+  );
+
   return (
-    <Context.Provider value={{ state, setState, error, layout, setLayout, panelsOpen, setPanelsOpen, togglePanels }}>
+    <Context.Provider value={contextValue}>
       {children}
     </Context.Provider>
   );

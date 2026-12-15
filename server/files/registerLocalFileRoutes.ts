@@ -97,9 +97,9 @@ function resolveReadableLocalFile(roots: string[], input: string, maxBytes: numb
   return { filePath, size: stat.size, descriptor };
 }
 
-function readLocalFileContent(roots: string[], input: string, maxBytes: number): LocalFileContent {
+async function readLocalFileContent(roots: string[], input: string, maxBytes: number): Promise<LocalFileContent> {
   const { filePath, size, descriptor } = resolveReadableLocalFile(roots, input, maxBytes);
-  const buffer = fs.readFileSync(filePath);
+  const buffer = await fs.promises.readFile(filePath);
   return {
     // 回显请求方给出的原始路径：卡片文件名与 view URL 都以它为准（服务端再解析一次）
     filePath: input,
@@ -178,21 +178,21 @@ export function registerLocalFileRoutes(app: Express, options: LocalFileRouteOpt
     } catch (error) { if (!res.headersSent && !res.destroyed) sendRouteError(res, error); }
   });
 
-  app.post('/api/local/files/read', (req, res) => {
+  app.post('/api/local/files/read', async (req, res) => {
     try {
       const input = requiredPath(req.body?.path);
       const roots = allowedRoots(dataRoot, req.body?.workspace, req.body?.workspaces);
-      res.json(readLocalFileContent(roots, input, LOCAL_FILE_READ_MAX_BYTES));
+      res.json(await readLocalFileContent(roots, input, LOCAL_FILE_READ_MAX_BYTES));
     } catch (error) {
       sendRouteError(res, error);
     }
   });
 
-  app.post('/api/local/files/html/read', (req, res) => {
+  app.post('/api/local/files/html/read', async (req, res) => {
     try {
       const input = requiredPath(req.body?.path);
       const roots = allowedRoots(dataRoot, req.body?.workspace, req.body?.workspaces);
-      const result = readLocalFileContent(roots, input, LOCAL_HTML_REPORT_MAX_BYTES);
+      const result = await readLocalFileContent(roots, input, LOCAL_HTML_REPORT_MAX_BYTES);
       if (!/^text\/html\b/i.test(result.metadata.mime)) {
         throw new HttpLocalFileError(415, 'LOCAL_HTML_REQUIRED', 'path is not an HTML document');
       }
@@ -202,7 +202,7 @@ export function registerLocalFileRoutes(app: Express, options: LocalFileRouteOpt
     }
   });
 
-  app.post('/api/local/files/read/batch', (req, res) => {
+  app.post('/api/local/files/read/batch', async (req, res) => {
     try {
       const paths = req.body?.paths;
       if (!Array.isArray(paths) || paths.length === 0 || paths.length > LOCAL_FILE_READ_BATCH_MAX
@@ -214,7 +214,7 @@ export function registerLocalFileRoutes(app: Express, options: LocalFileRouteOpt
       const contents: LocalFileContent[] = [];
       for (const input of paths) {
         try {
-          contents.push(readLocalFileContent(roots, input, LOCAL_FILE_READ_MAX_BYTES));
+          contents.push(await readLocalFileContent(roots, input, LOCAL_FILE_READ_MAX_BYTES));
         } catch { /* per-file failures are omitted from the batch result */ }
       }
       res.json(contents);
@@ -281,19 +281,18 @@ export function registerLocalFileRoutes(app: Express, options: LocalFileRouteOpt
     }
   });
 
-  app.get('/api/local/files/view', (req, res) => {
+  app.get('/api/local/files/view', async (req, res) => {
     try {
       const input = requiredPath(req.query.path);
       const roots = allowedRoots(dataRoot, req.query.workspace, req.query.workspaces);
-      const { filePath, descriptor } = resolveReadableLocalFile(roots, input, LOCAL_FILE_VIEW_MAX_BYTES);
-      const buffer = fs.readFileSync(filePath);
+      const { filePath, size, descriptor } = resolveReadableLocalFile(roots, input, LOCAL_FILE_VIEW_MAX_BYTES);
       const isText = descriptor.mode !== 'binary';
       res.setHeader('Content-Type', `${descriptor.mime}${isText ? '; charset=utf-8' : ''}`);
-      res.setHeader('Content-Length', String(buffer.length));
+      res.setHeader('Content-Length', String(size));
       res.setHeader('Cache-Control', 'private, max-age=30');
-      res.end(buffer);
+      await pipeline(fs.createReadStream(filePath), res);
     } catch (error) {
-      sendRouteError(res, error);
+      if (!res.headersSent && !res.destroyed) sendRouteError(res, error);
     }
   });
 }

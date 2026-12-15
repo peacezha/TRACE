@@ -15,7 +15,7 @@ export interface SkillIndexOptions {
   clusterSkills?: SkillMetadata[];
 }
 
-const SKILL_INDEX_VERSION = 2;
+const SKILL_INDEX_VERSION = 3;
 
 const TEXT_EXTENSIONS = new Set([
   '.md',
@@ -53,15 +53,24 @@ export function isTextSkillFile(file: string): boolean {
   return file === 'SKILL.md' || TEXT_EXTENSIONS.has(path.extname(file).toLowerCase());
 }
 
-const LOCAL_INDEX_RECHECK_MS = 5_000;
+const LOCAL_INDEX_RECHECK_MS = 30_000;
 const localIndexCache = new Map<string, {
   checkedAt: number;
   indexMtime: number;
+  bundledVerified: boolean;
   index: SkillIndex;
 }>();
 const mergedClusterCache = new WeakMap<SkillIndex, {
   clusterSkills: SkillMetadata[];
   index: SkillIndex;
+}>();
+const lowerSkillCache = new WeakMap<SkillMetadata, {
+  filename: string;
+  name: string;
+  desc: string;
+  tags: string;
+  tagsList: string[];
+  content: string;
 }>();
 
 function toPosixPath(value: string): string {
@@ -123,6 +132,7 @@ function skillFromFile(filePath: string, relativePath: string, source: SkillMeta
       relatedTo: Array.isArray(parsed.data.related_to) ? parsed.data.related_to.map(String) : undefined,
       usedWith: Array.isArray(parsed.data.used_with) ? parsed.data.used_with.map(String) : undefined,
       solves: Array.isArray(parsed.data.solves) ? parsed.data.solves.map(String) : undefined,
+      relationsParsed: true,
     };
   } catch {
     return null;
@@ -221,8 +231,13 @@ export function refreshSkillIndex(options: SkillIndexOptions): SkillIndex {
   const indexPath = options.indexPath || path.join(options.skillsDir, '.skill-index.json');
   try {
     if (!options.clusterSkills?.length) {
-      fs.writeFileSync(indexPath, JSON.stringify(index, null, 2));
-      localIndexCache.set(path.resolve(indexPath), { checkedAt: Date.now(), indexMtime: fs.statSync(indexPath).mtimeMs, index });
+      fs.writeFileSync(indexPath, JSON.stringify(index));
+      localIndexCache.set(path.resolve(indexPath), {
+        checkedAt: Date.now(),
+        indexMtime: fs.statSync(indexPath).mtimeMs,
+        bundledVerified: true,
+        index,
+      });
     }
   } catch {
     // Index cache is an optimization; route responses can still use the in-memory index.
@@ -263,24 +278,33 @@ export function loadOrRefreshSkillIndex(options: SkillIndexOptions): SkillIndex 
 
   try {
     if (!localIndex && fs.existsSync(indexPath)) {
-      // 缓存失效判定：任一技能目录里有文件比缓存更新 → 重建，否则新技能永远不被索引
+      // 缓存失效判定：首次加载核对内置技能目录，后续仅检查可写的 userSkillsDir，
+      // 避免每轮 AI 请求同步遍历 2,000+ 只读内置技能文件拖慢主事件循环。
       const cacheMtime = fs.statSync(indexPath).mtimeMs;
-      const freshest = Math.max(
-        newestMtimeMs(options.skillsDir),
-        options.lsfSkillDir ? newestMtimeMs(options.lsfSkillDir) : 0,
-        options.donauSkillDir ? newestMtimeMs(options.donauSkillDir) : 0,
-        options.userSkillsDir ? newestMtimeMs(options.userSkillsDir) : 0,
+      const hasSeparateUserDir = Boolean(
+        options.userSkillsDir
+        && path.resolve(options.userSkillsDir) !== path.resolve(options.skillsDir),
       );
+      const skipBundledWalk = Boolean(memoryCached?.bundledVerified && hasSeparateUserDir);
+      const freshest = skipBundledWalk
+        ? (options.userSkillsDir ? newestMtimeMs(options.userSkillsDir) : 0)
+        : Math.max(
+            newestMtimeMs(options.skillsDir),
+            options.lsfSkillDir ? newestMtimeMs(options.lsfSkillDir) : 0,
+            options.donauSkillDir ? newestMtimeMs(options.donauSkillDir) : 0,
+            options.userSkillsDir ? newestMtimeMs(options.userSkillsDir) : 0,
+          );
       if (freshest <= cacheMtime) {
         if (memoryCached?.index && memoryCached.indexMtime === cacheMtime) {
           memoryCached.checkedAt = now;
+          memoryCached.bundledVerified = true;
           localIndex = memoryCached.index;
         } else {
           const index = JSON.parse(fs.readFileSync(indexPath, 'utf-8')) as SkillIndex;
           if (index.catalogVersion === SKILL_INDEX_VERSION && Array.isArray(index.skills)) {
             index.skills = distinctSkillIds(index.skills);
             localIndex = index;
-            localIndexCache.set(cacheKey, { checkedAt: now, indexMtime: cacheMtime, index });
+            localIndexCache.set(cacheKey, { checkedAt: now, indexMtime: cacheMtime, bundledVerified: true, index });
           }
         }
       }
@@ -294,7 +318,7 @@ export function loadOrRefreshSkillIndex(options: SkillIndexOptions): SkillIndex 
     localIndex = refreshSkillIndex({ ...options, clusterSkills: undefined });
     let indexMtime = 0;
     try { indexMtime = fs.statSync(indexPath).mtimeMs; } catch { /* writable cache is optional */ }
-    localIndexCache.set(cacheKey, { checkedAt: now, indexMtime, index: localIndex });
+    localIndexCache.set(cacheKey, { checkedAt: now, indexMtime, bundledVerified: true, index: localIndex });
   }
 
   const clusterSkills = options.clusterSkills;
@@ -329,20 +353,38 @@ export function scoreSkill(skill: SkillMetadata, query: string): number {
   return scoreExpandedSkill(skill, query.trim().toLowerCase(), expandBioQuery(query));
 }
 
+function getLowerSkillFields(skill: SkillMetadata) {
+  let cached = lowerSkillCache.get(skill);
+  if (!cached) {
+    const tagsList = skill.tags.map(tag => tag.toLowerCase());
+    cached = {
+      filename: skill.filename.toLowerCase(),
+      name: skill.name.toLowerCase(),
+      desc: skill.description.toLowerCase(),
+      tags: tagsList.join(' '),
+      tagsList,
+      content: `${skill.trigger || ''}\n${skill.excerpt}`.toLowerCase(),
+    };
+    lowerSkillCache.set(skill, cached);
+  }
+  return cached;
+}
+
 function scoreExpandedSkill(skill: SkillMetadata, query: string, expanded: ExpandedBioQuery): number {
-  const filename = skill.filename.toLowerCase();
-  const name = skill.name.toLowerCase();
+  const lower = getLowerSkillFields(skill);
+  const filename = lower.filename;
+  const name = lower.name;
   const exactPath = query === filename || query === `${skill.source}:${filename}`;
   const exactName = query === name || filename.endsWith('/' + query);
   if (!exactPath && !exactName && expanded.primaryTerms.length === 0 && expanded.expandedTerms.length === 0) return 0;
-  const desc = skill.description.toLowerCase();
-  const tags = skill.tags.join(' ').toLowerCase();
-  const content = `${skill.trigger || ''}\n${skill.excerpt}`.toLowerCase();
+  const desc = lower.desc;
+  const tags = lower.tags;
+  const content = lower.content;
 
   let score = 0;
   if (exactPath) score += 100;
   else if (exactName) score += 40;
-  if (skill.tags.some(tag => expanded.primaryTerms.includes(tag.toLowerCase()))) score += 12;
+  if (lower.tagsList.some(tag => expanded.primaryTerms.includes(tag))) score += 12;
   for (const term of expanded.primaryTerms) {
     if (filename.includes(term)) score += 8;
     if (name.includes(term)) score += 7;
@@ -500,6 +542,7 @@ export function skillFromContent(
       relatedTo: Array.isArray(parsed.data.related_to) ? parsed.data.related_to.map(String) : undefined,
       usedWith: Array.isArray(parsed.data.used_with) ? parsed.data.used_with.map(String) : undefined,
       solves: Array.isArray(parsed.data.solves) ? parsed.data.solves.map(String) : undefined,
+      relationsParsed: true,
     };
   } catch {
     return null;
@@ -532,12 +575,12 @@ export function buildBibleChunks(content: string): BibleChunk[] {
 function estimateTokenCount(text: string): number {
   let cjk = 0;
   let other = 0;
-  for (const ch of text) {
-    const code = ch.charCodeAt(0);
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
     if ((code >= 0x4E00 && code <= 0x9FFF) || (code >= 0x3040 && code <= 0x30FF)) {
-      cjk++;
+      cjk += 1;
     } else {
-      other++;
+      other += 1;
     }
   }
   return Math.ceil(cjk / 1.5) + Math.ceil(other / 4);

@@ -1028,58 +1028,119 @@ const LocaleContext = createContext<LocaleContextValue | null>(null);
 // Keep the source copy, not an inverse lookup of a previous translation. This
 // avoids collisions such as two different Chinese labels both rendered as “Run”.
 const SOURCE_TEXT = new WeakMap<Node, { source: string; rendered: string }>();
-function localizeText(node: Node, locale: AppLocale): void {
-  if (shouldSkipNode(node) || !node.nodeValue) return;
-  const previous = SOURCE_TEXT.get(node);
-  const source = previous && previous.rendered === node.nodeValue ? previous.source : node.nodeValue;
-  const rendered = translateUiText(source, locale);
-  SOURCE_TEXT.set(node, { source, rendered });
-  if (rendered !== node.nodeValue) node.nodeValue = rendered;
+const HAS_ASCII_LETTER = /[A-Za-z]/;
+const SKIP_TAG_NAMES = new Set(['SCRIPT', 'STYLE', 'CODE', 'PRE', 'SVG']);
+const SKIP_SELECTOR = 'script, style, code, pre, svg, textarea, .xterm, [data-i18n-skip="true"], [data-user-content="true"]';
+const LOCALIZED_ATTRS = ['title', 'aria-label', 'placeholder'] as const;
+
+function isSkippedElementSelf(element: Element): boolean {
+  if (SKIP_TAG_NAMES.has(element.tagName)) return true;
+  if (element.classList.contains('xterm')) return true;
+  if (element.getAttribute('data-i18n-skip') === 'true') return true;
+  if (element.getAttribute('data-user-content') === 'true') return true;
+  return false;
 }
-const SOURCE_ATTRIBUTES = new WeakMap<Element, Map<string, { source: string; rendered: string }>>();
-function localizeAttribute(element: Element, attribute: string, locale: AppLocale): void {
-  if (shouldSkipAttribute(element)) return;
-  const value = element.getAttribute(attribute);
+
+function localizeTextDirect(node: Node, locale: AppLocale): void {
+  const value = node.nodeValue;
   if (!value) return;
-  const attributes = SOURCE_ATTRIBUTES.get(element) || new Map();
-  const previous = attributes.get(attribute);
+  const previous = SOURCE_TEXT.get(node);
+  // Fast path: in default zh-CN, untranslated nodes with no ASCII letters never match English->Chinese phrases.
+  if (!previous && locale === 'zh-CN' && !HAS_ASCII_LETTER.test(value)) return;
   const source = previous && previous.rendered === value ? previous.source : value;
   const rendered = translateUiText(source, locale);
-  attributes.set(attribute, { source, rendered });
-  SOURCE_ATTRIBUTES.set(element, attributes);
-  if (rendered !== value) element.setAttribute(attribute, rendered);
+  if (rendered !== value || previous) {
+    SOURCE_TEXT.set(node, { source, rendered });
+    if (rendered !== value) node.nodeValue = rendered;
+  }
+}
+
+function localizeText(node: Node, locale: AppLocale): void {
+  if (!node.nodeValue || shouldSkipNode(node)) return;
+  localizeTextDirect(node, locale);
+}
+
+const SOURCE_ATTRIBUTES = new WeakMap<Element, Map<string, { source: string; rendered: string }>>();
+function localizeAttributeDirect(element: Element, attribute: string, locale: AppLocale): void {
+  const value = element.getAttribute(attribute);
+  if (!value) return;
+  const attributes = SOURCE_ATTRIBUTES.get(element);
+  const previous = attributes?.get(attribute);
+  if (!previous && locale === 'zh-CN' && !HAS_ASCII_LETTER.test(value)) return;
+  const source = previous && previous.rendered === value ? previous.source : value;
+  const rendered = translateUiText(source, locale);
+  if (rendered !== value || previous) {
+    const map = attributes || new Map<string, { source: string; rendered: string }>();
+    map.set(attribute, { source, rendered });
+    if (!attributes) SOURCE_ATTRIBUTES.set(element, map);
+    if (rendered !== value) element.setAttribute(attribute, rendered);
+  }
+}
+
+function localizeAttribute(element: Element, attribute: string, locale: AppLocale): void {
+  if (shouldSkipAttribute(element)) return;
+  localizeAttributeDirect(element, attribute, locale);
 }
 
 function shouldSkipNode(node: Node): boolean {
   const element = node instanceof Element ? node : node.parentElement;
   if (!element) return false;
-  return Boolean(element.closest(
-    'script, style, code, pre, textarea, .xterm, [data-i18n-skip="true"], [data-user-content="true"]',
-  ));
+  return Boolean(element.closest(SKIP_SELECTOR));
 }
 
 function shouldSkipAttribute(element: Element): boolean {
   // Textarea values are user content; placeholder/title/aria-label are interface copy.
-  if (element.tagName === 'TEXTAREA' && element.parentElement) return shouldSkipNode(element.parentElement);
+  if (element.tagName === 'TEXTAREA') {
+    return element.parentElement ? shouldSkipNode(element.parentElement) : false;
+  }
   return shouldSkipNode(element);
 }
 
+function localizeElementAttributes(element: Element, locale: AppLocale): void {
+  for (let i = 0; i < LOCALIZED_ATTRS.length; i += 1) {
+    const attribute = LOCALIZED_ATTRS[i];
+    if (element.hasAttribute(attribute)) {
+      localizeAttributeDirect(element, attribute, locale);
+    }
+  }
+}
+
 function localizeElement(root: ParentNode, locale: AppLocale): void {
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-  let current = walker.nextNode();
-  while (current) {
-    localizeText(current, locale);
-    current = walker.nextNode();
+  if (root instanceof Element) {
+    if (root.tagName === 'TEXTAREA') {
+      if (!shouldSkipAttribute(root)) localizeElementAttributes(root, locale);
+      return;
+    }
+    if (shouldSkipNode(root)) return;
+    localizeElementAttributes(root, locale);
   }
 
-  const elements: Element[] = [];
-  if (root instanceof Element) elements.push(root);
-  elements.push(...Array.from(root.querySelectorAll('*')));
-  for (const element of elements) {
-    if (shouldSkipAttribute(element)) continue;
-    for (const attribute of ['title', 'aria-label', 'placeholder']) {
-      localizeAttribute(element, attribute, locale);
+  const walker = document.createTreeWalker(
+    root,
+    NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+    {
+      acceptNode(node) {
+        if (node.nodeType === Node.ELEMENT_NODE) {
+          const el = node as Element;
+          if (isSkippedElementSelf(el)) return NodeFilter.FILTER_REJECT;
+          if (el.tagName === 'TEXTAREA') {
+            localizeElementAttributes(el, locale);
+            return NodeFilter.FILTER_REJECT;
+          }
+          return NodeFilter.FILTER_ACCEPT;
+        }
+        return node.nodeValue ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+      },
+    },
+  );
+  let current = walker.nextNode();
+  while (current) {
+    if (current.nodeType === Node.TEXT_NODE) {
+      localizeTextDirect(current, locale);
+    } else {
+      localizeElementAttributes(current as Element, locale);
     }
+    current = walker.nextNode();
   }
 }
 
@@ -1103,28 +1164,32 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
     localizeElement(document.body, locale);
 
     const observer = new MutationObserver((records) => {
-      for (const record of records) {
+      for (let i = 0; i < records.length; i += 1) {
+        const record = records[i];
         if (record.type === 'characterData') {
-          const node = record.target;
-          localizeText(node, locale);
+          localizeText(record.target, locale);
           continue;
         }
         if (record.type === 'attributes') {
-          // 属性（如动态更新的 placeholder）变化时即时翻译，避免切英文后回退成中文。
-          // 写回 setAttribute 会再次触发本 observer，靠"翻译后无变化则不写"自然终止。
           const attribute = record.attributeName;
           const element = record.target;
           if (!(element instanceof Element) || !attribute || shouldSkipAttribute(element)) continue;
-          localizeAttribute(element, attribute, locale);
+          localizeAttributeDirect(element, attribute, locale);
           continue;
         }
-        for (const node of Array.from(record.addedNodes)) {
-          if (node instanceof Element || node instanceof DocumentFragment) {
-            // 自身或祖先命中跳过选择器（终端、代码块、用户内容等）时，整棵子树不再遍历翻译
-            if (node instanceof Element && shouldSkipNode(node)) continue;
-            localizeElement(node, locale);
-          } else if (node.nodeType === Node.TEXT_NODE && !shouldSkipNode(node) && node.nodeValue) {
-            localizeText(node, locale);
+        if (record.addedNodes.length === 0) continue;
+        // Skip entire mutation batches occurring inside user content, code blocks, SVGs, or xterm.
+        if (record.target instanceof Element && shouldSkipNode(record.target)) continue;
+        for (let j = 0; j < record.addedNodes.length; j += 1) {
+          const node = record.addedNodes[j];
+          if (node.nodeType === Node.ELEMENT_NODE) {
+            const el = node as Element;
+            if (isSkippedElementSelf(el)) continue;
+            localizeElement(el, locale);
+          } else if (node.nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
+            localizeElement(node as DocumentFragment, locale);
+          } else if (node.nodeType === Node.TEXT_NODE && node.nodeValue) {
+            localizeTextDirect(node, locale);
           }
         }
       }

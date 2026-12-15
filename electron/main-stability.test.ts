@@ -5,10 +5,21 @@ import path from 'node:path';
 const mainSource = fs.readFileSync(path.join(process.cwd(), 'electron', 'main.cjs'), 'utf8');
 
 describe('desktop renderer stability guards', () => {
-  it('uses the Windows software-rendering fallback before app readiness', () => {
-    expect(mainSource).toContain("if (process.platform === 'win32') app.disableHardwareAcceleration()");
+  it('keeps hardware acceleration on by default and arms crash-triggered software fallback before app readiness', () => {
+    expect(mainSource).toContain('GPU_FALLBACK_FLAG');
+    expect(mainSource).toContain('if (softwareRenderingFallback)');
+    expect(mainSource).toContain('app.disableHardwareAcceleration()');
+    expect(mainSource).not.toContain("if (process.platform === 'win32') app.disableHardwareAcceleration()");
     expect(mainSource.indexOf('app.disableHardwareAcceleration()'))
       .toBeLessThan(mainSource.indexOf('app.whenReady().then('));
+    expect(mainSource).toContain("details?.type === 'GPU'");
+    expect(mainSource).toContain('MAX_GPU_CRASHES_BEFORE_FALLBACK');
+  });
+
+  it('uses async buffered log streaming with runtime rotation and duplicate console suppression', () => {
+    expect(mainSource).toContain('fs.createWriteStream(logFile');
+    expect(mainSource).toContain('rotateLogFileAsync');
+    expect(mainSource).toContain('repeatedConsoleCount');
   });
 
   it('recovers a crashed renderer and detects crash loops', () => {

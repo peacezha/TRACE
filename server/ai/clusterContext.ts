@@ -244,6 +244,11 @@ export class ClusterContextProvider {
     this.cache.set(key, { snapshot, timestamp: Date.now() });
   }
 
+  clearCache(key?: string): void {
+    if (key === undefined) this.cache.clear();
+    else this.cache.delete(key);
+  }
+
   summarizeForAI(snapshot: ClusterSnapshot, fileHints?: { phase: string; skills: string[] }): string {
     const lines: string[] = [];
     lines.push('## 集群实时状态');

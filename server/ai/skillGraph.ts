@@ -17,7 +17,8 @@ export function extractRelations(skill: SkillMetadata): SkillEdge[] {
     ['used_with', skill.usedWith],
     ['solves', skill.solves],
   ];
-  const hasParsedMetadata = metadataRelations.some(([, values]) => values !== undefined);
+  const hasParsedMetadata = skill.relationsParsed === true
+    || metadataRelations.some(([, values]) => values !== undefined);
 
   if (hasParsedMetadata) {
     for (const [relation, values] of metadataRelations) {

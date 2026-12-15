@@ -390,6 +390,13 @@ export function registerBrowserTools(ctx, config = {}) {
   const controller = createBrowserController(config)
   const launchNote = config.browserHeadless === true ? 'headless' : 'headed'
 
+  // Ensure any spawned CDP browser process is closed when the DSH sidecar unloads or exits.
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => { void controller.close().catch(() => {}) })
+  } else if (typeof ctx.on === 'function') {
+    ctx.on('dispose', () => { void controller.close().catch(() => {}) })
+  }
+
   ctx.tools.register({
     name: 'browse_open',
     description:

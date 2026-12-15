@@ -369,8 +369,8 @@ export default function FileTransferWorkspace({
     };
   }, [endpoints, pickFolder, queueReload, socket]);
 
-  // 活跃传输保底轮询：只要队列中存在 queued/running/retrying 任务，每 900ms 对账一次服务端实时进度与终态，
-  // 即使 Socket 短暂重连或丢包，也不会再出现“实时进度不动”或“传完了还显示未传输”。
+  // 活跃传输保底轮询：只要队列中存在 queued/running/retrying 任务，定期对账服务端实时进度与终态；
+  // 面板可见或 Socket 未连接时每 1.5s 对账，面板隐藏且 Socket 已连接时降至 5s（实时进度由 Socket 推送），窗口后台隐藏时跳过。
   const hasActiveTransfers = state.summary.active > 0;
   useEffect(() => {
     if (!hasActiveTransfers || pickFolder) return;
@@ -378,6 +378,7 @@ export default function FileTransferWorkspace({
     let inFlight = false;
     const syncOnce = async () => {
       if (disposed || inFlight) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
       const sessions = endpointsRef.current.filter(ep => ep.id !== 'local');
       if (sessions.length === 0) return;
       inFlight = true;
@@ -393,12 +394,13 @@ export default function FileTransferWorkspace({
         inFlight = false;
       }
     };
-    const timer = setInterval(() => { void syncOnce(); }, 900);
+    const intervalMs = (!visible && socket?.connected) ? 5000 : 1500;
+    const timer = setInterval(() => { void syncOnce(); }, intervalMs);
     return () => {
       disposed = true;
       clearInterval(timer);
     };
-  }, [hasActiveTransfers, pickFolder]);
+  }, [hasActiveTransfers, pickFolder, visible, socket]);
 
   // Xftp 分离式双窗格标签分配：默认左侧仅放「本地」，右侧仅放已连接「集群」；
   // 左右绝不重复出现同一标签，可同侧拖动排序，也可跨侧拖拽到另一边自由切换/互传。

@@ -99,6 +99,7 @@ import {
   readSkillPage,
 } from './server/ai/skillIndex';
 import {
+  clearClusterSkillsCache,
   getCachedClusterSkills,
   refreshClusterSkillsInBackground,
 } from './server/ai/clusterSkills';
@@ -573,8 +574,6 @@ async function readJobResumeConversation(conversationId: string, sessionId: stri
 const liveJobResumeStates = new Map<string, { state: 'resuming' | 'resumed' | 'error'; detail?: string; updatedAt: number }>();
 
 function listMonitoredJobs(filterSessionId?: string) {
-  initJobAgentBindings(DATA_ROOT);
-  initFormalWorkflowContinuations(DATA_ROOT);
   const out: Array<{
     jobId: string;
     sessionId: string;
@@ -860,6 +859,9 @@ async function createSession(
     sessions.get(evictId)?.cluster.close();
     sessions.delete(evictId);
     jobWatcher.stop(evictId);
+    workflowRunSnapshotCache.delete(evictId);
+    clusterContext.clearCache(evictId);
+    clearClusterSkillsCache(evictId);
   }
 
   const cleanTotpSecret = typeof totpSecret === 'string' ? totpSecret.trim() : '';
@@ -1151,8 +1153,6 @@ async function handleLogin(
     }
     // 桌面端与本地网页端同样在每次登录/重连时按账号@主机重绑历史未完成的作业，
     // 避免重启应用或重新连接集群后，先前提交的作业绑定永久失联！
-    initJobAgentBindings(DATA_ROOT);
-    initFormalWorkflowContinuations(DATA_ROOT);
     rebindClusterJobs(result.sessionId, connKey);
     // 按集群账号加载/保存任务配置；登录时明确指定的调度器优先于自动探测，
     // 并在首次连接或缓存过期时自动探测该集群的真实队列/分区、账号与 CPU/GPU 画像。
@@ -1718,6 +1718,8 @@ app.post('/api/logout', (req, res) => {
     autoReconnector.cancel(id);
     jobWatcher.stop(id);
     workflowRunSnapshotCache.delete(id);
+    clusterContext.clearCache(id);
+    clearClusterSkillsCache(id);
     // 使用 getKnownSession 而非 getSession：已断开的会话也要彻底移除，避免僵尸会话残留并继续自动重连
     const s = getKnownSession(id);
     if (s) {
@@ -2402,13 +2404,14 @@ app.put('/api/conversations/:id', async (req, res) => {
       updatedAt: now,
     });
     await resolved.store.save(record);
+    // 未触发服务端合并时省略完整 messages 回传，避免每次自动保存把数 MB 消息快照经 HTTP 往返再反序列化一次。
+    const { messages: _omittedMessages, ...recordSummary } = record;
     res.json({
       success: true,
       mergedFromServer: mergedResult.mergedFromServer,
-      conversation: {
-        ...record,
-        summary: record.summary || '',
-      },
+      conversation: mergedResult.mergedFromServer
+        ? { ...record, summary: record.summary || '' }
+        : { ...recordSummary, summary: record.summary || '' },
     });
   } catch (err) {
     conversationSaveError(res, err);
@@ -2818,9 +2821,7 @@ app.post('/api/ai/stream', async (req, res) => {
     let fullConversationMessages: AIMessage[] = rawMessages;
     let savedMessages: AIMessage[] = [];
     let persistedDshSessionId: string | undefined;
-    let persistedConversationMemory = mergeConversationMemory({
-      messages: rawMessages,
-    } as ConversationWithMemory);
+    let persistedRecord: ConversationRecord | null = null;
     if (requestedConversationId) {
       const resolvedStore = await resolveConversationStoreForTarget(sessionId).catch(() => null);
       let persisted = resolvedStore ? await resolvedStore.store.get(requestedConversationId).catch(() => null) : null;
@@ -2828,18 +2829,19 @@ app.post('/api/ai/stream', async (req, res) => {
         persisted = await localConversationStore.get(requestedConversationId).catch(() => null);
       }
       if (persisted) {
-        const persistedRec = persisted as ConversationRecord;
-        if (typeof persistedRec.dshSessionId === 'string' && persistedRec.dshSessionId.trim()) {
-          persistedDshSessionId = persistedRec.dshSessionId.trim();
+        persistedRecord = persisted as ConversationRecord;
+        if (typeof persistedRecord.dshSessionId === 'string' && persistedRecord.dshSessionId.trim()) {
+          persistedDshSessionId = persistedRecord.dshSessionId.trim();
         }
         savedMessages = messagesFromBody(persisted);
         fullConversationMessages = restoreConversationWindow(savedMessages, rawMessages);
-        persistedConversationMemory = mergeConversationMemory({
-          ...persisted,
-          messages: fullConversationMessages,
-        } as ConversationWithMemory);
       }
     }
+    const persistedConversationMemory = mergeConversationMemory(
+      persistedRecord
+        ? ({ ...persistedRecord, messages: fullConversationMessages } as ConversationWithMemory)
+        : ({ messages: rawMessages } as ConversationWithMemory),
+    );
     requestAbort.signal.throwIfAborted();
     const effectiveConversationSummary = persistedConversationMemory.memory
       || (typeof req.body?.summary === 'string' ? req.body.summary : undefined);
@@ -4042,6 +4044,7 @@ httpServer.listen(PORT, webAccessConfig.host, () => {
   console.log(`[TRACE] Server listening on http://${webAccessConfig.host}:${PORT}`);
   if (bridgeCredentials) initBridgeState(PORT);
   initJobAgentBindings(DATA_ROOT);
+  initFormalWorkflowContinuations(DATA_ROOT);
   if (!PUBLIC_WORKER) {
     ensureDemoConversationSeed().catch(err => console.error('[DemoSeed] 写入示例对话失败:', err?.message || err));
     launchQQBot();

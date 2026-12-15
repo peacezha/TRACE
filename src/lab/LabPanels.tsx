@@ -1,4 +1,4 @@
-import { type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { type FormEvent, memo, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   ArrowLeft,
@@ -543,7 +543,17 @@ function buildLocalWorkspaceQuery(extraDir?: string): string {
   return `&${params.toString()}`;
 }
 
-export default function LabPanels({
+const extractedFilePathsCache = new WeakMap<object, string[]>();
+
+function getCachedExtractedFilePaths(message: { content: string }): string[] {
+  const cached = extractedFilePathsCache.get(message);
+  if (cached) return cached;
+  const extracted = extractFilePaths(message.content);
+  extractedFilePathsCache.set(message, extracted);
+  return extracted;
+}
+
+const LabPanels = memo(function LabPanels({
   visible = true,
   sessionId,
   computeLabel,
@@ -569,7 +579,8 @@ export default function LabPanels({
   onOpenRemoteFolder?: (path: string, sessionId: string) => void;
 }) {
   const { isEnglish } = useI18n();
-  const { state, setState, setPanelsOpen } = useLab();
+  const { state, setState, layout, panelsOpen, setPanelsOpen } = useLab();
+  const dockActive = visible && panelsOpen && layout !== 'focus';
   const task = state.tasks.find(item => item.id === state.taskId) ?? state.tasks[0];
   const [todo, setTodo] = useState('');
   const [filter, setFilter] = useState('');
@@ -737,7 +748,16 @@ export default function LabPanels({
     };
   }, [visible, closed, currentWorkDir, activeTaskSessionId, sort, workDirRefresh]);
 
+  const projectTasks = useMemo(
+    () => (scope === 'project'
+      ? state.tasks.filter(item => item.projectId === task.projectId).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      : null),
+    [scope, state.tasks, task.projectId],
+  );
+
   const files = useMemo(() => {
+    // 面板未展开或处于专注模式时不跑全量正则提取，避免每次流式输出都做无用计算。
+    if (!dockActive || closed.includes('results')) return [];
     const matches = new Map<string, {
       key: string;
       path: string;
@@ -748,29 +768,38 @@ export default function LabPanels({
       taskTitle: string;
       candidateBases: string[];
     }>();
-    const tasks = scope === 'task'
-      ? [task]
-      : state.tasks.filter(item => item.projectId === task.projectId).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    const tasks = scope === 'task' ? [task] : (projectTasks ?? [task]);
     const localWorkspaces = loadAgentWorkspaces();
+    const endpointById = new Map(storageEndpoints.map(option => [option.id, option]));
+    const endpointByIdentity = new Map(
+      storageEndpoints.filter(option => option.identity).map(option => [option.identity!, option]),
+    );
     for (const item of tasks) {
       const messages = item.snapshot?.messages ?? [];
+      if (messages.length === 0) continue;
+      // 同一任务的同一计算源只解析一次工作目录（原实现放在每条消息循环内导致 O(M²) 正则扫描）。
+      const dirInfoBySource = new Map<string, ReturnType<typeof extractWorkingDirectoryInfo>>();
       for (let index = messages.length - 1; index >= 0; index--) {
         const message = messages[index];
         if (message.role !== 'assistant') continue;
         const source = message.resourceSessionId || item.snapshot?.sessionId || 'local-workbench';
         const identity = state.storageIdentities?.[source];
-        const endpoint = storageEndpoints.find(option => option.id === source)
-          ?? (identity ? storageEndpoints.find(option => option.identity === identity) : undefined);
-        const dirInfo = extractWorkingDirectoryInfo(messages, {
-          isRemote: source !== 'local-workbench' && Boolean(endpoint),
-          endpointHome: endpoint?.home,
-          localWorkspaces,
-        });
+        const endpoint = endpointById.get(source) ?? (identity ? endpointByIdentity.get(identity) : undefined);
+        const dirKey = `${source}\u0000${endpoint?.home ?? ''}`;
+        let dirInfo = dirInfoBySource.get(dirKey);
+        if (!dirInfo) {
+          dirInfo = extractWorkingDirectoryInfo(messages, {
+            isRemote: source !== 'local-workbench' && Boolean(endpoint),
+            endpointHome: endpoint?.home,
+            localWorkspaces,
+          });
+          dirInfoBySource.set(dirKey, dirInfo);
+        }
         const candidateBases = [
           ...(item.id === task.id && currentWorkDir ? [currentWorkDir] : []),
           ...dirInfo.candidateDirs,
         ];
-        for (const rawExtracted of extractFilePaths(message.content)) {
+        for (const rawExtracted of getCachedExtractedFilePaths(message)) {
           const cleaned = cleanExtractedPath(rawExtracted);
           if (!cleaned) continue;
           const local = source === 'local-workbench' || isWindowsAbsolutePath(cleaned);
@@ -795,7 +824,12 @@ export default function LabPanels({
       }
     }
     return [...matches.values()];
-  }, [scope, task, state.tasks, state.storageIdentities, storageEndpoints, currentWorkDir]);
+  }, [dockActive, closed, scope, task, projectTasks, state.storageIdentities, storageEndpoints, currentWorkDir]);
+
+  const workDirLocalQuery = useMemo(
+    () => (!activeTaskSessionId ? buildLocalWorkspaceQuery(currentWorkDir) : ''),
+    [activeTaskSessionId, currentWorkDir],
+  );
 
   const query = filter.trim().toLowerCase();
   const results = files.filter(file => `${file.path} ${file.resolvedPath} ${file.taskTitle}`.toLowerCase().includes(query));
@@ -1214,9 +1248,8 @@ export default function LabPanels({
                   <ul className="lab-result-list" data-testid="results-workdir-list">
                     {filteredWorkDirEntries.slice(0, resultLimit).map(entry => {
                       const isDir = entry.kind === 'directory';
-                      const wsQuery = !activeTaskSessionId ? buildLocalWorkspaceQuery(currentWorkDir) : '';
                       const href = !activeTaskSessionId
-                        ? `/api/local/files/download?path=${encodeURIComponent(entry.path)}${wsQuery}`
+                        ? `/api/local/files/download?path=${encodeURIComponent(entry.path)}${workDirLocalQuery}`
                         : `/api/files/download?path=${encodeURIComponent(entry.path)}&sessionId=${encodeURIComponent(activeTaskSessionId)}`;
                       return (
                         <li key={entry.path} className="lab-result-row">
@@ -1598,4 +1631,6 @@ export default function LabPanels({
       )}
     </>
   );
-}
+});
+
+export default LabPanels;

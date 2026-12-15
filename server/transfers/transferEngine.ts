@@ -237,6 +237,8 @@ export class TransferEngine {
   private activeCount = 0;
   private idleResolve: (() => void) | null = null;
   private emit: (event: string, ...args: unknown[]) => void;
+  private persistTimer: ReturnType<typeof setTimeout> | null = null;
+  private persistPendingResolves: Array<() => void> = [];
 
   /** 流式传输停滞看门狗超时（毫秒）；测试可注入更短值。 */
   stallTimeoutMs = 45_000;
@@ -1588,6 +1590,20 @@ export class TransferEngine {
   }
 
   private persist(): Promise<void> {
-    return saveTasks([...this.tasks.values()]).catch(() => { /* swallow */ });
+    return new Promise<void>(resolve => {
+      this.persistPendingResolves.push(resolve);
+      if (this.persistTimer) return;
+      // 合并批量 enqueue/状态变更时的 O(N²) 磁盘写入：250ms 内多次变更合并为一次原子写盘。
+      this.persistTimer = setTimeout(() => {
+        this.persistTimer = null;
+        const resolvers = this.persistPendingResolves.splice(0, this.persistPendingResolves.length);
+        void saveTasks([...this.tasks.values()])
+          .catch(() => { /* swallow */ })
+          .finally(() => {
+            for (const done of resolvers) done();
+          });
+      }, 250);
+      this.persistTimer.unref?.();
+    });
   }
 }

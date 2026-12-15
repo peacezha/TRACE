@@ -38,11 +38,25 @@ const localeStore = createLocaleStore({ userData: app.getPath('userData'), insta
 const desktopText = (zh, en) => localeStore.get() === 'en-US' ? en : zh;
 const editingController = createEditingController({ Menu, BrowserWindow, ipcMain, text: desktopText });
 
-// The Windows GPU process is the most frequent source of renderer loss in the
-// field logs (exit -2147483645). TRACE is a text/terminal application, so the
-// small graphics-performance trade-off is preferable to a persistent white
-// window. This must be called before app.whenReady().
-if (process.platform === 'win32') app.disableHardwareAcceleration();
+// Windows GPU hardware acceleration is enabled by default so Chromium uses the
+// native GPU compositor instead of CPU software rasterization (d3d11-warp).
+// If the GPU process actually crashes repeatedly on a broken driver (e.g.
+// exit -2147483645), child-process-gone writes `gpu-disabled.flag` and
+// relaunches into the software-rendering fallback automatically.
+const GPU_FALLBACK_FLAG = path.join(app.getPath('userData'), 'gpu-disabled.flag');
+const GPU_CRASH_WINDOW_MS = 60_000;
+const MAX_GPU_CRASHES_BEFORE_FALLBACK = 2;
+let gpuCrashTimestamps = [];
+
+if (process.env.TRACE_ENABLE_GPU === '1') {
+  try { fs.rmSync(GPU_FALLBACK_FLAG, { force: true }); } catch { /* ignore */ }
+}
+const softwareRenderingFallback =
+  process.env.TRACE_DISABLE_GPU === '1'
+  || (process.platform === 'win32' && fs.existsSync(GPU_FALLBACK_FLAG));
+if (softwareRenderingFallback) {
+  app.disableHardwareAcceleration();
+}
 
 let backendProcess = null;
 let mainWindow = null;
@@ -98,17 +112,116 @@ function waitForServer(url, timeoutMs = 45000) {
   });
 }
 
+const LOG_ROTATE_BYTES = 5 * 1024 * 1024;
+let logStream = null;
+let logStreamPath = null;
+let logWrittenBytes = 0;
+let logRotating = false;
+let pendingLogChunks = [];
+
+function closeLogStream() {
+  if (!logStream) return;
+  try { logStream.end(); } catch { /* ignore */ }
+  logStream = null;
+  logStreamPath = null;
+  logWrittenBytes = 0;
+}
+
+function openLogStream(logFile) {
+  closeLogStream();
+  try {
+    logWrittenBytes = fs.existsSync(logFile) ? fs.statSync(logFile).size : 0;
+    const stream = fs.createWriteStream(logFile, { flags: 'a' });
+    stream.on('error', () => {
+      if (logStream === stream) {
+        logStream = null;
+        logStreamPath = null;
+      }
+    });
+    logStream = stream;
+    logStreamPath = logFile;
+  } catch {
+    logStream = null;
+    logStreamPath = null;
+  }
+}
+
+function rotateLogFileAsync(logFile) {
+  if (logRotating) return;
+  logRotating = true;
+  const previousStream = logStream;
+  logStream = null;
+  logStreamPath = null;
+  logWrittenBytes = 0;
+
+  const finishRotate = () => {
+    const previous = `${logFile}.1`;
+    fs.promises.rm(previous, { force: true })
+      .catch(() => {})
+      .then(() => fs.promises.rename(logFile, previous).catch(() => {}))
+      .finally(() => {
+        logRotating = false;
+        openLogStream(logFile);
+        if (pendingLogChunks.length > 0 && logStream) {
+          const buffered = pendingLogChunks.splice(0, pendingLogChunks.length);
+          for (const item of buffered) {
+            appendLog(logFile, item);
+          }
+        }
+      });
+  };
+
+  if (previousStream) {
+    try {
+      previousStream.end(finishRotate);
+    } catch {
+      finishRotate();
+    }
+  } else {
+    finishRotate();
+  }
+}
+
 function appendLog(logFile, chunk) {
   try {
-    fs.appendFileSync(logFile, chunk);
+    const text = Buffer.isBuffer(chunk) ? chunk : String(chunk ?? '');
+    const byteLen = Buffer.isBuffer(text) ? text.length : Buffer.byteLength(text);
+    if (byteLen === 0) return;
+
+    if (appIsQuitting) {
+      // During shutdown the event loop may exit before async writes flush.
+      fs.appendFileSync(logFile, text);
+      return;
+    }
+
+    if (logRotating) {
+      if (pendingLogChunks.length < 256) pendingLogChunks.push(text);
+      return;
+    }
+
+    if (!logStream || logStreamPath !== logFile) {
+      openLogStream(logFile);
+    }
+
+    if (logStream && !logStream.destroyed) {
+      logStream.write(text);
+      logWrittenBytes += byteLen;
+      if (logWrittenBytes > LOG_ROTATE_BYTES) {
+        rotateLogFileAsync(logFile);
+      }
+      return;
+    }
+
+    fs.appendFileSync(logFile, text);
   } catch {
     // Logging must never crash the desktop shell.
   }
 }
 
 function prepareLogFile(logFile) {
+  closeLogStream();
   try {
-    if (fs.existsSync(logFile) && fs.statSync(logFile).size > 5 * 1024 * 1024) {
+    if (fs.existsSync(logFile) && fs.statSync(logFile).size > LOG_ROTATE_BYTES) {
       const previous = `${logFile}.1`;
       fs.rmSync(previous, { force: true });
       fs.renameSync(logFile, previous);
@@ -116,9 +229,12 @@ function prepareLogFile(logFile) {
   } catch {
     // Best-effort rotation; append below still has its own guard.
   }
+  openLogStream(logFile);
   appendLog(logFile, `\n[electron] ===== launch ${new Date().toISOString()} desktopPid=${process.pid} =====\n`);
-  if (process.platform === 'win32') {
-    appendLog(logFile, '[electron] hardware acceleration disabled: Windows GPU stability fallback\n');
+  if (softwareRenderingFallback) {
+    appendLog(logFile, '[electron] hardware acceleration disabled: software-rendering fallback active\n');
+  } else if (process.platform === 'win32') {
+    appendLog(logFile, '[electron] hardware acceleration enabled (automatic GPU crash fallback armed)\n');
   }
 }
 
@@ -393,10 +509,33 @@ function createWindow(url, desktopToken) {
   win.on('focus', () => {
     if (!win.isDestroyed()) win.webContents.focus();
   });
-  win.webContents.on('console-message', (_event, level, message) => {
-    if (level >= 2 && currentLogFile) {
-      appendLog(currentLogFile, `[renderer:${level}] ${String(message).slice(0, 500)}\n`);
+  let lastConsoleKey = '';
+  let repeatedConsoleCount = 0;
+  let consoleFlushTimer = null;
+  const flushRepeatedConsole = () => {
+    if (consoleFlushTimer) {
+      clearTimeout(consoleFlushTimer);
+      consoleFlushTimer = null;
     }
+    if (repeatedConsoleCount > 0 && currentLogFile) {
+      appendLog(currentLogFile, `${lastConsoleKey} (repeated ${repeatedConsoleCount}x)\n`);
+    }
+    repeatedConsoleCount = 0;
+  };
+  win.webContents.on('console-message', (_event, level, message) => {
+    if (level < 2 || !currentLogFile) return;
+    const key = `[renderer:${level}] ${String(message).slice(0, 500)}`;
+    if (key === lastConsoleKey) {
+      repeatedConsoleCount += 1;
+      if (!consoleFlushTimer) {
+        consoleFlushTimer = setTimeout(flushRepeatedConsole, 10_000);
+        consoleFlushTimer.unref?.();
+      }
+      return;
+    }
+    flushRepeatedConsole();
+    lastConsoleKey = key;
+    appendLog(currentLogFile, `${key}\n`);
   });
   // The token stays in the main process and is only attached to this exact loopback origin.
   const trustedOrigin = new URL(url).origin;
@@ -439,6 +578,7 @@ function createWindow(url, desktopToken) {
     if (currentLogFile) appendLog(currentLogFile, '[electron] renderer responsive again\n');
   });
   win.on('closed', () => {
+    flushRepeatedConsole();
     if (rendererRecoveryTimer) clearTimeout(rendererRecoveryTimer);
     if (rendererUnresponsiveTimer) clearTimeout(rendererUnresponsiveTimer);
     rendererRecoveryTimer = null;
@@ -1005,6 +1145,34 @@ if (!hasSingleInstanceLock) {
 
   app.on('child-process-gone', (_event, details) => {
     if (currentLogFile) appendLog(currentLogFile, `[electron] child process gone: ${JSON.stringify(details)}\n`);
+    if (
+      process.platform === 'win32'
+      && !softwareRenderingFallback
+      && !appIsQuitting
+      && details?.type === 'GPU'
+      && details?.reason !== 'clean-exit'
+    ) {
+      const now = Date.now();
+      gpuCrashTimestamps = gpuCrashTimestamps.filter(ts => now - ts < GPU_CRASH_WINDOW_MS);
+      gpuCrashTimestamps.push(now);
+      if (gpuCrashTimestamps.length >= MAX_GPU_CRASHES_BEFORE_FALLBACK) {
+        try {
+          fs.writeFileSync(
+            GPU_FALLBACK_FLAG,
+            JSON.stringify({ enabledAt: new Date(now).toISOString(), details }, null, 2),
+            'utf8',
+          );
+        } catch { /* ignore */ }
+        if (currentLogFile) {
+          appendLog(currentLogFile, '[electron] repeated Windows GPU crashes detected; switching to software rendering and relaunching\n');
+        }
+        appIsQuitting = true;
+        closeLogStream();
+        stopBackend('gpu-fallback-relaunch');
+        app.relaunch();
+        app.exit(0);
+      }
+    }
   });
 
   app.whenReady().then(() => {
@@ -1038,5 +1206,6 @@ if (!hasSingleInstanceLock) {
     remoteEditSessionManager?.dispose();
     updateManager?.dispose();
     stopBackend('will-quit');
+    closeLogStream();
   });
 }
