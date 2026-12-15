@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { render, screen, fireEvent, cleanup, within } from '@testing-library/react';
-import MarkdownMessage from './MarkdownMessage';
+import MarkdownMessage, { parseChatFileLink } from './MarkdownMessage';
 
 afterEach(cleanup);
 
@@ -255,5 +255,71 @@ describe('MarkdownMessage html fences', () => {
     expect(pyCode?.querySelector('.trace-syn-fn')?.textContent).toBe('filter_genes');
     expect(pyCode?.querySelector('.trace-syn-number')?.textContent).toBe('1.5');
     expect(pyCode?.querySelector('.trace-syn-string')?.textContent).toBe('"tpm"');
+  });
+
+  it('routes cluster file links and loopback-wrapped cluster paths to in-app preview instead of opening 127.0.0.1 SPA tabs', () => {
+    const onOpenFileLink = vi.fn();
+    render(
+      <MarkdownMessage
+        sessionId="ssh-cluster-1"
+        onOpenFileLink={onOpenFileLink}
+        content={[
+          '查看分析报告：[ANALYSIS_REPORT.md](/public/home/tmhan26/trace/rnaseq_261214/results/ANALYSIS_REPORT.md)',
+          '以及旧链接：[TRACE Lab](http://127.0.0.1:3017/public/home/tmhan26/trace/rnaseq_261214/results/ANALYSIS_REPORT.md)',
+          '相对路径：[summary.tsv](results/summary.tsv)',
+          '以及本地文件：[local.md](C:\\work\\.hidden\\local.md)',
+        ].join('\n\n')}
+      />,
+    );
+
+    const clusterLink = screen.getByRole('link', { name: 'ANALYSIS_REPORT.md' });
+    expect(clusterLink).toHaveAttribute('data-link-kind', 'cluster-file');
+    expect(clusterLink).not.toHaveAttribute('target');
+    expect(clusterLink).toHaveAttribute(
+      'href',
+      `/api/files/view?path=${encodeURIComponent('/public/home/tmhan26/trace/rnaseq_261214/results/ANALYSIS_REPORT.md')}&sessionId=ssh-cluster-1`,
+    );
+    fireEvent.click(clusterLink);
+    expect(onOpenFileLink).toHaveBeenLastCalledWith({
+      path: '/public/home/tmhan26/trace/rnaseq_261214/results/ANALYSIS_REPORT.md',
+      title: 'ANALYSIS_REPORT.md',
+      sessionId: 'ssh-cluster-1',
+      workspace: undefined,
+    });
+
+    const loopbackLink = screen.getByRole('link', { name: 'TRACE Lab' });
+    expect(loopbackLink).toHaveAttribute('data-link-kind', 'cluster-file');
+    fireEvent.click(loopbackLink);
+    expect(onOpenFileLink).toHaveBeenLastCalledWith({
+      path: '/public/home/tmhan26/trace/rnaseq_261214/results/ANALYSIS_REPORT.md',
+      title: 'TRACE Lab',
+      sessionId: 'ssh-cluster-1',
+      workspace: undefined,
+    });
+
+    const relLink = screen.getByRole('link', { name: 'summary.tsv' });
+    fireEvent.click(relLink);
+    expect(onOpenFileLink).toHaveBeenLastCalledWith({
+      path: 'results/summary.tsv',
+      title: 'summary.tsv',
+      sessionId: 'ssh-cluster-1',
+      workspace: undefined,
+    });
+
+    const winLink = screen.getByRole('link', { name: 'local.md' });
+    expect(winLink).toHaveAttribute('data-link-kind', 'local-file');
+    fireEvent.click(winLink);
+    expect(onOpenFileLink).toHaveBeenLastCalledWith({
+      path: 'C:\\work\\.hidden\\local.md',
+      title: 'local.md',
+      sessionId: 'ssh-cluster-1',
+      workspace: undefined,
+    });
+
+    expect(parseChatFileLink('https://example.com/report.md')).toBeNull();
+    expect(parseChatFileLink('mailto:test@example.com')).toBeNull();
+    expect(parseChatFileLink('#section-1')).toBeNull();
+    expect(parseChatFileLink('/api/skills')).toBeNull();
+    expect(parseChatFileLink('file:///public/home/tmhan26/a.md')).toBe('/public/home/tmhan26/a.md');
   });
 });

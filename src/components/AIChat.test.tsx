@@ -13,10 +13,14 @@ vi.mock('./WorkflowRunCard', () => ({
   default: ({ context }: any) => <div data-testid="workflow-run-card">{context.runId}</div>,
 }));
 
-vi.mock('../features/file-transfer/api', () => ({
-  enqueueTransfer: vi.fn(async () => ({ id: 'task-1' })),
-  mkdirRemote: vi.fn(async () => ({ ok: true })),
-}));
+vi.mock('../features/file-transfer/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../features/file-transfer/api')>();
+  return {
+    ...actual,
+    enqueueTransfer: vi.fn(async () => ({ id: 'task-1' })),
+    mkdirRemote: vi.fn(async () => ({ ok: true })),
+  };
+});
 
 import { enqueueTransfer, mkdirRemote } from '../features/file-transfer/api';
 
@@ -1181,5 +1185,65 @@ describe('AIChat 切换对话后台保活与切回自动续流/同步', () => {
     // 切回任务后完整消息立即呈现
     setVisible(true);
     expect(await screen.findByText('后台保活期间已跑完全部质控。')).toBeVisible();
+  });
+
+  it('opens cluster file links directly inside the in-app FilePreview modal instead of external 127.0.0.1 browser tabs', async () => {
+    const reportPath = '/public/home/tmhan26/trace/rnaseq_261214/results/ANALYSIS_REPORT.md';
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/remote/stat')) {
+        return Response.json({
+          entry: {
+            name: 'ANALYSIS_REPORT.md',
+            path: reportPath,
+            kind: 'file',
+            size: 128,
+            modifiedAt: Date.now(),
+          },
+        });
+      }
+      if (url.includes('/api/remote/preview')) {
+        return Response.json({
+          path: reportPath,
+          content: '# RNA-seq 集群分析报告\n\n差异表达基因共 1,248 个。',
+          encoding: 'utf8',
+          bytesRead: 64,
+          totalSize: 128,
+          truncated: false,
+        });
+      }
+      return Response.json({ success: true, skills: [], workflows: [], runs: [] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <LocaleProvider>
+        <AIChat
+          isOpen={true}
+          executeCommand={vi.fn()}
+          socket={null}
+          sessionId="ssh-cluster-preview"
+          activeConversationId="conv-file-link"
+          conversationContextId="ctx-file-link"
+          messages={[
+            {
+              role: 'assistant',
+              content: `完整结果请查看 [ANALYSIS_REPORT.md](${reportPath})。`,
+            },
+          ]}
+          onMessagesChange={() => {}}
+          onSkillsChange={() => {}}
+        />
+      </LocaleProvider>,
+    );
+
+    const link = screen.getByRole('link', { name: 'ANALYSIS_REPORT.md' });
+    expect(link).toHaveAttribute('data-link-kind', 'cluster-file');
+    fireEvent.click(link);
+
+    expect(await screen.findByText('RNA-seq 集群分析报告')).toBeInTheDocument();
+    expect(screen.getByText('差异表达基因共 1,248 个。')).toBeInTheDocument();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/api/remote/stat'))).toBe(true);
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/api/remote/preview'))).toBe(true);
   });
 });

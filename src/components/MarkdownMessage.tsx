@@ -9,6 +9,7 @@ import {
   Copy,
   Database,
   FileImage,
+  FileText,
   Flame,
   Info,
   Lightbulb,
@@ -18,7 +19,7 @@ import {
 } from 'lucide-react';
 import type { Element } from 'hast';
 import type { WebPanelRequest } from './WebPanelDrawer';
-import { buildChatFileViewUrls } from './rich-content/ContentFetcher';
+import { buildChatFileViewUrls, isWindowsAbsolutePath } from './rich-content/ContentFetcher';
 import HtmlArtifactCard from './rich-content/HtmlArtifactCard';
 import ImageLightbox from './ImageLightbox';
 import { highlightCode } from './codeHighlight';
@@ -34,13 +35,13 @@ function normalizeAgentMarkup(content: string): string {
 }
 
 /**
- * Windows 图片路径保护：CommonMark 把链接目的地里的 `\` 当转义符（`\.`→`.`、`\_`→`_`），
- * `C:\dir\.hidden\x.png` 这类路径会被吃掉一层导致 404。解析前把图片目的地中的
- * 单反斜杠翻倍，转义处理后恰好还原。（尖括号目的地 <...> 不处理转义，无需保护。）
+ * Windows 路径保护（图片与链接）：CommonMark 把链接目的地里的 `\` 当转义符（`\.`→`.`、`\_`→`_`），
+ * `C:\dir\.hidden\x.png` / `[报告](C:\dir\.hidden\report.md)` 这类路径会被吃掉一层导致 404。
+ * 解析前把单反斜杠翻倍，转义处理后恰好还原。（尖括号目的地 <...> 不处理转义，无需保护。）
  */
 function protectWindowsImagePaths(content: string): string {
   return content.replace(
-    /(!\[[^\]]*\]\(\s*)([a-zA-Z]:\\[^)\s]+)/g,
+    /(!?\[[^\]]*\]\(\s*)([a-zA-Z]:\\[^)\s]+)/g,
     (_m: string, pre: string, p: string) => pre + p.replace(/\\/g, '\\\\'),
   );
 }
@@ -116,6 +117,84 @@ export function normalizeChatImagePath(src: string): string {
     try { filePath = decodeURIComponent(filePath); } catch { /* keep as-is */ }
   }
   return filePath;
+}
+
+function safeDecodeUri(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * 识别对话 Markdown 链接中的集群/本地文件路径，防止浏览器把 `/public/home/...`
+ * 错误拼成 `http://127.0.0.1:3017/public/home/...` 并在外部打开空白网页。
+ * 支持：
+ * - POSIX 绝对路径：`/public/home/.../ANALYSIS_REPORT.md`（排除 `/api/...`）
+ * - 主目录相对路径：`~/trace/results/ANALYSIS_REPORT.md`
+ * - 相对路径：`results/ANALYSIS_REPORT.md`、`./report.html`
+ * - `file://` 路径：`file:///public/home/...`、`file:///C:/...`
+ * - Windows 绝对路径：`C:\work\report.md`
+ * - 误拼接的本机回环链接：`http://127.0.0.1:3017/public/home/...` 或 `/api/files/view?path=...`
+ */
+export function parseChatFileLink(href?: string): string | null {
+  if (!href) return null;
+  const trimmed = href.trim();
+  if (!trimmed || trimmed.startsWith('#')) return null;
+  if (/^(?:mailto|tel|javascript|data|blob):/i.test(trimmed)) return null;
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const host = parsed.hostname.toLowerCase();
+      if (host !== '127.0.0.1' && host !== 'localhost' && host !== '[::1]') {
+        return null;
+      }
+      if (parsed.pathname === '/api/files/view' || parsed.pathname === '/api/local/files/view' || parsed.pathname === '/api/files/download') {
+        const paramPath = parsed.searchParams.get('path')?.trim();
+        return paramPath ? safeDecodeUri(paramPath) : null;
+      }
+      if (parsed.pathname === '/' || parsed.pathname.startsWith('/api/')) {
+        return null;
+      }
+      return safeDecodeUri(parsed.pathname);
+    } catch {
+      return null;
+    }
+  }
+
+  if (/^file:\/\//i.test(trimmed)) {
+    const cleaned = normalizeChatImagePath(trimmed).split(/[?#]/)[0];
+    return cleaned ? safeDecodeUri(cleaned) : null;
+  }
+
+  if (/^[a-zA-Z]:(?:[\\/]|%5[cC])/.test(trimmed)) {
+    const cleaned = safeDecodeUri(trimmed.split(/[?#]/)[0]);
+    return cleaned || null;
+  }
+
+  // 其它带协议头的链接（ftp://, ssh://, vscode:// 等）不当作文件链接处理
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    return null;
+  }
+
+  if (trimmed.startsWith('//')) {
+    return null;
+  }
+
+  const withoutQuery = trimmed.split(/[?#]/)[0];
+  if (!withoutQuery || withoutQuery === '/' || withoutQuery.startsWith('/api/')) {
+    return null;
+  }
+  return safeDecodeUri(withoutQuery);
+}
+
+export function resolveChatFileHref(
+  filePath: string,
+  opts: { sessionId?: string | null; workspace?: string } = {},
+): string {
+  return buildChatFileViewUrls(filePath, opts)[0];
 }
 
 export function resolveChatImageCandidates(
@@ -339,9 +418,17 @@ function ChatBlockquote({ node, children }: { node?: unknown; children?: React.R
   );
 }
 
+export interface ChatFileLinkRequest {
+  path: string;
+  title?: string;
+  sessionId?: string | null;
+  workspace?: string;
+}
+
 interface MarkdownMessageProps {
   content: string;
   onOpenWebPanel?: (request: WebPanelRequest) => void;
+  onOpenFileLink?: (request: ChatFileLinkRequest) => void;
   sessionId?: string | null;
   workspace?: string;
 }
@@ -352,7 +439,7 @@ const MarkdownTable = ({ children }: { children?: React.ReactNode }) => (
   <div className="trace-table-scroll"><table className="trace-data-table">{children}</table></div>
 );
 
-const MarkdownMessage = React.memo(function MarkdownMessage({ content, onOpenWebPanel, sessionId, workspace }: MarkdownMessageProps) {
+const MarkdownMessage = React.memo(function MarkdownMessage({ content, onOpenWebPanel, onOpenFileLink, sessionId, workspace }: MarkdownMessageProps) {
   const [lightbox, setLightbox] = useState<{ src: string; title?: string } | null>(null);
   const normalizedContent = React.useMemo(
     () => protectWindowsImagePaths(normalizeAgentMarkup(content)),
@@ -363,6 +450,35 @@ const MarkdownMessage = React.memo(function MarkdownMessage({ content, onOpenWeb
     blockquote: ChatBlockquote,
     table: MarkdownTable,
     a: ({ children, href, ...props }: React.AnchorHTMLAttributes<HTMLAnchorElement> & { children?: React.ReactNode }) => {
+      const filePath = parseChatFileLink(href);
+      if (filePath) {
+        const isRemoteFile = Boolean(sessionId && sessionId !== 'local-workbench' && !isWindowsAbsolutePath(filePath));
+        const safeHref = resolveChatFileHref(filePath, { sessionId, workspace });
+        return (
+          <a
+            {...props}
+            href={safeHref}
+            data-link-kind={isRemoteFile ? 'cluster-file' : 'local-file'}
+            data-file-path={filePath}
+            className="trace-link trace-link-code"
+            title={isRemoteFile ? `点击在软件内预览集群文件：${filePath}` : `点击在软件内预览本地文件：${filePath}`}
+            onClick={(event) => {
+              if (onOpenFileLink) {
+                event.preventDefault();
+                onOpenFileLink({
+                  path: filePath,
+                  title: typeof children === 'string' ? children : undefined,
+                  sessionId,
+                  workspace,
+                });
+              }
+            }}
+          >
+            <FileText className="trace-link-icon" aria-hidden="true" />
+            {children}
+          </a>
+        );
+      }
       const isWebLink = !!href && /^https?:\/\//i.test(href);
       const linkKind = classifyLinkKind(href);
       const LinkIcon = linkKind === 'database' ? Database : linkKind === 'paper' ? BookOpen : linkKind === 'code' ? Code2 : null;
@@ -407,7 +523,7 @@ const MarkdownMessage = React.memo(function MarkdownMessage({ content, onOpenWeb
         onExpandImage={(resolved, title) => setLightbox({ src: resolved, title })}
       />
     ),
-  }), [onOpenWebPanel, sessionId, workspace]);
+  }), [onOpenWebPanel, onOpenFileLink, sessionId, workspace]);
 
   return (
     <div className="trace-markdown text-sm leading-6 break-words">

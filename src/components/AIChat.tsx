@@ -17,9 +17,20 @@ import DetectedFilesStrip from './DetectedFilesStrip';
 import WebEmbedList from './WebEmbedList';
 import { matchWorkflows as matchWorkflowsApi } from '../features/workflows/api';
 import type { Workflow } from '@/shared/workflow';
-import type { PickPathKind } from '@/shared/fileTransfer';
+import type { FileEntry, PickPathKind } from '@/shared/fileTransfer';
 import { RichContentMessage, extractDshUiSpecs, DshUiSpecCard } from './rich-content';
-import MarkdownMessage from './MarkdownMessage';
+import { isWindowsAbsolutePath } from './rich-content/ContentFetcher';
+import MarkdownMessage, { type ChatFileLinkRequest } from './MarkdownMessage';
+import FilePreview from '../features/file-transfer/FilePreview';
+import { searchRemote, statRemote } from '../features/file-transfer/api';
+import {
+  cleanExtractedPath,
+  extractWorkingDirectoryInfo,
+  parentDirOf,
+  resolveLocalPathCandidates,
+  resolveRemotePathCandidates,
+} from '../lab/workingDirectory';
+import { toDisplayError } from '../utils/displayError';
 import type { WebPanelRequest } from './WebPanelDrawer';
 import { motion, AnimatePresence } from 'motion/react';
 import { Socket } from 'socket.io-client';
@@ -316,10 +327,14 @@ function buildFollowUpSuggestions(content: string, isEnglish: boolean, contextTe
 //  Message Bubble 
 // React.memo：流式期间每个 token 都触发 AIChat 整体重渲染；消息列表不可变追加、msg 引用稳定，
 // memo 后历史气泡跳过渲染体内的 thought 正则、extractOutputFiles 与逐行 split 等重计算
-const MessageBubble = React.memo(function MessageBubble({ msg, index, sessionId: currentSessionId, workspace, workflowRunDir, remoteBasePaths, onOpenWebPanel, expandDetails = false }: { msg: Message; index: number; sessionId?: string | null; workspace?: string; workflowRunDir?: string | null; remoteBasePaths?: string[]; onOpenWebPanel?: (request: WebPanelRequest) => void; expandDetails?: boolean }) {
+const MessageBubble = React.memo(function MessageBubble({ msg, index, sessionId: currentSessionId, workspace, workflowRunDir, remoteBasePaths, onOpenWebPanel, onOpenFileLink, expandDetails = false }: { msg: Message; index: number; sessionId?: string | null; workspace?: string; workflowRunDir?: string | null; remoteBasePaths?: string[]; onOpenWebPanel?: (request: WebPanelRequest) => void; onOpenFileLink?: (request: ChatFileLinkRequest, extraBases?: string[]) => void; expandDetails?: boolean }) {
   const sessionId = msg.resourceSessionId || currentSessionId;
   const { isEnglish } = useI18n();
   const [thoughtExpanded, setThoughtExpanded] = useState(false);
+  const handleBubbleFileLink = useCallback(
+    (request: ChatFileLinkRequest) => onOpenFileLink?.(request, remoteBasePaths),
+    [onOpenFileLink, remoteBasePaths],
+  );
   useEffect(() => setThoughtExpanded(expandDetails), [expandDetails]);
 
   // Parse thought steps
@@ -410,7 +425,7 @@ const MessageBubble = React.memo(function MessageBubble({ msg, index, sessionId:
         )}
 
         {/* Clean content */}
-        {markdownContent && <div data-user-content="true"><MarkdownMessage content={markdownContent} onOpenWebPanel={onOpenWebPanel} sessionId={sessionId} workspace={workspace} /></div>}
+        {markdownContent && <div data-user-content="true"><MarkdownMessage content={markdownContent} onOpenWebPanel={onOpenWebPanel} onOpenFileLink={onOpenFileLink ? handleBubbleFileLink : undefined} sessionId={sessionId} workspace={workspace} /></div>}
 
         {/* validate_dsh_ui 的 UI spec 卡片 */}
         {dshUi.specs.length > 0 && (
@@ -435,8 +450,8 @@ const MessageBubble = React.memo(function MessageBubble({ msg, index, sessionId:
               <WebEmbedList text={dshUi.strippedText} onOpenWebPanel={onOpenWebPanel} />
             )}
 
-        {/* Detected files：图片路径内联出图，其余路径文本 + 下载 */}
-        <DetectedFilesStrip files={outputFiles} role={msg.role} sessionId={sessionId} workspace={workspace} />
+        {/* Detected files：图片路径内联出图，其余路径支持软件内预览 + 下载 */}
+        <DetectedFilesStrip files={outputFiles} role={msg.role} sessionId={sessionId} workspace={workspace} onOpenFileLink={onOpenFileLink ? handleBubbleFileLink : undefined} />
       </div>
     </div>
   );
@@ -2427,6 +2442,149 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
   }, [messages]);
   // 流程上下文：裸相对路径(results/x.png)的解析基准 + 建议选项的状态感知来源
   const workflowRunDir = findLatestWorkflowExecutionContext(messages)?.runDir ?? null;
+
+  // 对话内文件链接点击预览（集群 SFTP + 本地工作区统一走软件内 FilePreview，绝不跳外部 127.0.0.1 空白网页）
+  const [chatFilePreview, setChatFilePreview] = useState<{ file: FileEntry; source: 'remote' | 'local'; sessionId?: string } | null>(null);
+  const [chatFileLinkStatus, setChatFileLinkStatus] = useState<{ kind: 'loading' | 'error'; text: string } | null>(null);
+  const chatFileLinkReqRef = useRef(0);
+
+  const handleOpenChatFileLink = useCallback(async (request: ChatFileLinkRequest, extraBases?: string[]) => {
+    const reqId = ++chatFileLinkReqRef.current;
+    const rawPath = cleanExtractedPath(request.path);
+    if (!rawPath) return;
+
+    const targetSessionId = request.sessionId || sessionId || null;
+    const isClusterTarget = Boolean(targetSessionId && targetSessionId !== 'local-workbench');
+    const localWorkspaces = loadAgentWorkspaces();
+    const effectiveWorkspaces = request.workspace
+      ? [request.workspace, ...localWorkspaces.filter(w => w.toLowerCase() !== request.workspace!.toLowerCase())]
+      : localWorkspaces;
+    const dirInfo = extractWorkingDirectoryInfo(messagesRef.current, {
+      isRemote: isClusterTarget && !isWindowsAbsolutePath(rawPath),
+      localWorkspaces: effectiveWorkspaces,
+    });
+    const mergedBases = [
+      ...(workflowRunDir ? [workflowRunDir] : []),
+      ...(extraBases || []),
+      ...dirInfo.candidateDirs,
+    ];
+
+    setChatFileLinkStatus({
+      kind: 'loading',
+      text: isClusterTarget && !isWindowsAbsolutePath(rawPath)
+        ? `正在从集群打开 ${rawPath.split(/[\\/]/).pop() || rawPath}…`
+        : `正在打开 ${rawPath.split(/[\\/]/).pop() || rawPath}…`,
+    });
+
+    const tryStatLocal = async (inputPath: string): Promise<FileEntry | null> => {
+      const localCandidates = resolveLocalPathCandidates(inputPath, mergedBases);
+      for (const candidate of localCandidates) {
+        if (window.traceDesktop?.localFiles?.stat) {
+          try {
+            const entry = await window.traceDesktop.localFiles.stat(candidate);
+            if (entry) return entry;
+          } catch { /* try next candidate */ }
+        }
+        try {
+          const parent = parentDirOf(candidate);
+          const wsList = parent
+            ? [parent, ...effectiveWorkspaces.filter(w => w.toLowerCase() !== parent.toLowerCase())]
+            : effectiveWorkspaces;
+          const params = new URLSearchParams({ path: candidate });
+          if (wsList[0]) params.set('workspace', wsList[0]);
+          if (wsList.length > 1) params.set('workspaces', JSON.stringify(wsList));
+          const res = await fetch(`/api/local/files/info?${params.toString()}`);
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data.entry) return data.entry as FileEntry;
+        } catch { /* try next candidate */ }
+      }
+      return null;
+    };
+
+    try {
+      if (isClusterTarget && targetSessionId && !isWindowsAbsolutePath(rawPath)) {
+        const remoteCandidates = resolveRemotePathCandidates(rawPath, mergedBases);
+        let entry: FileEntry | null = null;
+        let lastErr: unknown = null;
+        for (const candidate of remoteCandidates) {
+          try {
+            entry = (await statRemote(targetSessionId, candidate)).entry;
+            break;
+          } catch (err) {
+            lastErr = err;
+          }
+        }
+        // 兜底：若为裸文件名或子目录省略路径，在当前集群工作目录下快速检索一次
+        if (!entry && dirInfo.primaryDir && dirInfo.primaryDir.startsWith('/')) {
+          const baseName = rawPath.split(/[\\/]/).pop() || '';
+          if (baseName && /^[A-Za-z0-9._ -]{1,128}$/.test(baseName)) {
+            try {
+              const found = await searchRemote(targetSessionId, dirInfo.primaryDir, baseName);
+              entry = found.entries.find(e => e.kind === 'file' && e.name === baseName) ?? found.entries[0] ?? null;
+            } catch { /* ignore fallback search errors */ }
+          }
+        }
+        // 若集群侧不存在且属于本地点相对路径（例如 .dsh-vision-toolkit/...），尝试本地兜底
+        if (!entry && rawPath.startsWith('.')) {
+          const localEntry = await tryStatLocal(rawPath);
+          if (localEntry) {
+            if (reqId !== chatFileLinkReqRef.current) return;
+            setChatFileLinkStatus(null);
+            setChatFilePreview({ file: localEntry, source: 'local' });
+            return;
+          }
+        }
+        if (reqId !== chatFileLinkReqRef.current) return;
+        if (!entry) {
+          throw lastErr || new Error(`未在集群找到文件：${rawPath}`);
+        }
+        setChatFileLinkStatus(null);
+        if (entry.kind === 'directory') {
+          if (onOpenRemoteFolder) {
+            onOpenRemoteFolder(entry.path, targetSessionId);
+          } else {
+            setChatFileLinkStatus({ kind: 'error', text: `该链接指向集群目录：${entry.path}` });
+          }
+          return;
+        }
+        setChatFilePreview({ file: entry, source: 'remote', sessionId: targetSessionId });
+        return;
+      }
+
+      // 本地路径或未连接集群时的本地工作台
+      const localEntry = await tryStatLocal(rawPath);
+      if (reqId !== chatFileLinkReqRef.current) return;
+      if (localEntry) {
+        setChatFileLinkStatus(null);
+        if (localEntry.kind === 'directory') {
+          if (onOpenRemoteFolder) {
+            onOpenRemoteFolder(localEntry.path, 'local');
+          } else {
+            setChatFileLinkStatus({ kind: 'error', text: `该链接指向本地目录：${localEntry.path}` });
+          }
+          return;
+        }
+        setChatFilePreview({ file: localEntry, source: 'local' });
+        return;
+      }
+      if (rawPath.startsWith('/') && !isWindowsAbsolutePath(rawPath)) {
+        setChatFileLinkStatus({
+          kind: 'error',
+          text: `未在本地找到 ${rawPath}；该路径位于集群上，请先连接或切换到对应集群后点击预览。`,
+        });
+        return;
+      }
+      setChatFileLinkStatus({ kind: 'error', text: `未找到本地文件：${rawPath}` });
+    } catch (err) {
+      if (reqId !== chatFileLinkReqRef.current) return;
+      setChatFileLinkStatus({ kind: 'error', text: toDisplayError(err, `无法预览文件：${rawPath}`) });
+    }
+  }, [sessionId, workflowRunDir, onOpenRemoteFolder]);
+
+  const handleOpenStreamingFileLink = useCallback(
+    (request: ChatFileLinkRequest) => { void handleOpenChatFileLink(request); },
+    [handleOpenChatFileLink],
+  );
   const lastConversationalMessage = [...messages].reverse().find(message => message.role !== 'system' && message.content.trim());
   const suggestionContextText = messages.slice(-8).map(m => m.content).join('\n');
   const interactiveQuestionIndex = useMemo(() => {
@@ -2848,7 +3006,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
                   const showCard = runCardIndices.get(workflowRunIdentity(runContext)) === absoluteIndex;
                   return (
                     <div key={absoluteIndex} className="mx-1 mb-3 max-w-[95%]">
-                      {stripped && <MessageBubble msg={stripped} index={absoluteIndex} sessionId={sessionId} workspace={agentWorkspace || undefined} workflowRunDir={workflowRunDir} remoteBasePaths={reportContexts.get(absoluteIndex)} onOpenWebPanel={handleOpenWebPanel} expandDetails={expandExecutionDetails} />}
+                      {stripped && <MessageBubble msg={stripped} index={absoluteIndex} sessionId={sessionId} workspace={agentWorkspace || undefined} workflowRunDir={workflowRunDir} remoteBasePaths={reportContexts.get(absoluteIndex)} onOpenWebPanel={handleOpenWebPanel} onOpenFileLink={handleOpenChatFileLink} expandDetails={expandExecutionDetails} />}
                       {showCard && <WorkflowRunCard
                         context={runContext}
                         sessionId={clusterSessionId}
@@ -2870,7 +3028,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
                   const stripped = getStrippedMessage(message, stripWorkflowConfigureDirectives);
                   return (
                     <div key={absoluteIndex} className="mx-1 mb-3 max-w-[95%] space-y-1.5">
-                      {stripped && <MessageBubble msg={stripped} index={absoluteIndex} sessionId={sessionId} workspace={agentWorkspace || undefined} workflowRunDir={workflowRunDir} remoteBasePaths={reportContexts.get(absoluteIndex)} onOpenWebPanel={handleOpenWebPanel} expandDetails={expandExecutionDetails} />}
+                      {stripped && <MessageBubble msg={stripped} index={absoluteIndex} sessionId={sessionId} workspace={agentWorkspace || undefined} workflowRunDir={workflowRunDir} remoteBasePaths={reportContexts.get(absoluteIndex)} onOpenWebPanel={handleOpenWebPanel} onOpenFileLink={handleOpenChatFileLink} expandDetails={expandExecutionDetails} />}
                       <WorkflowConfigCard
                         workflowId={directive.workflowId}
                         sessionId={clusterSessionId}
@@ -2883,7 +3041,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
                   );
                 }
               }
-              return <div key={absoluteIndex}><MessageBubble msg={message} index={absoluteIndex} sessionId={sessionId} workspace={agentWorkspace || undefined} workflowRunDir={workflowRunDir} remoteBasePaths={reportContexts.get(absoluteIndex)} onOpenWebPanel={handleOpenWebPanel} expandDetails={expandExecutionDetails} />{actions}</div>;
+              return <div key={absoluteIndex}><MessageBubble msg={message} index={absoluteIndex} sessionId={sessionId} workspace={agentWorkspace || undefined} workflowRunDir={workflowRunDir} remoteBasePaths={reportContexts.get(absoluteIndex)} onOpenWebPanel={handleOpenWebPanel} onOpenFileLink={handleOpenChatFileLink} expandDetails={expandExecutionDetails} />{actions}</div>;
             })}
 
             <div className="space-y-1 [overflow-anchor:none]">
@@ -2939,7 +3097,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
                     </div>
                   )}
                   {streamingContent && (
-                    <div data-user-content="true"><MarkdownMessage content={streamingContent} onOpenWebPanel={handleOpenWebPanel} sessionId={sessionId} workspace={agentWorkspace || undefined} /></div>
+                    <div data-user-content="true"><MarkdownMessage content={streamingContent} onOpenWebPanel={handleOpenWebPanel} onOpenFileLink={handleOpenStreamingFileLink} sessionId={sessionId} workspace={agentWorkspace || undefined} /></div>
                   )}
                   <div className="flex items-center gap-2 mt-2 text-scholar-400">
                     <Loader2 className="w-3 h-3 animate-spin" />
@@ -3376,6 +3534,41 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
             )}
           </div>
         </div>
+      )}
+
+      {/* 对话文件链接打开状态 / 错误提示条 */}
+      {chatFileLinkStatus && (
+        <div
+          role={chatFileLinkStatus.kind === 'error' ? 'alert' : 'status'}
+          className={`fixed bottom-5 right-5 z-[65] flex max-w-md items-center gap-2 rounded-lg border px-3 py-2 text-xs shadow-xl ${
+            chatFileLinkStatus.kind === 'error'
+              ? 'border-amber-500/40 bg-scholar-900/95 text-amber-200'
+              : 'border-accent/40 bg-scholar-900/95 text-scholar-100'
+          }`}
+        >
+          {chatFileLinkStatus.kind === 'loading'
+            ? <Loader2 className="w-3.5 h-3.5 animate-spin text-accent shrink-0" />
+            : <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+          <span className="flex-1 break-all">{chatFileLinkStatus.text}</span>
+          <button
+            type="button"
+            onClick={() => setChatFileLinkStatus(null)}
+            className="text-scholar-400 hover:text-scholar-100 p-0.5 shrink-0"
+            aria-label="关闭提示"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* 对话文件链接软件内直接预览（支持集群 SFTP 与本地文件，支持 Markdown / 代码 / 表格 / PDF / 图片 / HTML） */}
+      {chatFilePreview && (
+        <FilePreview
+          file={chatFilePreview.file}
+          source={chatFilePreview.source}
+          sessionId={chatFilePreview.sessionId}
+          onClose={() => setChatFilePreview(null)}
+        />
       )}
 
       {/* 流程可视化运行面板（抽屉）：从流程页签打开，运行后保持监控 */}

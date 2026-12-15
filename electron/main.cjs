@@ -471,10 +471,20 @@ function createWindow(url, desktopToken) {
     },
   });
 
-  // AI 答复中的链接 target="_blank"：一律交给系统浏览器，不在窗内打开新窗口。
-  // 侧边网页栏以外的外链都走这个兜底。
+  // AI 答复中的外链 target="_blank"：交给系统浏览器，不在窗内打开新窗口。
+  // 但绝不把本机应用回环地址（http://127.0.0.1:<port>/public/home/... 这类误解析路径）
+  // 抛给外部浏览器，避免弹出空白 TRACE Lab 网页；仅放行明确的 /api/ 视图/下载端点。
+  const trustedOrigin = new URL(url).origin;
   win.webContents.setWindowOpenHandler(({ url: targetUrl }) => {
     if (/^https?:\/\//i.test(targetUrl)) {
+      try {
+        const parsed = new URL(targetUrl);
+        if (parsed.origin === trustedOrigin && !parsed.pathname.startsWith('/api/')) {
+          return { action: 'deny' };
+        }
+      } catch {
+        return { action: 'deny' };
+      }
       shell.openExternal(targetUrl).catch(() => {});
     }
     return { action: 'deny' };
@@ -538,7 +548,6 @@ function createWindow(url, desktopToken) {
     appendLog(currentLogFile, `${key}\n`);
   });
   // The token stays in the main process and is only attached to this exact loopback origin.
-  const trustedOrigin = new URL(url).origin;
   win.webContents.session.webRequest.onBeforeSendHeaders({ urls: [`${trustedOrigin}/*`] }, (details, callback) => {
     let requestOrigin = '';
     try { requestOrigin = new URL(details.url).origin; } catch { /* Never inject into malformed URLs. */ }

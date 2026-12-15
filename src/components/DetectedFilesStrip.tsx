@@ -3,8 +3,9 @@
 // csv/pdf/html 等保持路径 + 下载。assistant 消息的图片条目由 RichContentMessage
 // 的 ImageCard 覆盖，这里跳过，避免同一张图出现两次。
 import { useMemo, useState } from 'react';
-import { Download, FileSearch } from 'lucide-react';
+import { Download, Eye, FileSearch } from 'lucide-react';
 import { buildChatFileViewUrls, buildFileViewUrl, isWindowsAbsolutePath } from './rich-content/ContentFetcher';
+import type { ChatFileLinkRequest } from './MarkdownMessage';
 import ImageLightbox from './ImageLightbox';
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|svg|bmp|webp)$/i;
@@ -68,9 +69,11 @@ interface DetectedFilesStripProps {
   sessionId?: string | null;
   /** 本地模式下的工作区（/api/local/files/* 的解析根之一） */
   workspace?: string;
+  /** 点击文件路径在软件内直接预览 */
+  onOpenFileLink?: (request: ChatFileLinkRequest) => void;
 }
 
-export default function DetectedFilesStrip({ files, role, sessionId, workspace }: DetectedFilesStripProps) {
+export default function DetectedFilesStrip({ files, role, sessionId, workspace, onOpenFileLink }: DetectedFilesStripProps) {
   // assistant 的图片条目交给 RichContentMessage 的 ImageCard，避免同图两次
   const entries = files.filter(f => !(role === 'assistant' && IMAGE_EXT_RE.test(f)));
   if (entries.length === 0) return null;
@@ -86,8 +89,28 @@ export default function DetectedFilesStrip({ files, role, sessionId, workspace }
           <div className="flex items-center gap-1">
             {IMAGE_EXT_RE.test(f) ? (
               <code className="text-scholar-500 break-all">{f}</code>
+            ) : onOpenFileLink ? (
+              <button
+                type="button"
+                onClick={() => onOpenFileLink({ path: f, title: fileName(f), sessionId, workspace })}
+                className="text-left text-scholar-200 bg-scholar-900 hover:bg-scholar-800 hover:text-accent px-1.5 py-0.5 rounded break-all transition-colors cursor-pointer"
+                title="点击在软件内预览文件"
+              >
+                <code>{f}</code>
+              </button>
             ) : (
               <code className="text-scholar-300 bg-scholar-900 px-1 py-0.5 rounded break-all">{f}</code>
+            )}
+            {onOpenFileLink && !IMAGE_EXT_RE.test(f) && (
+              <button
+                type="button"
+                onClick={() => onOpenFileLink({ path: f, title: fileName(f), sessionId, workspace })}
+                className="text-accent hover:text-accent-light p-0.5"
+                aria-label="预览文件"
+                title="预览文件"
+              >
+                <Eye className="w-3 h-3" />
+              </button>
             )}
             <button
               type="button"

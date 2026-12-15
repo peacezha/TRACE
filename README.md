@@ -1,3 +1,7 @@
+# TRACE Lab 2.4.5
+
+2.4.5 修复对话中点击集群/本地文件链接错误跳转到 `http://127.0.0.1:3017/...` 外部空白网页的问题：`MarkdownMessage` 自动识别 POSIX 集群绝对路径（如 `/public/home/.../ANALYSIS_REPORT.md`）、`~/...`、`file://...`、相对结果路径、Windows 路径及已误拼接的 `127.0.0.1` 回环文件路径，将其链接改写为安全的集群/本地视图端点并在点击时直接在软件内呼出 `FilePreview` 弹窗（支持 Markdown 报告、代码、CSV/TSV 表格、PDF、图片、HTML 报告及在线保存回写，指向目录时自动跳转到文件存储定位）；同时为气泡底部 `DetectedFilesStrip` 增加一键软件内预览入口，并在 Electron `setWindowOpenHandler` 层拦截本机回环非 API 路径防止再弹出外部空白页。
+
 # TRACE Lab 2.4.4
 
 2.4.4 全面排查并根治软件运行时的系统卡顿、高 CPU 占用、磁盘 I/O 风暴与界面掉帧问题：将 Windows 下无条件禁用硬件加速（此前强迫 Chromium 走 CPU 软件光栅化 `d3d11-warp-webgl`）升级为默认启用 GPU 硬件加速 + 崩溃自动回退机制（60 秒内 GPU 进程连续异常才落盘 `gpu-disabled.flag` 回退，支持 `TRACE_DISABLE_GPU=1` / `TRACE_ENABLE_GPU=1` 手动覆写），并卸载关闭状态下的 `ComputeBackendDrawer` 全屏常驻 `backdrop-blur` 遮罩；将 Electron 主进程日志写入由每块同步 `fs.appendFileSync` 改为异步缓冲流 + 运行期 5 MB 轮转 + 渲染器连续重复报错折叠；修复 DSH sidecar `materializeAsset` 误判 `app.asar.unpacked` 为未解包归档导致每次启停同步复制 2,100+ 文件的磁盘风暴，关闭 `skill-filesystem` 100ms 后台轮询与 chokidar 监控，新增 20 分钟无活动自动休眠释放 ~150 MB 常驻内存，并在插件卸载时自动关闭受控浏览器与限流子进程缓冲；消除技能库每 5 秒同步遍历 2,055 个只读文件与 `SkillGraphBuilder` 重复 `gray-matter` 解析；消除 `listMonitoredJobs` 每次清空缓存同步读盘、`collectJobsSummary` 新增 10 秒单飞缓存、传输队列批量写盘防抖合批、对话保存去重回传及本地大文件异步流式读取；前端重构全局 `i18n` `MutationObserver`（子树 `FILTER_REJECT` 剪枝 + 中文快速路径 + 跳过 SVG/代码/用户内容）、消除 `LabPanels` `O(M²)` 工作目录正则扫描与重复 `localStorage` 解析、`LabProvider` 持久化剥离冗余 `thoughtSteps` 并放宽防抖至 1.5s、`MarkdownMessage` 稳定化插件与组件引用、`AIChat` 流式滚动 rAF 合批、`useAllClusterJobs` 静默比对免整树重渲染、`Terminal` 关闭透明混合并暂停隐藏光标与 rAF 批量写入。
@@ -36,7 +40,7 @@
 
 ## 使用
 
-运行 `release-lab-2.4.4/TRACE-Lab-Setup-2.4.4-x64.exe` 安装。也可运行 `release-lab-2.4.4/win-unpacked/TRACE Lab.exe`。
+运行 `release-lab-2.4.5/TRACE-Lab-Setup-2.4.5-x64.exe` 安装。也可运行 `release-lab-2.4.5/win-unpacked/TRACE Lab.exe`。
 TRACE Lab 同系列版本使用独立的 Lab 数据目录。从原 TRACE 首次进入 Lab 时需要单独配置 AI 服务和集群账号。
 
 ## 2.3.2 的工具桥
