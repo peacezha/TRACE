@@ -1190,7 +1190,14 @@ export function RunItem({ run, expanded, onToggle, onShowLog, onShowReport, onSh
   const t = useWorkflowText();
   const [reviewQc, setReviewQc] = useState(false);
   // A changed verdict/revision must be reviewed again, not acknowledged by a stale dialog.
-  useEffect(() => setReviewQc(false), [run.revision]);
+  // Skip resetting on initial mount so a fast click before passive effect flush is never clobbered.
+  const prevRevisionRef = useRef(run.revision);
+  useEffect(() => {
+    if (prevRevisionRef.current !== run.revision) {
+      prevRevisionRef.current = run.revision;
+      setReviewQc(false);
+    }
+  }, [run.revision]);
   const qcBlocked = unresolvedQcFailures(run).length > 0;
   const autoReview = needsAutomaticOutputReview(run);
   const st = run.stale
