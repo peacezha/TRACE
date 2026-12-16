@@ -184,7 +184,7 @@ describe('DSH desktop bridge transport', () => {
     expect(fetch).toHaveBeenCalledTimes(6);
   });
 
-  it.each(['dsh_session_not_bound', 'clarification_read_only', 'no_cluster_session'])(
+  it.each(['dsh_session_not_bound', 'dsh_session_cancelled', 'clarification_read_only', 'no_cluster_session'])(
     'distinguishes %s from unrelated connection and authentication errors', async error => {
       vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error }, { status: 409 })));
       const { tools, exec } = bridgeTools();
@@ -192,4 +192,67 @@ describe('DSH desktop bridge transport', () => {
       expect(await tools.cluster_fs.execute({ action: 'list', path: '.' }, exec)).toMatchObject({ ok: false, error });
     },
   );
+
+  it('subscribes to /api/bridge/control/events when ctx.agents is available and cancels main + child agents on cancel SSE', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'trace_lab-cancel-plugin-'));
+    temporary.push(dir);
+    const bridgeStateFile = path.join(dir, 'bridge.json');
+    fs.writeFileSync(bridgeStateFile, JSON.stringify({ token: 'ctrl-tok', baseUrl: 'http://127.0.0.1:4123' }));
+
+    const mainAgent = { id: 'sess-main', cancel: vi.fn(), session: { header: {} } };
+    const childAgent = { id: 'sess-child', cancel: vi.fn(), session: { header: { parentSession: 'sess-main' } } };
+    const unrelatedAgent = { id: 'sess-other', cancel: vi.fn(), session: { header: {} } };
+    const agents = {
+      get: (id: string) => (id === 'sess-main' ? mainAgent : undefined),
+      list: () => [mainAgent, childAgent, unrelatedAgent],
+    };
+
+    let pushSse!: (chunk: string) => void;
+    let closeSse!: () => void;
+    let streamAborted = false;
+    const encoder = new TextEncoder();
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      expect(url).toBe('http://127.0.0.1:4123/api/bridge/control/events');
+      expect(init?.headers).toMatchObject({ 'X-TRACE-Bridge': 'ctrl-tok', Accept: 'text/event-stream' });
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          pushSse = (text: string) => controller.enqueue(encoder.encode(text));
+          closeSse = () => controller.close();
+          init?.signal?.addEventListener('abort', () => {
+            streamAborted = true;
+            try { controller.close(); } catch { /* ignore */ }
+          });
+        },
+      });
+      return new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let disposeEffect: (() => void) | undefined;
+    const effect = (fn: () => void | (() => void)) => {
+      const cleanup = fn();
+      if (typeof cleanup === 'function') disposeEffect = cleanup;
+    };
+    apply({
+      tools: { register: () => {} },
+      systemPrompt: { section: () => {} },
+      get: () => undefined,
+      on: () => {},
+      effect,
+      inject: (_deps: string[], cb: (agentCtx: any) => void) => cb({ agents, effect }),
+    }, { bridgeStateFile });
+
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    pushSse(': connected\n\ndata: {"type":"cancel","sessionId":"sess-main","cause":"timeout"}\n\n');
+
+    await vi.waitFor(() => {
+      expect(mainAgent.cancel).toHaveBeenCalledWith({ kind: 'hook', reason: 'trace-turn-timeout' });
+      expect(childAgent.cancel).toHaveBeenCalledWith({ kind: 'parent' });
+    });
+    expect(unrelatedAgent.cancel).not.toHaveBeenCalled();
+
+    disposeEffect?.();
+    expect(streamAborted).toBe(true);
+    try { closeSse?.(); } catch { /* already closed by abort */ }
+  });
 });

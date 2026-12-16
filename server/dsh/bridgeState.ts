@@ -32,6 +32,73 @@ export interface DshBridgeBinding {
 const MAX_DSH_BINDINGS = 256;
 const dshBindings = new Map<string, DshBridgeBinding>();
 
+export type DshCancelCause = 'user' | 'timeout';
+
+export interface DshCancelEvent {
+  sessionId: string;
+  cause: DshCancelCause;
+  requestedAt: number;
+}
+
+const CANCELLED_SESSION_TTL_MS = 5 * 60_000;
+const cancelSubscribers = new Set<(event: DshCancelEvent) => void>();
+const cancelledSessions = new Map<string, number>();
+
+export function subscribeDshCancelEvents(cb: (event: DshCancelEvent) => void): () => void {
+  cancelSubscribers.add(cb);
+  return () => {
+    cancelSubscribers.delete(cb);
+  };
+}
+
+export function getDshCancelSubscriberCount(): number {
+  return cancelSubscribers.size;
+}
+
+/**
+ * 标记该 DSH 会话已取消，并经由控制通道实时广播给驻留在 DSH 进程内的插件，
+ * 使其调用 ctx.agents.get(sessionId).cancel(...) 立即终止在途回合。
+ * 返回是否已有活跃控制流收到该取消通知。
+ */
+export function requestDshSessionCancel(
+  dshSessionId: string | undefined,
+  cause: DshCancelCause = 'user',
+): boolean {
+  const key = String(dshSessionId || '').trim();
+  if (!key) return false;
+  const now = Date.now();
+  cancelledSessions.set(key, now);
+  while (cancelledSessions.size > MAX_DSH_BINDINGS) {
+    const oldest = cancelledSessions.keys().next().value;
+    if (!oldest) break;
+    cancelledSessions.delete(oldest);
+  }
+  const event: DshCancelEvent = { sessionId: key, cause, requestedAt: now };
+  for (const cb of [...cancelSubscribers]) {
+    try {
+      cb(event);
+    } catch { /* ignore subscriber errors */ }
+  }
+  return cancelSubscribers.size > 0;
+}
+
+export function clearDshSessionCancelled(dshSessionId: string | undefined): void {
+  const key = String(dshSessionId || '').trim();
+  if (key) cancelledSessions.delete(key);
+}
+
+export function isDshSessionCancelled(dshSessionId: string | undefined): boolean {
+  const key = String(dshSessionId || '').trim();
+  if (!key) return false;
+  const at = cancelledSessions.get(key);
+  if (at === undefined) return false;
+  if (Date.now() - at > CANCELLED_SESSION_TTL_MS) {
+    cancelledSessions.delete(key);
+    return false;
+  }
+  return true;
+}
+
 export function bridgeStateFile(): string {
   return dataPath('dsh-bridge.json');
 }
@@ -66,6 +133,7 @@ export function bindDshSession(binding: Omit<DshBridgeBinding, 'updatedAt'>): Ds
   const dshSessionId = String(binding.dshSessionId || '').trim();
   const sshSessionId = String(binding.sshSessionId || '').trim();
   if (!dshSessionId || !sshSessionId) throw new Error('dsh/ssh session binding is required');
+  clearDshSessionCancelled(dshSessionId);
   const value: DshBridgeBinding = {
     ...binding,
     dshSessionId,

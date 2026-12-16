@@ -1,4 +1,8 @@
-import { AgentTurnClock } from '@/shared/agentTurnClock';
+import {
+  AGENT_ACTIVE_EXECUTION_LIMIT_MS,
+  AGENT_WALL_SAFETY_LIMIT_MS,
+  AgentTurnClock,
+} from '@/shared/agentTurnClock';
 
 export type SseReaderCloseReason = 'completed' | 'stale-run' | 'timeout' | 'error';
 
@@ -38,7 +42,10 @@ export async function* readAgentEvents(
   let buffer = '';
   while (isCurrent()) {
     const elapsed = clock.snapshot();
-    if ((!elapsed.waitingHuman && elapsed.activeMs > 930_000) || elapsed.wallMs > 46 * 60_000) {
+    if (
+      (!elapsed.waitingHuman && elapsed.activeMs > AGENT_ACTIVE_EXECUTION_LIMIT_MS + 60_000)
+      || elapsed.wallMs > AGENT_WALL_SAFETY_LIMIT_MS + 60_000
+    ) {
       throw new InterruptedAgentStream('stream deadline exceeded');
     }
     let timer: ReturnType<typeof setTimeout> | undefined;

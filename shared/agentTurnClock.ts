@@ -1,3 +1,8 @@
+/** 单轮有效执行默认上限（不含等待用户回答/审批）：60 分钟，避免活跃的多步骤生信分析被过早腰斩。 */
+export const AGENT_ACTIVE_EXECUTION_LIMIT_MS = 60 * 60_000;
+/** 单轮总墙钟安全上限（含人工等待）：120 分钟。 */
+export const AGENT_WALL_SAFETY_LIMIT_MS = 120 * 60_000;
+
 /** Count active execution separately from verified, in-stream human waits. */
 export class AgentTurnClock {
   private readonly started: number;

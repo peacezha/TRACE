@@ -1246,4 +1246,71 @@ describe('AIChat 切换对话后台保活与切回自动续流/同步', () => {
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/api/remote/stat'))).toBe(true);
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/api/remote/preview'))).toBe(true);
   });
+
+  it('offers a one-click "停止旧任务" button when DSH reports a busy session and cancels it via /api/ai/dsh/cancel', async () => {
+    const cancelCalls: any[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/ai/stream') {
+        const payload = 'data: ' + JSON.stringify({
+          type: 'error',
+          code: 'dsh_session_busy',
+          dshSessionId: 'trace_lab-busy-99',
+          error: '本对话的 DSH 任务仍在执行，本次指令未重复提交。请先查看现有任务状态，或点击「停止旧任务」后再发新指令。',
+        }) + '\n\n';
+        return new Response(payload, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      if (url === '/api/ai/dsh/cancel') {
+        cancelCalls.push(JSON.parse(String(init?.body || '{}')));
+        return Response.json({ success: true, cancelled: true, dshSessionId: 'trace_lab-busy-99', status: 'idle', otherTurnsActive: false });
+      }
+      return Response.json({ success: true, skills: [], workflows: [], runs: [] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let latestMessages: any[] = [];
+    function BusyHarness() {
+      const [msgs, setMsgs] = useState<any[]>([]);
+      latestMessages = msgs;
+      return (
+        <LocaleProvider>
+          <AIChat
+            isOpen={true}
+            executeCommand={vi.fn()}
+            socket={null}
+            sessionId="ssh-busy-test"
+            activeConversationId="conv-busy-test"
+            conversationContextId="ctx-busy-test"
+            messages={msgs}
+            onMessagesChange={setMsgs}
+            onSkillsChange={() => {}}
+          />
+        </LocaleProvider>
+      );
+    }
+
+    render(<BusyHarness />);
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: '继续分析' } });
+    fireEvent.submit(input.closest('form')!);
+
+    const stopOldBtn = await screen.findByRole('button', { name: '停止旧任务' });
+    fireEvent.click(stopOldBtn);
+
+    await waitFor(() => {
+      expect(cancelCalls).toHaveLength(1);
+      expect(cancelCalls[0]).toMatchObject({
+        dshSessionId: 'trace_lab-busy-99',
+        conversationId: 'conv-busy-test',
+        conversationContextId: 'ctx-busy-test',
+        sessionId: 'ssh-busy-test',
+        forceRestart: false,
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: '停止旧任务' })).toBeNull();
+      expect(latestMessages.some(m => String(m.content || '').includes('已停止旧的 DSH 后台任务'))).toBe(true);
+    });
+  });
 });

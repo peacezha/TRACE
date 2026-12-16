@@ -12,7 +12,13 @@ import { invokeWebApi } from '../webapis/invoke';
 import { SftpFileService } from '../files/sftpFileService';
 import { assertRemotePathWithinRoot } from '../files/pathSafety';
 import { extractSubmittedJobIds, isSubmissionCommand } from './jobAgentBindings';
-import { getDshInteractionHandler, type DshBridgeBinding, type DshInteractionHandler } from './bridgeState';
+import {
+  getDshInteractionHandler,
+  isDshSessionCancelled,
+  subscribeDshCancelEvents,
+  type DshBridgeBinding,
+  type DshInteractionHandler,
+} from './bridgeState';
 import { isLocalBridgeRequest } from './bridgeAccess';
 import { resolveWorkspaceFilePath } from './workspace';
 import {
@@ -201,6 +207,10 @@ export function registerBridgeRoutes(app: Express, deps: BridgeRouteDeps): void 
 
   const requireBinding = (req: Request, res: Response): DshBridgeBinding | undefined => {
     const dshSessionId = req.get(DSH_SESSION_HEADER)?.trim();
+    if (isDshSessionCancelled(dshSessionId)) {
+      res.status(409).json({ error: 'dsh_session_cancelled' });
+      return undefined;
+    }
     const binding = deps.getDshSessionBinding(dshSessionId);
     if (!binding) {
       res.status(409).json({ error: 'dsh_session_not_bound' });
@@ -610,6 +620,36 @@ export function registerBridgeRoutes(app: Express, deps: BridgeRouteDeps): void 
    * 客户端应答器；插件内 HTTP 应答器把请求 POST 到这里，由当前持有该 dsh 会话的
    * runner（registerDshInteractionHandler）给出用户裁决。长时间挂起属正常
    * （等待用户操作），插件侧自带超时与 signal 取消。 */
+
+  /* ---------------- 实时控制通道（TRACE → DSH 插件会话取消） ----------------
+   * 官方 sdk stdio JSON-RPC 协议未提供 session/cancel。驻留在 DSH 进程内的插件
+   * 通过本 SSE 端点接收实时取消事件并调用 ctx.agents.get(sessionId).cancel(...)，
+   * 避免超时或用户点击停止后在后台遗留幽灵回合。 */
+  app.get('/api/bridge/control/events', auth, (req: Request, res: Response) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+    res.write(': connected\n\n');
+
+    const unsubscribe = subscribeDshCancelEvents(event => {
+      if (res.writableEnded || res.destroyed) return;
+      res.write(`data: ${JSON.stringify({ type: 'cancel', sessionId: event.sessionId, cause: event.cause })}\n\n`);
+    });
+    const heartbeat = setInterval(() => {
+      if (res.writableEnded || res.destroyed) return;
+      res.write(': keepalive\n\n');
+    }, 25_000);
+    heartbeat.unref?.();
+
+    const cleanup = () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+    };
+    req.once('close', cleanup);
+    res.once('close', cleanup);
+  });
 
   app.post('/api/bridge/interaction/approval', auth, async (req: Request, res: Response) => {
     const body = bodyOf(req);

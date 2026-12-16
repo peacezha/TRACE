@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { JobSubmissionGuard } from '../ai/jobSubmissionGuard';
+import { clearDshSessionCancelled, requestDshSessionCancel } from './bridgeState';
 import {
   registerBridgeRoutes,
   setJobPollIntervalMs,
@@ -525,5 +526,51 @@ describe('bridgeRoutes submission outcome guard', () => {
     const retry = await post(base, '/api/bridge/exec', { command }, TOKEN);
     expect(retry.body.ok).toBe(true);
     expect(exec).toHaveBeenCalledTimes(2);
+  });
+
+  it('streams cancel events on /api/bridge/control/events and blocks subsequent exec with 409 dsh_session_cancelled', async () => {
+    const exec = vi.fn(async () => 'ok\n');
+    const base = await startApp(makeDeps({ getSession: () => makeSession({ exec }) }));
+    try {
+      const forbidden = await fetch(`${base}/api/bridge/control/events`);
+      expect(forbidden.status).toBe(403);
+
+      const ctrlAbort = new AbortController();
+      const sseRes = await fetch(`${base}/api/bridge/control/events`, {
+        headers: { 'X-TRACE-Bridge': TOKEN },
+        signal: ctrlAbort.signal,
+      });
+      expect(sseRes.status).toBe(200);
+      const reader = sseRes.body!.getReader();
+      const decoder = new TextDecoder();
+
+      // 读取初始 : connected，随后触发取消事件
+      const firstChunk = await reader.read();
+      expect(decoder.decode(firstChunk.value)).toContain(': connected');
+
+      const delivered = requestDshSessionCancel(DSH_SESSION, 'timeout');
+      expect(delivered).toBe(true);
+
+      const secondChunk = await reader.read();
+      expect(decoder.decode(secondChunk.value)).toContain(`"sessionId":"${DSH_SESSION}"`);
+      expect(decoder.decode(secondChunk.value)).toContain('"cause":"timeout"');
+
+      // 会话被标记取消后，桥接 exec 立即以 409 dsh_session_cancelled 拦截，不再发往集群
+      const blocked = await post(base, '/api/bridge/exec', { command: 'ls' }, TOKEN);
+      expect(blocked.status).toBe(409);
+      expect(blocked.body).toEqual({ error: 'dsh_session_cancelled' });
+      expect(exec).not.toHaveBeenCalled();
+
+      // 清理取消状态后（新回合重新绑定），exec 恢复正常
+      clearDshSessionCancelled(DSH_SESSION);
+      const resumed = await post(base, '/api/bridge/exec', { command: 'ls' }, TOKEN);
+      expect(resumed.status).toBe(200);
+      expect(resumed.body.ok).toBe(true);
+
+      ctrlAbort.abort();
+      await reader.cancel().catch(() => {});
+    } finally {
+      clearDshSessionCancelled(DSH_SESSION);
+    }
   });
 });

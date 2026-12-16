@@ -39,9 +39,15 @@ function emitSubagentFinished(note: any) {
   for (const cb of [...harness.subagentFinishedSubs]) cb(note);
 }
 
+const sidecarMocks = {
+  stopSidecar: vi.fn(),
+};
+
 vi.mock('./dshSidecar', () => ({
   ensureSidecar: vi.fn(async () => ({ ok: true, baseUrl: 'sdk+stdio://local' })),
   getSidecarClient: vi.fn(() => fakeClient),
+  getActiveSidecarLeaseCount: vi.fn(() => harness.activeLeases),
+  stopSidecar: vi.fn(() => sidecarMocks.stopSidecar()),
   acquireSidecarLease: vi.fn(() => {
     harness.activeLeases++;
     let released = false;
@@ -99,9 +105,15 @@ const fakeClient = {
   }),
 };
 
-import { buildDshPriorTurnsBlock, isDshNativeSlashCommand, runDshAgent } from './dshAgentRunner';
+import { buildDshPriorTurnsBlock, cancelDshConversationSession, isDshNativeSlashCommand, runDshAgent } from './dshAgentRunner';
 import { ensureSidecar } from './dshSidecar';
-import { getDshSessionBinding, getDshInteractionHandler } from './bridgeState';
+import {
+  clearDshSessionCancelled,
+  getDshSessionBinding,
+  getDshInteractionHandler,
+  isDshSessionCancelled,
+  subscribeDshCancelEvents,
+} from './bridgeState';
 import { initJobAgentBindings } from './jobAgentBindings';
 
 const tempDirs: string[] = [];
@@ -280,7 +292,13 @@ describe('runDshAgent (sdk channel)', () => {
     const run = pendingRun();
     await run.promise;
     expect(harness.calls).not.toContain('prompt');
-    expect(run.sent).toContainEqual(expect.objectContaining({ type: 'error', outcome: 'unverified', error: expect.stringContaining('未重复提交') }));
+    expect(run.sent).toContainEqual(expect.objectContaining({
+      type: 'error',
+      code: 'dsh_session_busy',
+      dshSessionId: expect.any(String),
+      outcome: 'unverified',
+      error: expect.stringContaining('未重复提交'),
+    }));
   });
 
   it('answers a user question through the interaction handler and never resubmits', async () => {
@@ -685,5 +703,57 @@ describe('runDshAgent (sdk channel)', () => {
     expect(getDshSessionBinding('child-sub-999')).toBeUndefined();
     emit(parentSid, { type: 'turn/end', data: { reason: { kind: 'aborted' } } });
     await run.promise;
+  });
+
+  it('broadcasts real cancel events to DSH plugin on timeout/user abort for main and child sessions', async () => {
+    const cancelEvents: Array<{ sessionId: string; cause: string }> = [];
+    const unsub = subscribeDshCancelEvents(ev => cancelEvents.push({ sessionId: ev.sessionId, cause: ev.cause }));
+    try {
+      const run = pendingRun({ conversationKey: 'abort-cancel-broadcast' });
+      await waitForPrompt();
+      const parentSid = fakeClient.prompt.mock.calls[0][0].sessionId;
+      emitSubagentStarted({ parentSessionId: parentSid, childSessionId: 'child-abort-1' });
+
+      run.abort.abort('timeout');
+      await run.promise;
+
+      expect(cancelEvents).toContainEqual({ sessionId: parentSid, cause: 'timeout' });
+      expect(cancelEvents).toContainEqual({ sessionId: 'child-abort-1', cause: 'timeout' });
+      expect(isDshSessionCancelled(parentSid)).toBe(true);
+      clearDshSessionCancelled(parentSid);
+      clearDshSessionCancelled('child-abort-1');
+    } finally {
+      unsub();
+    }
+  });
+
+  it('cancelDshConversationSession verifies idle, falls back to safe sidecar stop only when no other turn is active or forceRestart=true', async () => {
+    const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'trace_lab-dsh-cancel-'));
+    tempDirs.push(dataRoot);
+    fs.writeFileSync(path.join(dataRoot, 'dsh-sessions.json'), JSON.stringify({ 'conv-stuck': 'sid-stuck-1' }));
+
+    // 1. 收到取消后会话迅速转为 idle：不重启 sidecar
+    harness.probe = 'idle';
+    const r1 = await cancelDshConversationSession({ dataRoot, conversationKey: 'conv-stuck' });
+    expect(r1).toEqual({ cancelled: true, dshSessionId: 'sid-stuck-1', status: 'idle', otherTurnsActive: false });
+    expect(sidecarMocks.stopSidecar).not.toHaveBeenCalled();
+
+    // 2. 会话仍卡在 running 且有其他活跃对话：默认不误杀 sidecar，返回 cancelling
+    harness.probe = 'running';
+    harness.activeLeases = 1;
+    const r2 = await cancelDshConversationSession({ dataRoot, dshSessionId: 'sid-stuck-1' });
+    expect(r2).toEqual({ cancelled: true, dshSessionId: 'sid-stuck-1', status: 'cancelling', otherTurnsActive: true });
+    expect(sidecarMocks.stopSidecar).not.toHaveBeenCalled();
+
+    // 3. 显式 forceRestart=true 或无其他活跃对话：安全停止 sidecar 解除阻塞
+    const r3 = await cancelDshConversationSession({ dataRoot, dshSessionId: 'sid-stuck-1', forceRestart: true });
+    expect(r3).toEqual({ cancelled: true, dshSessionId: 'sid-stuck-1', status: 'restarted', otherTurnsActive: true });
+    expect(sidecarMocks.stopSidecar).toHaveBeenCalledTimes(1);
+
+    harness.activeLeases = 0;
+    const r4 = await cancelDshConversationSession({ dataRoot, dshSessionId: 'sid-stuck-1' });
+    expect(r4).toEqual({ cancelled: true, dshSessionId: 'sid-stuck-1', status: 'restarted', otherTurnsActive: false });
+    expect(sidecarMocks.stopSidecar).toHaveBeenCalledTimes(2);
+    clearDshSessionCancelled('sid-stuck-1');
   });
 });

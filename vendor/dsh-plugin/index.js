@@ -282,6 +282,8 @@ const FORBIDDEN = 'TRACE 拒绝了本机桥接请求（HTTP 403）。请核对�
 
 function bridgeConflict(error) {
   switch (error) {
+    case 'dsh_session_cancelled':
+      return { ok: false, error, output: '当前 DSH 会话已停止或超时取消，不再执行后续集群操作。' }
     case 'dsh_session_not_bound':
       return { ok: false, error, output: '当前 DSH 会话未绑定集群连接，操作未执行。' }
     case 'clarification_read_only':
@@ -1264,6 +1266,116 @@ export function apply(ctx, config = {}) {
     if (!answer || !Array.isArray(answer.answers)) return next()
     return answer
   })
+
+  /* ------------- 会话级实时取消通道（TRACE 桥 → DSH ctx.agents） -------------
+   * 官方 sdk stdio JSON-RPC 协议未暴露 session/cancel；本插件驻留在 DSH 进程内，
+   * 通过受桥 token 保护的 SSE 长连接（GET /api/bridge/control/events）实时接收
+   * TRACE 发出的取消信号，直接调用 agent.cancel(...) 中止在途回合及子智能体，
+   * 彻底消除超时或点击停止后的后台幽灵任务与对话死锁。 */
+  if (typeof ctx.inject === 'function' && typeof ctx.effect === 'function') {
+    ctx.inject(['agents'], (agentCtx) => {
+      let disposed = false
+      let activeController = null
+      let reconnectTimer = null
+      const cancelSession = (targetSessionId, causeKind) => {
+        const sid = String(targetSessionId || '').trim()
+        if (!sid || !agentCtx?.agents) return false
+        const cancelCause = causeKind === 'timeout'
+          ? { kind: 'hook', reason: 'trace-turn-timeout' }
+          : { kind: 'user' }
+        let cancelled = false
+        try {
+          const mainAgent = typeof agentCtx.agents.get === 'function' ? agentCtx.agents.get(sid) : undefined
+          if (mainAgent && typeof mainAgent.cancel === 'function') {
+            mainAgent.cancel(cancelCause)
+            cancelled = true
+          }
+          if (typeof agentCtx.agents.list === 'function') {
+            for (const agent of agentCtx.agents.list()) {
+              const parentId = agent?.session?.header?.parentSession
+              if (parentId === sid && agent !== mainAgent && typeof agent.cancel === 'function') {
+                agent.cancel({ kind: 'parent' })
+                cancelled = true
+              }
+            }
+          }
+        } catch { /* ignore individual cancel errors */ }
+        return cancelled
+      }
+      const scheduleReconnect = (delayMs) => {
+        if (disposed) return
+        if (reconnectTimer) clearTimeout(reconnectTimer)
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null
+          void connectControlStream()
+        }, delayMs)
+        reconnectTimer.unref?.()
+      }
+      const connectControlStream = async () => {
+        if (disposed) return
+        const bridge = await readBridgeState(bridgeStateFile)
+        if (disposed) return
+        if (!bridge.ok) {
+          scheduleReconnect(2000)
+          return
+        }
+        const controller = new AbortController()
+        activeController = controller
+        const url = new URL('/api/bridge/control/events', bridge.state.baseUrl).toString()
+        try {
+          const res = await fetch(url, {
+            method: 'GET',
+            redirect: 'error',
+            headers: {
+              'X-TRACE-Bridge': bridge.state.token,
+              Accept: 'text/event-stream',
+            },
+            signal: controller.signal,
+          })
+          if (!res.ok || !res.body) {
+            scheduleReconnect(res.status === 403 ? 5000 : 2000)
+            return
+          }
+          const decoder = new TextDecoder()
+          let buf = ''
+          for await (const chunk of res.body) {
+            if (disposed) break
+            buf += decoder.decode(chunk, { stream: true })
+            let idx
+            while ((idx = buf.indexOf('\n')) >= 0) {
+              const line = buf.slice(0, idx).trim()
+              buf = buf.slice(idx + 1)
+              if (!line.startsWith('data:')) continue
+              try {
+                const payload = JSON.parse(line.slice(5).trim())
+                if (payload && payload.type === 'cancel' && typeof payload.sessionId === 'string') {
+                  cancelSession(payload.sessionId, payload.cause)
+                }
+              } catch { /* ignore malformed SSE payload */ }
+            }
+          }
+        } catch {
+          // 连接断开或中止：未 dispose 时自动退避重连
+        } finally {
+          if (activeController === controller) activeController = null
+        }
+        if (!disposed) scheduleReconnect(1500)
+      }
+      const startEffect = typeof agentCtx.effect === 'function' ? agentCtx.effect.bind(agentCtx) : ctx.effect.bind(ctx)
+      startEffect(() => {
+        void connectControlStream()
+        return () => {
+          disposed = true
+          if (reconnectTimer) {
+            clearTimeout(reconnectTimer)
+            reconnectTimer = null
+          }
+          try { activeController?.abort() } catch { /* ignore */ }
+          activeController = null
+        }
+      })
+    })
+  }
 
   /* ------------- 安全闸门：HPClaw 命令风险分级 → dsh pre-execute ------------- */
   if (commandPolicy !== 'off' && guardedTools.length > 0) {

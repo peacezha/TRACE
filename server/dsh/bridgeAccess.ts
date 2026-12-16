@@ -11,7 +11,7 @@ const bridgePosts = new Set([
   '/api/bridge/interaction/approval', '/api/bridge/interaction/questions',
 ]);
 const bridgeReads = new Set([
-  '/api/bridge/status', '/api/workflows', '/api/jobs/scheduler', '/api/jobs/events',
+  '/api/bridge/status', '/api/bridge/control/events', '/api/workflows', '/api/jobs/scheduler', '/api/jobs/events',
   '/api/skills', '/api/skills/search', '/api/skills/content', '/api/notify/config',
   '/api/webapis', '/api/webapis/tools',
 ]);

@@ -83,7 +83,11 @@ import { executeUntilStopped, openEventStream, replayTurn, turnCallbacks, turnIn
 import { nextPlanHints, resolveTurnPlan } from './server/ai/agentPlanState';
 import { restoreConversationWindow } from './server/ai/contextHelpers';
 import { classifyWorkflowTurn } from './server/ai/workflowTurnIntent';
-import { AgentTurnClock } from './shared/agentTurnClock';
+import {
+  AGENT_ACTIVE_EXECUTION_LIMIT_MS,
+  AGENT_WALL_SAFETY_LIMIT_MS,
+  AgentTurnClock,
+} from './shared/agentTurnClock';
 import { createRequestWatchdog } from './server/ai/requestWatchdog';
 import {
   buildSmartContext,
@@ -143,7 +147,7 @@ import { QQBot, type QQBotConfig } from './server/bots/qqBot';
 import { getTransferCredentials, setTransferCredentials, totpNow } from './server/transfers/transferCredentials';
 import { decryptSecret, encryptSecret } from './server/secretBox';
 import { selectAgentEngine } from './server/dsh/engineRouter';
-import { isDshNativeSlashCommand, runDshAgent } from './server/dsh/dshAgentRunner';
+import { cancelDshConversationSession, isDshNativeSlashCommand, runDshAgent } from './server/dsh/dshAgentRunner';
 import { runLangGraphAgent } from './server/ai/langgraphRunner';
 import { startKimiDeviceAuthorization, pollKimiToken, saveKimiOAuth, clearKimiOAuth, getValidKimiAccessToken } from './server/ai/kimiOAuth';
 import { registerBridgeRoutes } from './server/dsh/bridgeRoutes';
@@ -2758,26 +2762,31 @@ app.post('/api/ai/stream', async (req, res) => {
 
   // 防止模型供应商或工具等待永不收尾。看门狗必须独立关闭 SSE，
   // 不能把收尾寄托在供应商是否正确响应 AbortSignal。
-  // 收敛为单一 agent 模式后统一 15 分钟硬上限；Agent（尤其正式流程）允许
-  // 在同一 SSE 请求中跨步骤续跑。供应商静默仍由更短的首包/空闲看门狗处理。
-  const requestHardLimitMs = 15 * 60_000;
-  const maxRequestWallMs = 45 * 60_000;
+  // 多步骤生信分析/绘图可能合法持续 >15 分钟，因此将有效执行上限放宽至 60 分钟
+  // （总墙钟安全上限 120 分钟），避免活跃任务被误杀；超时后同步向 DSH 取消通道派发中止信号。
+  const requestHardLimitMs = AGENT_ACTIVE_EXECUTION_LIMIT_MS;
+  const maxRequestWallMs = AGENT_WALL_SAFETY_LIMIT_MS;
+  const activeLimitMin = Math.round(requestHardLimitMs / 60_000);
+  const wallLimitMin = Math.round(maxRequestWallMs / 60_000);
   const onRequestTimeout = () => {
     const diagnostics = turnClock.snapshot();
     const stages: Record<string, string> = { preparing: '准备上下文/引擎', requesting: '等待模型响应', waiting_tool: '等待工具返回', waiting_model: '等待模型接续', generating: '模型生成', waiting_user: '等待用户回答', waiting_approval: '等待用户审批', resuming: '恢复原任务', reconnecting: '恢复引擎连接' };
     const detail = requestLocale === 'en-US'
       ? `Stage: ${diagnostics.stage}; last tool: ${diagnostics.lastTool || 'none'}; stage duration: ${Math.round(diagnostics.stageMs / 1000)}s; no event for ${Math.round(diagnostics.lastEventAgeMs / 1000)}s.`
       : `最后阶段：${stages[diagnostics.stage] || diagnostics.stage}；最后工具：${diagnostics.lastTool || '无'}；该阶段持续 ${Math.round(diagnostics.stageMs / 1000)} 秒，最近 ${Math.round(diagnostics.lastEventAgeMs / 1000)} 秒无新事件。`;
-    const limit = diagnostics.wallMs >= maxRequestWallMs ? '45-minute total safety limit' : '15-minute active-execution limit (human waits excluded)';
+    const hitWall = diagnostics.wallMs >= maxRequestWallMs;
+    const limit = hitWall
+      ? `${wallLimitMin}-minute total safety limit`
+      : `${activeLimitMin}-minute active-execution limit (human waits excluded)`;
     console.error('[AI:%s] execution watchdog: %s', aiRequestId, JSON.stringify(diagnostics));
     send({
       type: 'error',
       error: requestLocale === 'en-US' ? `This Agent turn reached the ${limit} and is paused. ${detail} SSH stays connected; submitted jobs remain monitored. Outputs are unverified.`
-        : `AI 本轮已达${diagnostics.wallMs >= maxRequestWallMs ? '45 分钟总安全时限' : '15 分钟有效执行上限（不含等待回答/审批）'}，已暂停。${detail} 集群 SSH 未因此断开，已提交作业仍由后台监控；产物尚未核验。`,
+        : `AI 本轮已达${hitWall ? `${wallLimitMin} 分钟总安全时限` : `${activeLimitMin} 分钟有效执行上限（不含等待回答/审批）`}，已暂停。${detail} 集群 SSH 未因此断开，已提交作业仍由后台监控；产物尚未核验。`,
       timeoutDiagnostics: diagnostics,
       requestId: aiRequestId,
     });
-    requestAbort.abort();
+    requestAbort.abort('timeout');
   };
   requestWatchdog = createRequestWatchdog({ clock: turnClock, signal: requestAbort.signal,
     getTerminalEvent: () => terminalEvent, onTimeout: onRequestTimeout,
@@ -3458,6 +3467,54 @@ app.post('/api/ai/abort', (req, res) => {
   }
   abortActiveRun(run);
   res.json({ success: true });
+});
+
+app.post('/api/ai/dsh/cancel', async (req, res) => {
+  const requestedDshSessionId = typeof req.body?.dshSessionId === 'string' ? req.body.dshSessionId.trim() : '';
+  const conversationId = typeof req.body?.conversationId === 'string' ? req.body.conversationId.trim() : '';
+  const conversationContextId = typeof req.body?.conversationContextId === 'string' ? req.body.conversationContextId.trim() : '';
+  const sshSessionId = resolveRequestSessionId({
+    cookie: (req.session as any)?.sshSessionId,
+    header: req.get('X-SSH-Session-Id') || (typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : undefined),
+    auth: undefined,
+  }, hasSession) || (typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : '');
+  const forceRestart = req.body?.forceRestart === true;
+
+  // 若该对话在 TRACE 侧仍有在途运行，先优雅中止它以释放租约并同步发取消信号
+  const existingRun = (conversationId || conversationContextId)
+    ? findLatestRunByConversation(conversationId || undefined, conversationContextId || undefined)
+    : undefined;
+  if (existingRun && !existingRun.terminal && !existingRun.ending) {
+    abortActiveRun(existingRun);
+  }
+
+  const targetSession = sshSessionId ? sessions.get(sshSessionId) : undefined;
+  const connectionKey = targetSession
+    ? `${targetSession.info.username}@${targetSession.info.host}:${targetSession.info.port}`
+    : undefined;
+  const conversationKey = (conversationId || conversationContextId)
+    ? buildDshConversationKey({
+        sshSessionId: sshSessionId || undefined,
+        connectionKey,
+        conversationContextId: conversationContextId || undefined,
+        conversationId: conversationId || undefined,
+        requestId: 'cancel',
+      })
+    : '';
+  try {
+    const result = await cancelDshConversationSession({
+      dataRoot: dataPath(''),
+      dshSessionId: requestedDshSessionId || existingRun?.dshSessionId || undefined,
+      conversationKey: conversationKey || undefined,
+      sshSessionId: sshSessionId || undefined,
+      workspace: typeof req.body?.workspace === 'string' ? req.body.workspace : undefined,
+      cause: 'user',
+      forceRestart,
+    });
+    res.json({ success: true, ...result });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || '无法停止 DSH 旧任务' });
+  }
 });
 
 // attach：重放脱连期间缓冲的事件，然后继续实时推送；终态后关闭

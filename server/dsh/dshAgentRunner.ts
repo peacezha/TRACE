@@ -15,12 +15,21 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { bindDshSession, unbindDshSession, setDshSessionReadOnly, registerDshInteractionHandler, type DshConfirmationPolicy, type DshInteractionHandler } from './bridgeState';
+import {
+  bindDshSession,
+  unbindDshSession,
+  setDshSessionReadOnly,
+  registerDshInteractionHandler,
+  requestDshSessionCancel,
+  type DshCancelCause,
+  type DshConfirmationPolicy,
+  type DshInteractionHandler,
+} from './bridgeState';
 import { isClarificationRequest, normalizeQuestionAnswer, clarificationInstruction } from '../../shared/questionIntent';
 import { questionOptionDetails } from '../../shared/userQuestionMessage';
 import { getQuestionLoopGuard } from '../ai/questionLoopGuard';
 import { classifyCommandRisk } from '../ai/commandSafety';
-import { acquireSidecarLease, ensureSidecar, getSidecarClient } from './dshSidecar';
+import { acquireSidecarLease, ensureSidecar, getActiveSidecarLeaseCount, getSidecarClient, stopSidecar } from './dshSidecar';
 import type { DshEncodedImageBlock, DshReasoningEffort, DshSdkClient } from './dshSdkClient';
 import { createTranslateState, createTranslator } from './dshTranslate';
 import { dshDeepSeekEnvironment, normalizeDeepSeekBaseUrl, redactDshSensitiveText } from './dshConfigSafety';
@@ -815,8 +824,18 @@ function runEventLoop(
       }
       if (finished) return;
       if (running) {
-        sendError(zh ? '本对话的 DSH 任务仍在执行，本次指令未重复提交。请先查看现有任务状态，或明确停止旧任务后再发新指令。'
-          : 'A DSH task in this conversation is still running. This instruction was not resubmitted. Check the existing task, or explicitly stop it before sending a new instruction.');
+        opts.send({
+          type: 'error',
+          code: 'dsh_session_busy',
+          dshSessionId: sessionId,
+          error: zh
+            ? '本对话的 DSH 任务仍在执行，本次指令未重复提交。请先查看现有任务状态，或点击「停止旧任务」后再发新指令。'
+            : 'A DSH task in this conversation is still running. This instruction was not resubmitted. Check the existing task, or click "Stop old task" before sending a new instruction.',
+          outcome: 'unverified',
+          lastTool,
+          jobIds: [...submittedJobIds],
+          requestId: opts.requestId,
+        });
         finish('completed');
         return;
       }
@@ -869,9 +888,18 @@ function runEventLoop(
     };
 
     const onAbort = (): void => {
-      // sdk 协议没有会话级取消：本地收尾。引擎侧回合会跑到当前工具调用结束，
-      // 集群命令全程受桥策略闸门约束，不会失控。
-      console.warn('[dsh] 请求已中止：sdk 协议无会话级取消，引擎侧回合将在当前工具调用结束后收尾');
+      const reasonText = String((opts.requestAbort as AbortSignal & { reason?: unknown }).reason || '');
+      const cause: DshCancelCause = /timeout/i.test(reasonText) ? 'timeout' : 'user';
+      const delivered = requestDshSessionCancel(sessionId, cause);
+      for (const childId of childSessionCleanups.keys()) {
+        requestDshSessionCancel(childId, cause);
+      }
+      console.warn(
+        '[dsh] 请求已中止（cause=%s）：已向 DSH 取消通道派发中止信号 session=%s delivered=%s',
+        cause,
+        sessionId,
+        delivered,
+      );
       finish('completed');
     };
 
@@ -883,4 +911,74 @@ function runEventLoop(
 
     void start();
   });
+}
+
+export interface CancelDshSessionResult {
+  cancelled: boolean;
+  dshSessionId?: string;
+  status: 'idle' | 'restarted' | 'cancelling';
+  otherTurnsActive: boolean;
+}
+
+/**
+ * 显式停止指定对话的 DSH 后台回合：
+ * 1. 先经由 TRACE 控制流通知 DSH 插件调用 agent.cancel(...) 立即终止在途回合；
+ * 2. 短暂轮询 probeSession 确认会话已转回 idle；
+ * 3. 若仍卡在 running 且没有其他对话占用 sidecar（或用户显式 forceRestart），安全回收 DSH sidecar
+ *    （不影响 SSH 连接，也不终止已提交的集群作业）。
+ */
+export async function cancelDshConversationSession(opts: {
+  dataRoot: string;
+  dshSessionId?: string;
+  conversationKey?: string;
+  sshSessionId?: string;
+  workspace?: string;
+  cause?: DshCancelCause;
+  forceRestart?: boolean;
+}): Promise<CancelDshSessionResult> {
+  const mapFile = path.join(opts.dataRoot, 'dsh-sessions.json');
+  const sessionMap = readSessionMap(mapFile);
+  const targetSessionId = resolveMappedSessionId(sessionMap, {
+    dshSessionId: opts.dshSessionId,
+    conversationKey: opts.conversationKey || '',
+    sshSessionId: opts.sshSessionId,
+    workspace: opts.workspace,
+  });
+
+  if (targetSessionId) {
+    requestDshSessionCancel(targetSessionId, opts.cause ?? 'user');
+  }
+
+  const client = getSidecarClient();
+  if (!client || !client.isAlive) {
+    return { cancelled: true, dshSessionId: targetSessionId, status: 'idle', otherTurnsActive: false };
+  }
+
+  if (targetSessionId) {
+    // 最多等待 ~3.5s 观察 agent.cancel() 是否已经让会话回到 idle
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        const probe = await client.probeSession(targetSessionId, 800);
+        if (probe !== 'running') {
+          return { cancelled: true, dshSessionId: targetSessionId, status: 'idle', otherTurnsActive: false };
+        }
+      } catch {
+        return { cancelled: true, dshSessionId: targetSessionId, status: 'idle', otherTurnsActive: false };
+      }
+      if (attempt < 3) {
+        await new Promise(resolve => setTimeout(resolve, 150));
+      }
+    }
+  }
+
+  const otherTurnsActive = (typeof getActiveSidecarLeaseCount === 'function' ? getActiveSidecarLeaseCount() : 0) > 0;
+  if (!otherTurnsActive || opts.forceRestart === true) {
+    if (typeof stopSidecar === 'function') {
+      console.warn('[dsh] 会话 %s 取消后仍为 running，安全停止 DSH sidecar 以解除阻塞（不影响集群作业）', targetSessionId || '(unknown)');
+      stopSidecar();
+    }
+    return { cancelled: true, dshSessionId: targetSessionId, status: 'restarted', otherTurnsActive };
+  }
+
+  return { cancelled: true, dshSessionId: targetSessionId, status: 'cancelling', otherTurnsActive: true };
 }

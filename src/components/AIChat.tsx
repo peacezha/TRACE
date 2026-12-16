@@ -1199,6 +1199,9 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
   const aiRequestIdRef = useRef(''); // 服务端在 SSE 事件里下发的 requestId，用于后台运行管理
   const turnIdRef = useRef(''); // Used before the first SSE event and reused by retries.
   const [reconnectRequestId, setReconnectRequestId] = useState('');
+  const [busyDshSessionId, setBusyDshSessionId] = useState('');
+  const [busyDshNeedsForceRestart, setBusyDshNeedsForceRestart] = useState(false);
+  const [isStoppingOldDsh, setIsStoppingOldDsh] = useState(false);
   const sendingSteerRef = useRef<number | null>(null);
   const lastUserTextRef = useRef(''); // 最近一次提交的用户输入，断流重试用
   const agentPlanRef = useRef<any>(null); // ask_user/断线后的跨轮结构化计划
@@ -1361,6 +1364,8 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
       lastUserTextRef.current = '';
       setErrorMessage('');
       setReconnectRequestId('');
+      setBusyDshSessionId('');
+      setBusyDshNeedsForceRestart(false);
       const oldReader = agentReaderRef.current;
       agentReaderRef.current = null;
       if (oldReader) void closeSseReader(oldReader, 'stale-run');
@@ -1949,6 +1954,16 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
             appendEventMessage({ role: 'system', content: `[❌ Error] ${event.error}` });
             setErrorMessage(String(event.error || 'AI 请求出错'));
             if (event.code === 'already_running' && event.requestId) setReconnectRequestId(event.requestId);
+            if (
+              event.code === 'dsh_session_busy'
+              || /本对话的 DSH 任务仍在执行|A DSH task in this conversation is still running/i.test(String(event.error || ''))
+            ) {
+              const sid = typeof event.dshSessionId === 'string' && event.dshSessionId.trim()
+                ? event.dshSessionId.trim()
+                : (dshSessionId || '__current__');
+              setBusyDshSessionId(sid);
+              setBusyDshNeedsForceRestart(false);
+            }
             setAiStatus('AI 本轮已结束');
             break;
         }
@@ -1981,6 +1996,8 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
     const userText = latestUserMessage(requestMessages)?.content || '';
     setErrorMessage('');
     setReconnectRequestId('');
+    setBusyDshSessionId('');
+    setBusyDshNeedsForceRestart(false);
     setSteerNotice('');
     setIsAiLoading(true);
     setIsStreaming(true);
@@ -2376,6 +2393,59 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
     setAiStatus('AI 已停止');
   };
 
+  // 流程卡片与 DSH 取消用的真实集群会话：本地工作台（App 传入 'local-workbench'）视为未连接集群
+  const clusterSessionId = sessionId && sessionId !== 'local-workbench' ? sessionId : null;
+
+  const handleStopOldDshTask = async (forceRestart = false) => {
+    if (isStoppingOldDsh) return;
+    setIsStoppingOldDsh(true);
+    try {
+      const targetSid = busyDshSessionId && busyDshSessionId !== '__current__'
+        ? busyDshSessionId
+        : (dshSessionId || undefined);
+      const res = await fetch('/api/ai/dsh/cancel', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(clusterSessionId ? { 'X-SSH-Session-Id': clusterSessionId } : {}),
+        },
+        body: JSON.stringify({
+          ...(targetSid ? { dshSessionId: targetSid } : {}),
+          ...(activeConversationId ? { conversationId: activeConversationId } : {}),
+          ...(conversationContextId ? { conversationContextId } : {}),
+          ...(clusterSessionId ? { sessionId: clusterSessionId } : {}),
+          forceRestart,
+        }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.error || `HTTP ${res.status}`);
+      }
+      if (data.status === 'cancelling') {
+        setBusyDshNeedsForceRestart(true);
+        setErrorMessage(isEnglish
+          ? 'Cancel signal sent, but the old DSH turn has not exited yet while another chat is using DSH. Wait a moment or click "Force restart DSH" (cluster jobs are unaffected).'
+          : '已发送取消信号，但旧任务暂未退出（且另有对话在使用 DSH）。可稍等片刻，或点击「强制重启 DSH 引擎」（不影响已提交的集群作业）。');
+        return;
+      }
+      setBusyDshSessionId('');
+      setBusyDshNeedsForceRestart(false);
+      setErrorMessage('');
+      setAiStatus(isEnglish ? 'Old DSH task stopped' : '旧 DSH 任务已停止');
+      addMessage({
+        role: 'system',
+        content: isEnglish
+          ? '[🛑 Stopped the previous DSH background turn (submitted cluster jobs are unaffected). You can send a new instruction now.]'
+          : '[🛑 已停止旧的 DSH 后台任务（已提交的集群作业未受影响），现在可以继续发新指令。]',
+      });
+    } catch (err) {
+      setErrorMessage(toDisplayError(err, isEnglish ? 'Failed to stop the old DSH task.' : '停止旧 DSH 任务失败，请重试。'));
+    } finally {
+      setIsStoppingOldDsh(false);
+    }
+  };
+
   const handleInputChange = (val: string) => {
     setInputValue(val);
     autoResizeChatInput();
@@ -2384,8 +2454,6 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
   // 回答送达中（userQuestions.busy）不再禁用输入框：送达有 10s 超时兜底，
   // 期间用户应能继续输入；busy 仍驱动问答卡/对话框的 loading 展示。
   const isChatInputDisabled = shouldDisableChatInput(isAiLoading, loadingConversationId) || (pendingAsk?.fields?.length ?? 0) > 1;
-  // 流程卡片用的真实集群会话：本地工作台（App 传入 'local-workbench'）视为未连接集群
-  const clusterSessionId = sessionId && sessionId !== 'local-workbench' ? sessionId : null;
   // 稳定引用：MessageBubble/memo 子树共享，避免每次渲染击穿 memo
   const handleOpenWebPanel = useCallback((request: WebPanelRequest) => {
     onOpenWebPanel?.(request);
@@ -2902,7 +2970,21 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
             <div className="mx-3 mt-2 p-2 bg-[rgb(var(--danger-rgb)/0.08)] border border-[rgb(var(--danger-rgb)/0.3)] rounded-lg flex items-start gap-2 text-[var(--color-danger)] text-xs shrink-0">
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
               <div className="flex-1">{errorMessage}</div>
-              {reconnectRequestId && !isAiLoading ? (
+              {busyDshSessionId && !isAiLoading ? (
+                <button
+                  type="button"
+                  disabled={isStoppingOldDsh}
+                  onClick={() => void handleStopOldDshTask(busyDshNeedsForceRestart)}
+                  className="text-xs px-2 py-0.5 rounded bg-[rgb(var(--danger-rgb)/0.14)] hover:bg-[rgb(var(--danger-rgb)/0.22)] text-[var(--color-danger)] shrink-0 font-medium disabled:opacity-50"
+                  title={isEnglish ? 'Stop the stuck DSH turn without affecting submitted cluster jobs' : '停止阻塞的旧 DSH 后台回合（不会终止集群作业）'}
+                >
+                  {isStoppingOldDsh
+                    ? (isEnglish ? 'Stopping…' : '正在停止…')
+                    : busyDshNeedsForceRestart
+                      ? (isEnglish ? 'Force restart DSH' : '强制重启 DSH 引擎')
+                      : (isEnglish ? 'Stop old task' : '停止旧任务')}
+                </button>
+              ) : reconnectRequestId && !isAiLoading ? (
                 <button type="button" onClick={() => void runAgentTurn(messagesRef.current, reconnectRequestId)}
                   className="text-xs text-accent hover:underline shrink-0 font-medium">
                   {isEnglish ? 'Reconnect' : '重新连接'}
@@ -2919,7 +3001,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
                   继续
                 </button>
               )}
-              <button onClick={() => setErrorMessage('')} className="text-red-500 hover:text-red-700 shrink-0" aria-label="关闭"><X className="w-3.5 h-3.5" /></button>
+              <button onClick={() => { setErrorMessage(''); setBusyDshSessionId(''); setBusyDshNeedsForceRestart(false); }} className="text-red-500 hover:text-red-700 shrink-0" aria-label="关闭"><X className="w-3.5 h-3.5" /></button>
             </div>
           )}
           {/* Messages */}

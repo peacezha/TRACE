@@ -1,3 +1,10 @@
+# TRACE Lab 2.4.6
+
+2.4.6 彻底修复长分析回合在 15 分钟被误杀且触发 DSH“假暂停”死锁（提示“本对话的 DSH 任务仍在执行，本次指令未重复提交”，却无法停止旧任务）的严重问题：
+- **真正的 DSH 会话级实时取消**：新增受 `X-TRACE-Bridge` 令牌保护的实时控制流 `GET /api/bridge/control/events`，在内置 DSH 插件（`vendor/dsh-plugin`）中接入 `ctx.agents`，当用户点击「停止」或触发看门狗超时时，实时调用 `agent.cancel(...)` 立即中止主会话及其子智能体，同时在桥接层拦截已取消会话的后续集群操作（`409 dsh_session_cancelled`），彻底消除“界面已暂停、后台仍空跑”的幽灵回合。
+- **放宽活跃多步骤任务执行上限**：将单轮有效执行上限由 15 分钟提升至 60 分钟（总墙钟安全上限由 45 分钟提升至 120 分钟），前后端 SSE 时限统一同步自 `shared/agentTurnClock.ts`，避免正常推进命令的生信分析/绘图流程在 15 分钟被强行腰斩。
+- **前端一键「停止旧任务」解卡**：新增 `POST /api/ai/dsh/cancel` 接口并在报错条中检测 `dsh_session_busy`，直接提供「停止旧任务」（及多任务并发冲突时的「强制重启 DSH 引擎」）一键解卡按钮，且绝不断开 SSH 或影响集群已提交作业。
+
 # TRACE Lab 2.4.5
 
 2.4.5 修复对话中点击集群/本地文件链接错误跳转到 `http://127.0.0.1:3017/...` 外部空白网页的问题：`MarkdownMessage` 自动识别 POSIX 集群绝对路径（如 `/public/home/.../ANALYSIS_REPORT.md`）、`~/...`、`file://...`、相对结果路径、Windows 路径及已误拼接的 `127.0.0.1` 回环文件路径，将其链接改写为安全的集群/本地视图端点并在点击时直接在软件内呼出 `FilePreview` 弹窗（支持 Markdown 报告、代码、CSV/TSV 表格、PDF、图片、HTML 报告及在线保存回写，指向目录时自动跳转到文件存储定位）；同时为气泡底部 `DetectedFilesStrip` 增加一键软件内预览入口，并在 Electron `setWindowOpenHandler` 层拦截本机回环非 API 路径防止再弹出外部空白页。
