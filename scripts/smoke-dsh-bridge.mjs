@@ -121,7 +121,11 @@ try {
   });
   await client.prompt({ sessionId, text: 'Check the simulated queue and local metadata once.' });
   assert.equal(await ended, 'completed');
-  assert.deepEqual(requests, ['/api/bridge/exec', '/api/workflows', '/api/jobs/events']);
+  assert(requests.includes('/api/bridge/control/events'), 'DSH plugin must subscribe to /api/bridge/control/events for real session cancellation');
+  assert.deepEqual(
+    requests.filter(p => p !== '/api/bridge/control/events'),
+    ['/api/bridge/exec', '/api/workflows', '/api/jobs/events'],
+  );
   assert.deepEqual(commands, ['bjobs -w']);
   assert.match(JSON.stringify(results.at(-1)), /offline-bridge-ok/);
   console.log(JSON.stringify({ version, offline: true, requests, simulatedCommands: commands, toolResults: 'verified' }));
