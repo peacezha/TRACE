@@ -32,7 +32,7 @@
     "appId": "bio.trace.lab.desktop",
     "productName": "TRACE Lab",
     "directories": {
-      "output": "release-lab-2.4.5"
+      "output": "release-lab-2.4.6"
     },
     "publish": {
       "provider": "github",
