@@ -3,208 +3,186 @@
   <a href="./README.zh-CN.md"><img src="https://img.shields.io/badge/%E8%AF%AD%E8%A8%80-%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-6e7781?style=for-the-badge" alt="简体中文"></a>
 </p>
 
+<p align="center">
+  <img src="docs/figures/trace-hero-en.svg" alt="TRACE — AI-Native, Human-Supervised HPC & Bioinformatics Workbench" width="100%">
+</p>
+
 <div align="center">
 
-# TRACE
-
-### An AI-Native, Human-Supervised HPC & Bioinformatics Research Workbench
-
-Bring conversational AI agents, reproducible omics workflows, HPC job schedulers, resilient file transfers, multi-species biological databases, and publication-grade figure design into one unified desktop & web workspace.
-
-[![TRACE Lab Latest](https://img.shields.io/badge/TRACE_Lab-v2.4.6-8250df?style=flat-square)](https://github.com/peacezha/TRACE/releases/tag/v2.4.6)
-[![TRACE Classic](https://img.shields.io/badge/TRACE_Classic-v0.5.18-0969da?style=flat-square)](https://github.com/peacezha/TRACE/releases/tag/v0.5.18)
-[![Platforms](https://img.shields.io/badge/Windows%20%C2%B7%20macOS%20%C2%B7%20Linux%20%C2%B7%20Web-supported-2ea44f?style=flat-square)](https://github.com/peacezha/TRACE/releases)
-[![Workflows](https://img.shields.io/badge/Built--in_Workflows-53-1f883d?style=flat-square)](#workflows)
-[![BioHub APIs](https://img.shields.io/badge/Public_Bio_APIs-95-0a7ea4?style=flat-square)](#biohub)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=flat-square)](LICENSE)
+[![Latest Release](https://img.shields.io/badge/Release-v2.4.6-6D28D9?style=flat-square&logo=github)](https://github.com/peacezha/TRACE/releases/tag/v2.4.6)
+[![Platforms](https://img.shields.io/badge/Desktop-Windows%20%C2%B7%20macOS%20(ARM64%20%26%20Intel)-0EA5E9?style=flat-square)](https://github.com/peacezha/TRACE/releases/tag/v2.4.6)
+[![Bundled Runtimes](https://img.shields.io/badge/Bundled-Python%203.12%20%C2%B7%20R%20%C2%B7%20DSH%200.3-10B981?style=flat-square)](#downloads)
+[![License: MIT](https://img.shields.io/badge/License-MIT-22C55E?style=flat-square)](LICENSE)
 [![Windows CI](https://github.com/peacezha/TRACE/actions/workflows/package-windows.yml/badge.svg)](https://github.com/peacezha/TRACE/actions/workflows/package-windows.yml)
 
 <br />
 
-**Ready-to-install desktop applications for Windows and macOS — bundled with Python 3.12, R, and DSH runtimes. No local development environment required.**
+[![Download Windows x64](https://img.shields.io/badge/Download_Windows_x64-v2.4.6_(.exe)-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/peacezha/TRACE/releases/download/v2.4.6/TRACE-Lab-Setup-2.4.6-x64.exe)
+[![Download macOS Apple Silicon](https://img.shields.io/badge/Download_macOS_Apple_Silicon-v2.4.6_(.dmg)-18181B?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/peacezha/TRACE/releases/download/v2.4.6/TRACE-Lab-2.4.6-mac-arm64.dmg)
+[![Download macOS Intel](https://img.shields.io/badge/Download_macOS_Intel-v2.4.6_(.dmg)-52525B?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/peacezha/TRACE/releases/download/v2.4.6/TRACE-Lab-2.4.6-mac-x64.dmg)
 
-[![Download Windows x64](https://img.shields.io/badge/Windows_x64-TRACE_Lab_v2.4.6-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/peacezha/TRACE/releases/download/v2.4.6/TRACE-Lab-Setup-2.4.6-x64.exe)
-[![Download macOS Apple Silicon](https://img.shields.io/badge/macOS_Apple_Silicon-TRACE_Lab_v2.4.6-24292F?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/peacezha/TRACE/releases/download/v2.4.6/TRACE-Lab-2.4.6-mac-arm64.dmg)
-[![Download macOS Intel](https://img.shields.io/badge/macOS_Intel-TRACE_Lab_v2.4.6-57606a?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/peacezha/TRACE/releases/download/v2.4.6/TRACE-Lab-2.4.6-mac-x64.dmg)
+<br />
 
-[Downloads](#downloads) · [Architecture](#architecture) · [Feature Tour](#feature-tour) · [Quick Start](#quick-start) · [Security Boundaries](#security) · [Documentation](#documentation)
+[Why TRACE](#highlights) · [Feature Gallery](#showcase) · [Architecture](#architecture) · [Downloads](#downloads) · [Quick Start](#quick-start) · [Documentation](#documentation)
 
 </div>
 
+<br />
+
 <p align="center">
-  <img src="docs/figures/trace-lab-workspace.png" alt="TRACE Lab unified research workbench" width="960">
+  <img src="docs/figures/trace-lab-workspace.png" alt="TRACE Lab unified AI research workbench running an RNA-seq differential expression study" width="98%">
   <br />
-  <em>TRACE Lab project-and-task research workspace: unified AI chat, live task checklist, cluster compute selector, result browser, and Markdown lab notebook.</em>
+  <sub><b>Unified Research Workbench</b> — Project & task orchestration, supervised AI analysis with verified QC tables, clickable in-app cluster file previews, live todos, and Markdown lab notes.</sub>
 </p>
 
 ---
 
-## ✨ Highlights
+<a id="highlights"></a>
+## ✨ Why TRACE
 
-| Pillar | What TRACE Delivers |
-| --- | --- |
-| **🤖 Dual-Engine AI Research Assistant** | Combines the embedded **DSH 0.3.0** agent harness (real-time session cancel, `/plan`, `/goal`, `/compact`, subagents, multimodal image input) with TRACE's native multi-provider engine (DeepSeek, OpenAI, Gemini, Grok, Moonshot/Kimi, Kimi Code OAuth, custom OpenAI-compatible APIs). |
-| **🧬 53+ Supervised Bioinformatics Workflows** | Built-in ENCODE-aligned & BioSkills workflows covering RNA-seq, ATAC-seq, ChIP-seq, DAP-seq, Hi-C, WGS/WES, GWAS, CNV, genome assembly, and custom natural-language/DOI/PDF workflow authoring — each run isolated in its own directory with editable `step-NN.sh` scripts and mandatory QC gates. |
-| **🖥️ Academic HPC Scheduler Integration** | Native SSH + SFTP with host-fingerprint verification, auto-reconnect after sleep/VPN drops, 2FA/TOTP support, job submission/monitoring across **LSF, Slurm, PBS, and Donau**, and automatic agent wake-up upon job completion. |
-| **📊 Scientific Figures Studio (`scientific-figures V4`)** | Bundled Python 3.12 + R scientific plotting environments with curated Nature/Science/Cell palettes, editable multi-layer vector canvas, multi-panel assembly, and one-click **SVG / PNG / PPTX / draw.io** export. |
-| **🌐 TRACE BioHub (95+ Public Databases)** | Federated multi-species query across **Wheat, Rice, Maize/Soybean, Arabidopsis, Human/Clinical, Model Animals, Livestock, and Microbes** (NCBI, Ensembl, UniProt, KEGG, Reactome, STRING, RCSB PDB, ChEMBL, PubChem, Europe PMC, OpenAlex, WheatOmics, etc.) plus custom MCP extensions. |
-| **📁 Resilient Transfers & In-App Preview** | Dual-pane local/cluster file browser with resumable SFTP transfers, inline remote text/code editing, and direct in-app preview of cluster Markdown reports, TSV/CSV tables, PDFs, HTML reports, and plots from chat links. |
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🤖 Dual-Engine Supervised AI Agents</h3>
+      <p>Pairs the embedded <b>DSH 0.3.0</b> harness (real-time session cancel, <code>/plan</code>, <code>/goal</code>, <code>/compact</code>, subagents, multimodal vision) with TRACE's native multi-LLM engine (DeepSeek, OpenAI, Gemini, Grok, Kimi, Kimi Code OAuth &amp; custom OpenAI-compatible endpoints).</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🧬 53+ Reproducible Omics Workflows</h3>
+      <p>Built-in ENCODE-aligned &amp; BioSkills pipelines for RNA-seq, ATAC-seq, ChIP-seq, DAP-seq, Hi-C, WGS/WES, GWAS, CNV, and genome assembly — each executed in a strictly isolated run directory with editable <code>step-NN.sh</code> scripts and mandatory QC gates.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🖥️ Native HPC Schedulers &amp; Resilient SFTP</h3>
+      <p>Connect over SSH with host-fingerprint verification, 2FA/TOTP, and automatic sleep/VPN recovery. Submit, monitor, and auto-resume jobs across <b>LSF, Slurm, PBS, and Donau</b>, with resumable SFTP transfers and direct in-app preview of remote reports.</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>📊 Figures Studio V4 &amp; 95+ BioHub APIs</h3>
+      <p>Includes bundled <b>Python 3.12 + R</b> plotting runtimes with Nature/Science/Cell palettes and editable multi-layer SVG/PPTX export, alongside <b>TRACE BioHub</b> federated search across 95 multi-species public biological databases and custom MCP extensions.</p>
+    </td>
+  </tr>
+</table>
+
+---
+
+<a id="showcase"></a>
+## 🖼️ Feature Gallery
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <p align="center">
+        <img src="docs/figures/trace-lab-workflows.png" alt="TRACE Lab Workflow Runner with 53 built-in bioinformatics workflows" width="100%">
+      </p>
+      <b>🧬 Supervised Workflow Runner (53+ Pipelines)</b><br />
+      <sub>Browse genomics, transcriptomics &amp; epigenomics templates, check cluster software on demand, review sample sheets, and isolate every run under <code>~/trace_lab_flows/</code>.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <p align="center">
+        <img src="docs/figures/trace-lab-databases.png" alt="TRACE BioHub multi-species biological databases" width="100%">
+      </p>
+      <b>🌐 TRACE BioHub (95+ Multi-Species Databases)</b><br />
+      <sub>Federated search across Wheat, Rice, Maize/Soybean, Arabidopsis, Human/Clinical, Model Animals, Livestock &amp; Microbes — plus custom MCP servers.</sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="docs/figures/trace-lab-figures.png" alt="TRACE Lab Scientific Figures Studio with editable multi-panel Nature-style volcano and KEGG enrichment figure" width="98%">
+  <br />
+  <sub><b>📊 Scientific Figures Studio (<code>scientific-figures</code> V4)</b> — Upload local or cluster tables, apply curated journal palettes, interactively move or edit axes, labels, and vector elements, and export directly to <b>SVG, 300-DPI PNG, PPTX, or draw.io</b>.</sub>
+</p>
 
 ---
 
 <a id="architecture"></a>
-## 🏗️ Architecture & Supervised Execution
+## 🏗️ Supervised Execution Architecture
 
-TRACE is designed around **human-in-the-loop scientific accountability**: the AI plans, prepares scripts, runs preflight checks, submits scheduler jobs, and collects real metrics — while **destructive actions, biological parameters, and failed QC gates always require explicit researcher review**.
+TRACE enforces **human-in-the-loop scientific accountability**: the agent plans, validates software/references, generates scripts, tracks cluster jobs, and collects real measured metrics — while **destructive actions, key biological parameters, and failed QC gates always pause for researcher approval**.
 
 ```mermaid
 flowchart LR
-    User["Researcher Workbench\n(Projects · Tasks · Notes)"] --> Agent["AI Agent Layer\n(DSH 0.3.0 + Native Multi-LLM)"]
+    User["Researcher Workbench\nProjects · Tasks · Lab Notes"] --> Agent["AI Agent Layer\nDSH 0.3.0 · Native Multi-LLM"]
     Agent --> Gate{"Human Approval\n& QC Gate"}
-    Gate -->|Approved| Exec["Isolated Run Engine\n(run.json · step-NN.sh · Logs)"]
-    Exec --> HPC["HPC Schedulers\n(LSF · Slurm · PBS · Donau)"]
-    Exec --> SFTP["Resilient SFTP &\nIn-App File Preview"]
-    Agent --> Studio["Scientific Figures Studio\n(Python 3.12 · R · SVG/PPTX)"]
-    Agent --> BioHub["TRACE BioHub\n(95+ Multi-Species APIs & MCP)"]
-    HPC -->|Job Completion Event| Watch["Background Job Monitor\n& Auto-Resume"]
-    Watch --> Agent
+    Gate -->|Approved| Run["Isolated Run Engine\nrun.json · step-NN.sh · Logs"]
+    Run --> HPC["HPC Schedulers\nLSF · Slurm · PBS · Donau"]
+    Run --> SFTP["Resilient SFTP &\nIn-App Report Preview"]
+    Agent --> Studio["Figures Studio V4\nPython 3.12 · R · SVG/PPTX"]
+    Agent --> BioHub["TRACE BioHub\n95+ Bio APIs & MCP"]
+    HPC -->|Job Completion| Monitor["Background Job Monitor\nAuto-Resume Agent"]
+    Monitor --> Agent
+
+    style User fill:#EEF2FF,stroke:#4F46E5,color:#1E1B4B
+    style Agent fill:#F5F3FF,stroke:#7C3AED,color:#2E1065
+    style Gate fill:#FFFBEB,stroke:#D97706,color:#78350F
+    style Run fill:#ECFDF5,stroke:#059669,color:#064E3B
+    style HPC fill:#EFF6FF,stroke:#2563EB,color:#1E3A8A
+    style SFTP fill:#F0FDFA,stroke:#0D9488,color:#134E4A
+    style Studio fill:#FDF2F8,stroke:#DB2777,color:#831843
+    style BioHub fill:#ECFEFF,stroke:#0891B2,color:#164E63
+    style Monitor fill:#F8FAFC,stroke:#64748B,color:#0F172A
 ```
 
-<p align="center">
-  <img src="docs/figures/hpclaw_workflow_execution_integrated_en.png" alt="Workflow-driven HPC execution architecture" width="940">
-  <br />
-  <em>End-to-end controlled HPC execution: validated inputs, preflight checks, isolated run directories, scheduler monitoring, and auditable QC evidence stored in <code>run.json</code>.</em>
-</p>
-
----
-
-<a id="feature-tour"></a>
-## 🖼️ Feature Tour
-
-<a id="workflows"></a>
-### 1. Reusable Supervised Workflows
-
-Browse **53 curated & BioSkills workflows** by domain, inspect isolated workspace paths (`~/trace_lab_flows/...`), verify cluster software & reference genomes on demand, and edit every generated shell script before submission.
-
-<p align="center">
-  <img src="docs/figures/trace-lab-workflows.png" alt="TRACE Lab Workflow Runner with 53 built-in bioinformatics workflows" width="940">
-</p>
-
 <details>
-<summary><b>View workflow authoring & human-supervised ATAC-seq review diagrams</b></summary>
+<summary><b>🔬 Explore detailed scientific workflow &amp; pre-execution review diagrams</b></summary>
 <br />
 <p align="center">
-  <img src="docs/figures/preset_and_custom_workflows_en.png" alt="Preset and custom workflow definition and shared execution engine" width="920">
+  <img src="docs/figures/hpclaw_workflow_execution_integrated_en.png" alt="Workflow-driven HPC execution from validated inputs to auditable results" width="94%">
   <br />
-  <em>Built-in templates, BioSkills, and custom workflows drafted from natural language, DOIs, PDFs, or existing code all share one auditable execution engine.</em>
+  <sub>End-to-end controlled HPC execution: validated inputs, preflight checks, isolated run directories, scheduler monitoring, and auditable QC state in <code>run.json</code>.</sub>
 </p>
 <p align="center">
-  <img src="docs/figures/figure1c_human_review_atacseq_combined_en.png" alt="Human-supervised ATAC-seq workflow and pre-execution review" width="920">
+  <img src="docs/figures/preset_and_custom_workflows_en.png" alt="Preset and custom workflow definition sharing one auditable execution engine" width="94%">
   <br />
-  <em>Pre-execution scientific review: researchers inspect biological parameters, reference genomes, compute estimates, and QC thresholds before jobs run.</em>
+  <sub>Curated built-ins, BioSkills templates, and custom workflows authored from natural language, DOIs, or PDFs all share the same review and execution engine.</sub>
+</p>
+<p align="center">
+  <img src="docs/figures/figure1c_human_review_atacseq_combined_en.png" alt="Human-supervised ATAC-seq workflow with pre-execution review" width="94%">
+  <br />
+  <sub>Pre-execution biological review: inspect parameters, reference genomes, compute estimates, and QC criteria before submitting downstream cluster jobs.</sub>
 </p>
 </details>
-
-<a id="biohub"></a>
-### 2. Multi-Species Biological Databases (`TRACE BioHub`)
-
-Search **95 integrated public biological data services** filtered by species group or topic (genes, proteins & 3D structures, pathways, compounds, variants, literature, and crop/plant/microbe resources), inspect interactive charts, and send filtered datasets straight to the Figure Studio.
-
-<p align="center">
-  <img src="docs/figures/trace-lab-databases.png" alt="TRACE BioHub multi-species bioinformatics databases" width="940">
-</p>
-
-### 3. Publication-Grade Scientific Figures Studio
-
-Built on **`scientific-figures` V4** with bundled Python 3.12 (`matplotlib`, `seaborn`, `pymupdf`, `lxml`, `reportlab`) and R runtimes. Generate data-driven plots, graphical abstracts, and multi-panel plates where individual axes, points, labels, and vector shapes remain editable on an interactive canvas, then export to **SVG, 300-DPI PNG, PPTX, or draw.io**.
-
-<p align="center">
-  <img src="docs/figures/trace-lab-figures.png" alt="TRACE Lab Scientific Figures Studio" width="940">
-</p>
 
 ---
 
 <a id="downloads"></a>
-## 📦 Downloads
+## 📦 Downloads — TRACE Lab `v2.4.6`
 
-### TRACE Lab v2.4.6 Desktop Installers (Latest, Recommended)
+Self-contained desktop installers bundling **Electron, Node.js 24, DSH 0.3.0, Python 3.12, and R** — ready to run out of the box with zero local environment setup.
 
-Built from the [`feat/trace-lab-sync`](https://github.com/peacezha/TRACE/tree/feat/trace-lab-sync) branch with an independent app identifier and data directory — **installs side-by-side cleanly without affecting TRACE Classic `v0.5.18`**.
+| Platform | Target Devices | Installer | Notes |
+| --- | --- | --- | --- |
+| **Windows 10 / 11 (x64)** | Standard Windows PCs | [TRACE-Lab-Setup-2.4.6-x64.exe](https://github.com/peacezha/TRACE/releases/download/v2.4.6/TRACE-Lab-Setup-2.4.6-x64.exe) | NSIS installer · in-app delta auto-updates |
+| **macOS Apple Silicon** | M1 / M2 / M3 / M4 Macs | [TRACE-Lab-2.4.6-mac-arm64.dmg](https://github.com/peacezha/TRACE/releases/download/v2.4.6/TRACE-Lab-2.4.6-mac-arm64.dmg) | Universal Apple Silicon `.dmg` & `.zip` |
+| **macOS Intel (x64)** | Intel-based Macs | [TRACE-Lab-2.4.6-mac-x64.dmg](https://github.com/peacezha/TRACE/releases/download/v2.4.6/TRACE-Lab-2.4.6-mac-x64.dmg) | Intel x86_64 `.dmg` & `.zip` |
 
-| Platform | Target Devices | Direct Download |
-| --- | --- | --- |
-| **Windows 10/11 x64** | Standard Windows PCs (`.exe` NSIS installer with in-app delta auto-updates) | [TRACE-Lab-Setup-2.4.6-x64.exe](https://github.com/peacezha/TRACE/releases/download/v2.4.6/TRACE-Lab-Setup-2.4.6-x64.exe) |
-| **macOS Apple Silicon** | M1 / M2 / M3 / M4 ARM Macs (`.dmg`) | [TRACE-Lab-2.4.6-mac-arm64.dmg](https://github.com/peacezha/TRACE/releases/download/v2.4.6/TRACE-Lab-2.4.6-mac-arm64.dmg) |
-| **macOS Intel** | x86_64 Intel Macs (`.dmg`) | [TRACE-Lab-2.4.6-mac-x64.dmg](https://github.com/peacezha/TRACE/releases/download/v2.4.6/TRACE-Lab-2.4.6-mac-x64.dmg) |
-
-> **What's new in `v2.4.6`:**
-> - **Real-time DSH session cancellation**: Token-authenticated bridge SSE control stream (`GET /api/bridge/control/events`) invokes `agent.cancel(...)` directly inside the embedded DSH 0.3.0 plugin for main and child agents, eliminating ghost background turns on stop/timeout; includes a one-click **"Stop old task"** recovery button in chat without touching SSH or cluster jobs.
-> - **Extended active-run limits**: Active execution deadline raised from 15 min → 60 min (120 min total wall safety ceiling) so long active multi-step analyses finish smoothly.
-> - **In-app cluster file previews & full-stack performance**: Clicking POSIX cluster paths (`/public/home/.../ANALYSIS_REPORT.md`) in chat opens TRACE's built-in `FilePreview` modal directly; includes smart Windows GPU acceleration, DSH idle sleep, durable DSH context & `/plan` planning, cluster conversation sync, auto-reconnect, and `scientific-figures` V4 plotting.
-
-> **macOS note:** macOS packages are not Apple Developer ID signed or notarized; confirm the system prompt on first launch. See the [macOS & Private Web Guide](docs/MAC_WEB_DEPLOYMENT.md).
-
-<details>
-<summary><b>TRACE Classic v0.5.18 (Stable) & Linux Web Deployment Packages</b></summary>
-<br />
-
-| Edition | Platform / Runtime | Download |
-| --- | --- | --- |
-| TRACE Classic Windows | Windows 10/11 x64 (`.exe`) | [TRACE-Setup-0.5.18-x64.exe](https://github.com/peacezha/TRACE/releases/download/v0.5.18/TRACE-Setup-0.5.18-x64.exe) |
-| TRACE Classic macOS ARM64 | Apple Silicon Macs (`.dmg`) | [TRACE-0.5.18-mac-arm64.dmg](https://github.com/peacezha/TRACE/releases/download/v0.5.18/TRACE-0.5.18-mac-arm64.dmg) |
-| TRACE Classic macOS Intel | Intel Macs (`.dmg`) | [TRACE-0.5.18-mac-x64.dmg](https://github.com/peacezha/TRACE/releases/download/v0.5.18/TRACE-0.5.18-mac-x64.dmg) |
-| Private Web | Linux x64 · Docker Compose (single trusted user) | [TRACE-0.5.18-web-linux-x64.tar.gz](https://github.com/peacezha/TRACE/releases/download/v0.5.18/TRACE-0.5.18-web-linux-x64.tar.gz) |
-| Public Web | Linux x64 · Node.js 20.19.5+ / npm (multi-visitor isolated) | [TRACE-0.5.18-public-web-linux-x64-node20.tar.gz](https://github.com/peacezha/TRACE/releases/download/v0.5.18/TRACE-0.5.18-public-web-linux-x64-node20.tar.gz) |
-
-Read the [Private Web](docs/MAC_WEB_DEPLOYMENT.md) and [Public Web](docs/PUBLIC_WEB_DEPLOYMENT.md) deployment guides before hosting. Checksums (`SHA256SUMS.txt`) and all historical releases are available on [GitHub Releases](https://github.com/peacezha/TRACE/releases).
-
-</details>
+> **Release Highlights (`v2.4.6`)**
+> - **Real-Time DSH Session Cancellation**: Token-authenticated bridge SSE control stream (`GET /api/bridge/control/events`) invokes `agent.cancel(...)` inside the embedded DSH plugin for main and child agents on stop/timeout, plus a one-click **"Stop old task"** button in chat (cluster SSH & running jobs remain untouched).
+> - **60-Minute Active Execution Window**: Active execution budget raised from 15 min → 60 min (120 min wall safety limit) so long multi-step omics analyses complete uninterrupted.
+> - **In-App Cluster File Previews & Full-Stack Performance**: Click any cluster path (e.g. `/public/home/.../ANALYSIS_REPORT.md`) in chat to preview Markdown, code, tables, PDFs, HTML, and figures directly inside TRACE; includes smart Windows GPU acceleration, DSH idle sleep, durable context sync, auto-reconnect, and `scientific-figures` V4 plotting.
+>
+> All release assets and `SHA256SUMS.txt` checksums are available on the **[v2.4.6 Release Page](https://github.com/peacezha/TRACE/releases/tag/v2.4.6)**. macOS installers are currently unsigned — confirm the first-launch system prompt per the [macOS Guide](docs/MAC_WEB_DEPLOYMENT.md).
 
 ---
 
 <a id="quick-start"></a>
 ## 🚀 Quick Start
 
-1. **Install** the Windows or macOS desktop package above (or deploy a web package on Linux).
-2. **Connect Compute**: Open **Compute → Add Cluster**, enter your institutional SSH credentials, verify and trust the host fingerprint, and save credentials locally (OS keychain / encrypted storage) for one-click auto-reconnect.
-3. **Configure AI**: Open **Settings → AI Settings**, select your preferred model provider (DeepSeek / DSH 0.3.0, OpenAI, Gemini, Grok, Kimi, or OpenAI-compatible gateway) and enter your API key.
-4. **Run & Supervise**: Describe an analysis task in chat or pick one of the **53 built-in workflows** — review inputs, reference data, scripts, and QC thresholds, approve execution, and inspect live jobs, logs, and interactive previews in one workspace.
+1. **Install** the Windows `.exe` or macOS `.dmg` installer above.
+2. **Connect Your Cluster**: Open **Compute → Add Cluster**, enter your institutional SSH credentials, verify the host fingerprint, and enable encrypted credential storage for silent auto-reconnect.
+3. **Configure Your Model**: Open **Settings → AI Settings**, choose a provider (DeepSeek / DSH 0.3.0, OpenAI, Gemini, Grok, Kimi, or an OpenAI-compatible gateway) and enter your API key.
+4. **Analyze Under Supervision**: Describe your task in chat or pick any of the **53 built-in workflows** — review parameters, references, generated scripts, and QC thresholds before approving execution.
 
 ---
 
 <a id="security"></a>
-## 🛡️ Support Matrix & Security Boundaries
+## 🛡️ Supervision & Security Boundaries
 
-| Deployment Form | Platform & Runtime | Operating Boundary |
-| --- | --- | --- |
-| **Windows Desktop** | Windows 10/11 x64 | Runs as current OS user; local files/commands inherit desktop app permissions; supports delta auto-updates |
-| **macOS Desktop** | Apple Silicon / Intel | Unsigned/unnotarized `.dmg` & `.zip`; manual updates via Releases |
-| **Private Web** | Linux x64 · Docker Engine + Compose | **Single trusted user, single instance** inside container |
-| **Public Web** | Linux x64 · Node.js 20.19.5+ | Multi-visitor; users provide own SSH accounts & API keys; host local files, local commands, and DSH are disabled |
+TRACE is a **human-supervised research assistant**, never an unattended scientific oracle. Researchers remain responsible for verifying commands, reference builds, QC metrics, and biological conclusions (`DONE` alone never substitutes for scientific validation).
 
-TRACE is a **supervised research assistant**, not an unattended scientific oracle. Researchers must review commands, workflow provenance, reference genomes, QC metrics, and final biological conclusions (`DONE` is not a substitute for scientific validation).
-
-- Cluster privileges come strictly from each user's own SSH account; TRACE never bypasses institutional cluster authorization.
-- Public web deployments must run behind HTTPS with restricted backend ports and regular backups.
-
----
-
-## 🗂️ Repository Structure
-
-```text
-TRACE/
-├── README.md                  # English overview (this file)
-├── README.zh-CN.md            # 简体中文说明
-├── electron/                  # Electron main process, preload, encrypted secret store & updater
-├── server/                    # Express backend: SSH/SFTP, schedulers, AI engines, DSH bridge, BioHub APIs
-├── src/                       # React + TypeScript frontend workbench, Figure Studio & workflow UI
-├── shared/                    # Shared types, workflow schemas, QC logic & turn clock
-├── pipelines/ & workflows/    # Built-in ENCODE-aligned & multi-omics workflow definitions
-├── skills/ lsf_skills/ donau_skills/  # Curated bioinformatics & HPC scheduler skills
-├── deploy/                    # Docker & web deployment templates
-├── scripts/                   # Build, packaging, smoke verification & release scripts
-└── docs/                      # Architecture, deployment guides, figures/, releases/ & archive/
-```
+- **Zero Privilege Escalation**: Cluster permissions come strictly from each researcher's own SSH account; TRACE never bypasses institutional scheduler or filesystem controls.
+- **Local-First Credentials**: SSH credentials and API keys are stored via OS-backed encrypted storage (`safeStorage` / AES-256-GCM) and never shared with external telemetry.
+- **Self-Hosted Web Option**: For Linux servers, Docker (single trusted user) and multi-visitor Node.js web deployment guides are documented under [`docs/`](docs/MAC_WEB_DEPLOYMENT.md).
 
 ---
 
@@ -212,24 +190,45 @@ TRACE/
 ## 💻 Development & Documentation
 
 ```bash
+git clone https://github.com/peacezha/TRACE.git
+cd TRACE
 npm ci
-npm run dev      # Start local development server + frontend
+npm run dev      # Start local Express backend + Vite frontend
 npm run lint     # TypeScript type-check (tsc --noEmit)
-npm test         # Run unit & integration test suite
+npm test         # Run unit & integration tests
 ```
 
-Built with **Electron, React 19, TypeScript, Express, Vite, and Vitest**.
+<details>
+<summary><b>🗂️ Repository layout &amp; technical guides</b></summary>
+<br />
+
+```text
+TRACE/
+├── README.md                          # English homepage (this file)
+├── README.zh-CN.md                    # 简体中文主页
+├── electron/                          # Electron main process, preload, encrypted store & updater
+├── server/                            # Express backend: SSH/SFTP, schedulers, AI engines, DSH bridge & BioHub
+├── src/                               # React 19 + TypeScript UI, Figures Studio & Workflow Runner
+├── shared/                            # Shared types, workflow schemas, QC checks & turn clock
+├── pipelines/ & workflows/            # Built-in ENCODE & multi-omics workflow definitions
+├── skills/ lsf_skills/ donau_skills/  # Curated bioinformatics & HPC scheduler skill libraries
+├── deploy/                            # Linux Docker & web deployment configs
+├── scripts/                           # Packaging, smoke verification & release automation
+└── docs/                              # Architecture docs, figures/, releases/ & archive/
+```
 
 - [Project Overview](docs/PROJECT_OVERVIEW.md)
 - [Development Guide](docs/DEVELOPMENT_GUIDE.md)
 - [Workflow Automation Conventions](docs/FLOW_AUTOMATION.md)
-- [macOS Installation & Private Web Docker Deployment](docs/MAC_WEB_DEPLOYMENT.md)
-- [Public Web npm Deployment](docs/PUBLIC_WEB_DEPLOYMENT.md)
+- [macOS Installation & Private Web Deployment](docs/MAC_WEB_DEPLOYMENT.md)
+- [Public Web Deployment](docs/PUBLIC_WEB_DEPLOYMENT.md)
 - [File Transfer & Remote Editing Workspace](docs/XFTP_WORKSPACE.md)
 - [Historical Release Notes](docs/releases/)
 
+</details>
+
 ---
 
-## 📄 License
-
-[MIT](LICENSE) © 2026 peacezha
+<p align="center">
+  <b>MIT License</b> © 2026 <a href="https://github.com/peacezha">peacezha</a> · Built with Electron, React 19, TypeScript &amp; Express
+</p>

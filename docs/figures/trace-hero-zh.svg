@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="360" viewBox="0 0 1280 360" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1280" y2="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1026"/>
+      <stop offset="52%" stop-color="#1A1742"/>
+      <stop offset="100%" stop-color="#0E253D"/>
+    </linearGradient>
+    <radialGradient id="glowLeft" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(220 90) rotate(30) scale(420 260)">
+      <stop offset="0%" stop-color="#7C3AED" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#7C3AED" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowRight" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(1080 260) rotate(-18) scale(440 260)">
+      <stop offset="0%" stop-color="#06B6D4" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="borderGrad" x1="0" y1="0" x2="1280" y2="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8B5CF6" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#38BDF8" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#2DD4BF" stop-opacity="0.55"/>
+    </linearGradient>
+    <linearGradient id="waveGrad" x1="740" y1="150" x2="1230" y2="150" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A78BFA" stop-opacity="0.1"/>
+      <stop offset="45%" stop-color="#60A5FA" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#2DD4BF" stop-opacity="0.85"/>
+    </linearGradient>
+    <linearGradient id="iconBg" x1="0" y1="0" x2="84" y2="84" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6D28D9"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#FFFFFF" stroke-opacity="0.04" stroke-width="1"/>
+    </pattern>
+    <clipPath id="cardClip">
+      <rect x="1" y="1" width="1278" height="358" rx="22"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#cardClip)">
+    <rect width="1280" height="360" fill="url(#bg)"/>
+    <rect width="1280" height="360" fill="url(#grid)"/>
+    <rect width="1280" height="360" fill="url(#glowLeft)"/>
+    <rect width="1280" height="360" fill="url(#glowRight)"/>
+
+    <g opacity="0.9" transform="translate(22, 6)">
+      <line x1="760" y1="210" x2="1220" y2="210" stroke="#94A3B8" stroke-opacity="0.22" stroke-width="1"/>
+      <path d="M 760 210 C 795 210, 810 198, 830 164 C 845 138, 860 138, 875 166 C 892 196, 912 204, 938 202 C 962 200, 978 112, 1002 92 C 1020 77, 1032 95, 1048 148 C 1062 195, 1084 205, 1110 194 C 1130 185, 1142 132, 1162 128 C 1180 124, 1192 194, 1220 210"
+            fill="url(#waveGrad)" fill-opacity="0.22" stroke="url(#waveGrad)" stroke-width="2.5" stroke-linecap="round"/>
+      <path d="M 760 210 C 805 210, 830 206, 858 188 C 880 174, 898 188, 926 205 C 958 210, 985 152, 1018 146 C 1046 141, 1068 198, 1105 206 C 1142 210, 1168 172, 1192 178 C 1206 182, 1212 204, 1220 210"
+            fill="none" stroke="#A78BFA" stroke-opacity="0.45" stroke-width="1.6" stroke-dasharray="4 4"/>
+      <circle cx="852" cy="146" r="4.5" fill="#A78BFA"/>
+      <circle cx="1010" cy="91" r="6" fill="#38BDF8"/>
+      <circle cx="1010" cy="91" r="12" stroke="#38BDF8" stroke-opacity="0.35" stroke-width="1.5"/>
+      <circle cx="1162" cy="128" r="5" fill="#2DD4BF"/>
+      <circle cx="1162" cy="128" r="10.5" stroke="#2DD4BF" stroke-opacity="0.32" stroke-width="1.5"/>
+      <rect x="916" y="42" width="184" height="28" rx="14" fill="#0F172A" fill-opacity="0.76" stroke="#38BDF8" stroke-opacity="0.45" stroke-width="1"/>
+      <circle cx="934" cy="56" r="3.5" fill="#34D399"/>
+      <text x="946" y="60" fill="#E2E8F0" font-family="system-ui, -apple-system, 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="11.5" font-weight="600">QC 质控闸门 · 受控执行</text>
+      <line x1="785" y1="226" x2="1195" y2="226" stroke="#64748B" stroke-opacity="0.45" stroke-width="1.5"/>
+      <rect x="822" y="220" width="36" height="12" rx="3" fill="#818CF8" fill-opacity="0.7"/>
+      <rect x="976" y="220" width="68" height="12" rx="3" fill="#38BDF8" fill-opacity="0.8"/>
+      <rect x="1142" y="220" width="38" height="12" rx="3" fill="#2DD4BF" fill-opacity="0.75"/>
+    </g>
+
+    <g transform="translate(64, 58)">
+      <rect width="78" height="78" rx="20" fill="url(#iconBg)" stroke="#C4B5FD" stroke-opacity="0.4" stroke-width="1.5"/>
+      <path d="M31 20 H47 M35 20 V33 L21.5 54.5 C20 57 21.8 60 24.7 60 H53.3 C56.2 60 58 57 56.5 54.5 L43 33 V20"
+            stroke="#FFFFFF" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M27.5 47 H34 L37.5 41 L42 51 L45.5 45.5 H51"
+            stroke="#5EEAD4" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+
+    <text x="164" y="106" fill="#FFFFFF" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="52" font-weight="800" letter-spacing="1.5">TRACE</text>
+    <rect x="358" y="72" width="112" height="30" rx="15" fill="#7C3AED" fill-opacity="0.28" stroke="#A78BFA" stroke-opacity="0.65" stroke-width="1.2"/>
+    <text x="414" y="92" text-anchor="middle" fill="#DDD6FE" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">Lab v2.4.6</text>
+
+    <text x="164" y="138" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="20" font-weight="500">AI 原生、有人监督的 HPC 与生物信息科研工作台</text>
+
+    <text x="64" y="196" fill="#94A3B8" font-family="system-ui, -apple-system, 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="15.5">将 AI 智能体、可复用组学分析流程、学术集群调度监控、断点续传文件管理、</text>
+    <text x="64" y="222" fill="#94A3B8" font-family="system-ui, -apple-system, 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="15.5">多物种公共生物数据库与科研出版级绘图工坊融于一体。</text>
+
+    <g transform="translate(64, 258)">
+      <rect x="0" y="0" width="272" height="62" rx="14" fill="#FFFFFF" fill-opacity="0.055" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="1"/>
+      <text x="18" y="27" fill="#A78BFA" font-family="system-ui, -apple-system, 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="18" font-weight="800">53+ 内置流程</text>
+      <text x="18" y="47" fill="#94A3B8" font-family="system-ui, -apple-system, 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="12.5">ENCODE 与 BioSkills · 严格隔离</text>
+
+      <rect x="292" y="0" width="272" height="62" rx="14" fill="#FFFFFF" fill-opacity="0.055" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="1"/>
+      <text x="310" y="27" fill="#38BDF8" font-family="system-ui, -apple-system, 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="18" font-weight="800">95+ 公共生物库</text>
+      <text x="310" y="47" fill="#94A3B8" font-family="system-ui, -apple-system, 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="12.5">多物种 BioHub 聚合检索与 MCP</text>
+
+      <rect x="584" y="0" width="272" height="62" rx="14" fill="#FFFFFF" fill-opacity="0.055" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="1"/>
+      <text x="602" y="27" fill="#2DD4BF" font-family="system-ui, -apple-system, 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="18" font-weight="800">科研绘图工坊 V4</text>
+      <text x="602" y="47" fill="#94A3B8" font-family="system-ui, -apple-system, 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="12.5">内嵌 Python 3.12 · R · SVG/PPTX</text>
+
+      <rect x="876" y="0" width="276" height="62" rx="14" fill="#FFFFFF" fill-opacity="0.055" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="1"/>
+      <text x="894" y="27" fill="#FBBF24" font-family="system-ui, -apple-system, 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="18" font-weight="800">4 大集群调度器</text>
+      <text x="894" y="47" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5">LSF · Slurm · PBS · Donau</text>
+    </g>
+  </g>
+
+  <rect x="1" y="1" width="1278" height="358" rx="22" stroke="url(#borderGrad)" stroke-width="1.5"/>
+</svg>
