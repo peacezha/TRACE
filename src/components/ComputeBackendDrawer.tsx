@@ -1,3 +1,4 @@
+import { useWorkflowLocale } from '../i18n';
 import { isPublicWeb } from '../services/publicWeb';
 import {
   Check,
@@ -56,6 +57,7 @@ export default function ComputeBackendDrawer({
   onOpenFileTransfer,
   onOpenTerminal,
 }: ComputeBackendDrawerProps) {
+  const english = useWorkflowLocale() === 'en-US';
   if (!open) return null;
 
   const activeTarget = targets.find(target => target.id === activeTargetId) ?? targets[0];
@@ -80,7 +82,7 @@ export default function ComputeBackendDrawer({
             <div className="min-w-0">
               <h2 className="text-sm font-semibold text-scholar-50">算力后台</h2>
               <p className="truncate text-[11px] text-scholar-400">
-                当前目标：{activeTarget?.label || (isPublicWeb() ? '尚未连接集群' : '本地执行')}
+                当前目标：<span data-user-content={clusterActive ? "true" : undefined}>{activeTarget?.label || (isPublicWeb() ? '尚未连接集群' : '本地执行')}</span>
               </p>
             </div>
           </div>
@@ -155,7 +157,7 @@ export default function ComputeBackendDrawer({
                               }`}
                             />
                           )}
-                          <span className="truncate">{target.label}</span>
+                          <span data-user-content={target.kind === "cluster" ? "true" : undefined} className="truncate">{target.label}</span>
                         </span>
                         <span className="mt-0.5 block truncate text-[11px] text-scholar-400">{target.detail}</span>
                         {target.kind === 'cluster' && target.connectionState !== 'connected' && target.disconnectError && (
@@ -173,7 +175,7 @@ export default function ComputeBackendDrawer({
                         disabled={target.connectionState === 'reconnecting'}
                         className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/12 px-2 py-1 text-[11px] font-medium text-[var(--color-warn)] transition-colors hover:bg-amber-500/22 disabled:opacity-60"
                         title={target.otpRequired ? '输入动态验证码以恢复连接' : '立即手动重连该集群'}
-                        aria-label={`重连 ${target.label}`}
+                        aria-label={english ? `Reconnect ${target.label}` : `重连 ${target.label}`}
                       >
                         {target.connectionState === 'reconnecting'
                           ? <Loader2 className="h-3 w-3 animate-spin" />
@@ -187,7 +189,7 @@ export default function ComputeBackendDrawer({
                         onClick={() => onDisconnect(target.id)}
                         className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[rgb(var(--danger-rgb)/0.35)] bg-[rgb(var(--danger-rgb)/0.08)] px-2 py-1 text-[11px] font-medium text-[var(--color-danger)] transition-colors hover:bg-[rgb(var(--danger-rgb)/0.16)]"
                         title="退出并移除该计算资源连接"
-                        aria-label={`断开 ${target.label}`}
+                        aria-label={english ? `Disconnect ${target.label}` : `断开 ${target.label}`}
                         data-testid={`drawer-disconnect-${target.id}`}
                       >
                         <LogOut className="h-3 w-3" />

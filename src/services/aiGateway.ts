@@ -41,7 +41,7 @@ export async function analyzeOutputWithGateway(text: string, profile: AIProfile)
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ text, profile, locale: getStoredLocale() }),
   });
-  if (!res.ok) throw new Error('分析请求失败');
+  if (!res.ok) throw new Error(getStoredLocale() === 'en-US' ? 'Analysis request failed' : '分析请求失败');
   const data = await res.json();
-  return data.analysis || '无法分析该输出';
+  return data.analysis || (getStoredLocale() === 'en-US' ? 'Could not analyze this output' : '无法分析该输出');
 }

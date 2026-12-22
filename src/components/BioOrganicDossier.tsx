@@ -1,6 +1,7 @@
 import { searchResultsCsv } from '../../shared/searchResultTable';
 import DatabaseSectionExplorer, { type SectionExplorerModel } from '../features/databases/DatabaseSectionExplorer';
 import { groupLiteratureHits } from '../../shared/bioDossier';
+import { useWorkflowText } from '../i18n';
 import { useMemo, useState } from 'react';
 import {
   Compass,
@@ -56,6 +57,7 @@ function CrossDatabaseKnowledgeGraph({
   graph: FederatedBioDossier['graph'];
   onOpenUrl: (url: string, title?: string) => void;
 }) {
+  const t = useWorkflowText();
   const [hoveredId, setHoveredId] = useState<string | null>(null);
 
   const layout = useMemo(() => {
@@ -114,7 +116,7 @@ function CrossDatabaseKnowledgeGraph({
           viewBox={`0 0 ${layout.W} ${layout.H}`}
           className="h-auto w-full min-w-[540px] max-h-[300px] select-none"
           role="img"
-          aria-label={`${graph.centerLabel} 检索来源图`}
+          aria-label={`${graph.centerLabel} ${t('检索来源图')}`}
         >
           <defs>
             <radialGradient id="bio-graph-core-glow" cx="50%" cy="50%" r="50%">
@@ -171,7 +173,7 @@ function CrossDatabaseKnowledgeGraph({
                   fontSize="8.5"
                   fontWeight="600"
                 >
-                  {relation}
+                  {t(relation)}
                 </text>
               </g>
             );
@@ -260,7 +262,7 @@ function CrossDatabaseKnowledgeGraph({
                 fontSize="8.5"
                 fontStyle="italic"
               >
-                {graph.centerSublabel}
+                {t(graph.centerSublabel)}
               </text>
             )}
           </g>
@@ -347,7 +349,7 @@ function Sources({ model, ...actions }: RecordActions & { model: SectionExplorer
       </header>
       {rows.slice(current * 8, current * 8 + 8).map(({ representative, sources }, i) => (
         <article key={JSON.stringify([representative.sourceId, representative.id, i + current * 8])} className="border-t border-scholar-700 pt-3">
-          <h4 className="text-[13px] font-semibold [overflow-wrap:anywhere]">{representative.title}</h4>
+          <h4 data-user-content="true" className="text-[13px] font-semibold [overflow-wrap:anywhere]">{representative.title}</h4>
           {sources.map((hit, n) => <SourceRecord key={n} hit={hit} {...actions} />)}
         </article>
       ))}

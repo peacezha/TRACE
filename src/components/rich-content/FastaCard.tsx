@@ -1,3 +1,4 @@
+import { useWorkflowLocale } from '../../i18n';
 import { useState, useMemo } from 'react';
 import { Dna, ChevronDown, Download } from 'lucide-react';
 import type { CardProps } from './RendererRegistry';
@@ -39,6 +40,7 @@ function isFastq(text: string): boolean {
 }
 
 export default function FastaCard({ content }: CardProps) {
+  const english = useWorkflowLocale() === 'en-US';
   const [expandedIdx, setExpandedIdx] = useState<number | null>(null);
 
   const records = useMemo(() => {
@@ -78,7 +80,7 @@ export default function FastaCard({ content }: CardProps) {
             a.click();
           }}
           className="trace-code-copy"
-          aria-label="下载文件"
+          aria-label={english ? 'Download file' : '下载文件'}
         >
           <Download className="w-3 h-3" />
         </button>
@@ -127,7 +129,7 @@ export default function FastaCard({ content }: CardProps) {
         ))}
         {records.length > 20 && (
           <div className="text-center text-[10px] text-scholar-400 py-1">
-            ... 还有 {records.length - 20} 条序列
+            {english ? `… ${records.length - 20} more ${records.length === 21 ? 'sequence' : 'sequences'}` : `... 还有 ${records.length - 20} 条序列`}
           </div>
         )}
       </div>

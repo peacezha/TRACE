@@ -1,3 +1,4 @@
+import { useWorkflowText } from '../../i18n';
 import { FileText, Download, ExternalLink } from 'lucide-react';
 import type { CardProps } from './RendererRegistry';
 import { getFileCategory } from './FileTypeDetector';
@@ -13,6 +14,7 @@ const CATEGORY_ICONS: Record<string, string> = {
 };
 
 export default function GenericCard({ content, onExpand }: CardProps) {
+  const t = useWorkflowText();
   const category = getFileCategory(content.filePath);
   const iconColor = CATEGORY_ICONS[category] || 'text-zinc-500';
 
@@ -33,7 +35,7 @@ export default function GenericCard({ content, onExpand }: CardProps) {
             type="button"
             onClick={onExpand}
             className="p-1.5 text-scholar-400 hover:text-scholar-100 hover:bg-scholar-800 rounded"
-            aria-label="在面板中打开"
+            aria-label={t('在面板中打开')}
           >
             <ExternalLink className="w-3.5 h-3.5" />
           </button>
@@ -47,7 +49,7 @@ export default function GenericCard({ content, onExpand }: CardProps) {
             a.click();
           }}
           className="p-1.5 text-scholar-400 hover:text-accent hover:bg-scholar-800 rounded"
-          aria-label="下载文件"
+          aria-label={t('下载文件')}
         >
           <Download className="w-3.5 h-3.5" />
         </button>

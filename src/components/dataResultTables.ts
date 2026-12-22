@@ -115,7 +115,10 @@ export function isPlainObject(v: unknown): v is Record<string, unknown> {
 }
 
 /** Human-readable single-line representation for any nested bio object (NEVER dumps raw JSON!) */
-export function humanizeValue(value: unknown, depth = 0): string {
+type Translate = (text: string) => string;
+const originalText: Translate = text => text;
+
+export function humanizeValue(value: unknown, depth = 0, t: Translate = originalText): string {
   if (value === null || value === undefined || value === '') return '—';
   if (typeof value === 'string') return value.trim() || '—';
   if (typeof value === 'number') {
@@ -123,31 +126,31 @@ export function humanizeValue(value: unknown, depth = 0): string {
     if (Math.abs(value) >= 1000 && Number.isInteger(value)) return value.toLocaleString();
     return String(value);
   }
-  if (typeof value === 'boolean') return value ? '是' : '否';
+  if (typeof value === 'boolean') return t(value ? '是' : '否');
   if (Array.isArray(value)) {
     if (value.length === 0) return '—';
     const items = value
       .slice(0, 4)
-      .map(item => humanizeValue(item, depth + 1))
+      .map(item => humanizeValue(item, depth + 1, t))
       .filter(s => s && s !== '—');
-    if (items.length === 0) return `${value.length} 项`;
+    if (items.length === 0) return t(`${value.length} 项`);
     return items.join(' · ') + (value.length > 4 ? ` (+${value.length - 4})` : '');
   }
   if (isPlainObject(value)) {
-    if (depth > 3) return `${Object.keys(value).length} 个字段`;
+    if (depth > 3) return t(`${Object.keys(value).length} 个字段`);
     // Genomic coordinate object
     if ((value.chr || value.chromosome || value.seq_region_name) && value.start !== undefined && value.end !== undefined) {
       const chr = String(value.chr || value.chromosome || value.seq_region_name);
       return `${chr.startsWith('chr') ? chr : `chr${chr}`}:${Number(value.start).toLocaleString()}-${Number(value.end).toLocaleString()}`;
     }
     // UniProt-style nested wrappers
-    if (typeof value.value === 'string' || typeof value.value === 'number') return humanizeValue(value.value, depth + 1);
-    if (isPlainObject(value.recommendedName)) return humanizeValue(value.recommendedName, depth + 1);
-    if (isPlainObject(value.fullName)) return humanizeValue(value.fullName, depth + 1);
+    if (typeof value.value === 'string' || typeof value.value === 'number') return humanizeValue(value.value, depth + 1, t);
+    if (isPlainObject(value.recommendedName)) return humanizeValue(value.recommendedName, depth + 1, t);
+    if (isPlainObject(value.fullName)) return humanizeValue(value.fullName, depth + 1, t);
     // Common named fields
     for (const k of ['scientificName', 'displayName', 'display_name', 'pref_name', 'fullName', 'name', 'title', 'label', 'symbol', 'geneName', 'text', 'description', 'id', 'accession', 'term']) {
       if (value[k] !== undefined && value[k] !== null && value[k] !== '') {
-        const rendered = humanizeValue(value[k], depth + 1);
+        const rendered = humanizeValue(value[k], depth + 1, t);
         if (rendered && rendered !== '—') return rendered;
       }
     }
@@ -155,9 +158,9 @@ export function humanizeValue(value: unknown, depth = 0): string {
     const pairs = Object.entries(value)
       .filter(([, v]) => v !== null && v !== undefined && v !== '' && typeof v !== 'object')
       .slice(0, 3)
-      .map(([k, v]) => `${prettifyFieldLabel(k)}: ${humanizeValue(v, depth + 1)}`);
+      .map(([k, v]) => `${t(prettifyFieldLabel(k))}: ${humanizeValue(v, depth + 1, t)}`);
     if (pairs.length > 0) return pairs.join(' · ');
-    return `${Object.keys(value).length} 个属性`;
+    return t(`${Object.keys(value).length} 个属性`);
   }
   return String(value);
 }
@@ -276,8 +279,8 @@ export function collectResultTables(parsed: unknown) {
   return { tables, metadata: isPlainObject(metadata) && Object.keys(metadata).length ? metadata : null };
 }
 
-export function cellText(value: unknown) {
-  return typeof value === 'number' ? String(value) : humanizeValue(value);
+export function cellText(value: unknown, t: Translate = originalText) {
+  return typeof value === 'number' ? String(value) : humanizeValue(value, 0, t);
 }
 
 type SummaryMode = 'groups' | 'rank' | 'coverage' | 'index';

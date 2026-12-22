@@ -85,7 +85,14 @@ try {
   assert.equal(first.id, id);
   assert.deepEqual((await request(endpoint)).conversation.messages, messages);
   messages.push({ role: 'assistant', content: '第二条消息\n含换行和中文。' });
-  const updated = (await request(endpoint, { method: 'PUT', body: snapshot })).conversation;
+  // An unmerged save returns only metadata. Read the record back to verify
+  // the persisted messages, then compare it with the on-disk copy below.
+  const ack = await request(endpoint, { method: 'PUT', body: snapshot });
+  assert.equal(ack.mergedFromServer, false);
+  assert.equal(ack.conversation.id, id);
+  assert(!('messages' in ack.conversation));
+  const updated = (await request(endpoint)).conversation;
+  assert.equal(updated.updatedAt, ack.conversation.updatedAt);
   assert.equal(updated.id, id);
   assert.equal(updated.createdAt, first.createdAt);
   assert.equal(updated.scopeKey, local);

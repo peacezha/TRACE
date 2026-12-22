@@ -1,14 +1,18 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { paperPageText, selectPaperPages } from '../features/workflows/paperPdf';
-import { useWorkflowText } from '../i18n';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  analyzePdfTextQuality, describeSkippedPages, extractPdfAnnotationUrls, paperPageText, selectPaperPages,
+} from '../features/workflows/paperPdf';
+import { useWorkflowLocale, useWorkflowText } from '../i18n';
 import type { Socket } from 'socket.io-client';
 import {
   Search, Plus, Sparkles, ChevronDown, ChevronRight, Play, Pencil, Trash2,
   Loader2, AlertCircle, X, GitBranch, CheckCircle2, XCircle, Circle,
   ShieldCheck, ShieldAlert, Wrench, FileText, Package, Database, FolderGit2,
-  BookOpen, AlertTriangle, Activity, Archive, RotateCcw,
+  BookOpen, AlertTriangle, Activity, Archive, RotateCcw, ArrowUp, ArrowDown, Save,
 } from 'lucide-react';
-import type { Workflow, WorkflowPaperImport, WorkflowParam, WorkflowStep } from '@/shared/workflow';
+import type {
+  PaperPdfMetadata, PaperToolCheckItem, Workflow, WorkflowPaperImport, WorkflowParam, WorkflowStep,
+} from '@/shared/workflow';
 import { WORKFLOW_CATEGORIES } from '@/shared/workflow';
 import { currentProductText } from '@/shared/branding';
 import { isPendingDisposal, workflowDisposalReason, WORKFLOW_CATALOG_CHANGED } from '@/shared/workflowCatalog';
@@ -17,12 +21,17 @@ import WorkflowStepDependencies from './WorkflowStepDependencies';
 import { stableWorkflowStepIds, validateOrderedDependencies } from '@/shared/workflowDependencies';
 import type { FlowManifest, PreflightResult } from '@/shared/flowManifest';
 import { workflowSlug } from '@/shared/flowManifest';
+import { isAIProfileConfigured, type AIProfile } from '../services/aiProfile';
+import {
+  cancelActiveLearnSession, clearLearnSessionError, consumeCompletedLearnResult,
+  runLearnSessionTask, useLearnSession,
+} from '../features/workflows/learnSessionStore';
 import {
   createWorkflow, setWorkflowLifecycle, draftWorkflow, getCachedPreflight, learnFromPaper,
   fetchWorkflowRuns, listWorkflows, mergeWorkflowRunUpdate, reconcileWorkflowRunSnapshot,
   runBelongsToWorkflow, runPreflight, updateWorkflow, type WorkflowRun,
-  listLearnDrafts, getLearnDraft, deleteLearnDraftApi, reviseLearnDraft,
-  type LearnDraftSummary,
+  listLearnDrafts, getLearnDraft, deleteLearnDraftApi, reviseLearnDraft, updateLearnDraftApi,
+  type LearnDraftSummary, type LearnFromPaperResult,
 } from '../features/workflows/api';
 
 const RUN_STATUS: Record<string, { label: string; cls: string }> = {
@@ -113,11 +122,63 @@ const emptyEditor = (): EditorState => ({
   description: '',
   keywords: '',
   params: [],
-  steps: [{ title: '', command: '' }],
+  steps: [{ id: 'step-1', title: '', command: '' }],
 });
 
+const MAX_UPLOAD_BYTES = 80 * 1024 * 1024;
+const MIN_PASTE_CHARS = 300;
+
+function isProfileReady(profile: WorkflowPanelProps['aiProfile']): boolean {
+  if (!isAIProfileConfigured(profile as AIProfile)) return false;
+  if (profile.provider === 'custom-openai' && !profile.baseUrl?.trim()) return false;
+  return true;
+}
+
+function remapEditorSteps(
+  editor: EditorState,
+  nextSteps: WorkflowStep[],
+  indexMap: Map<number, number | null>,
+  removedId?: string,
+): EditorState {
+  const cleanedSteps = nextSteps.map(step => (
+    removedId && Array.isArray(step.dependsOn)
+      ? { ...step, dependsOn: step.dependsOn.filter(dep => dep !== removedId) }
+      : step
+  ));
+  let manifest = editor.manifest;
+  if (manifest?.qcGates?.length) {
+    manifest = {
+      ...manifest,
+      qcGates: manifest.qcGates
+        .map(gate => {
+          const mapped = indexMap.get(gate.afterStep);
+          return mapped ? { ...gate, afterStep: mapped } : null;
+        })
+        .filter((gate): gate is NonNullable<typeof gate> => Boolean(gate)),
+    };
+  }
+  let paperImport = editor.paperImport;
+  if (paperImport?.unresolvedQuestions?.length) {
+    paperImport = {
+      ...paperImport,
+      unresolvedQuestions: paperImport.unresolvedQuestions.map(q => {
+        if (!q.affectsSteps?.length) return q;
+        const mapped = [...new Set(q.affectsSteps.map(n => indexMap.get(n)).filter((n): n is number => Boolean(n)))];
+        return { ...q, affectsSteps: mapped.length ? mapped : undefined };
+      }),
+    };
+  }
+  return { ...editor, steps: cleanedSteps, manifest, paperImport };
+}
+
 export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, sessionId, socket }: WorkflowPanelProps) {
+  const locale = useWorkflowLocale();
+  const isEnglish = locale === 'en-US';
+  const listSep = isEnglish ? ', ' : '、';
   const displayText = useWorkflowText();
+  const aiReady = useMemo(() => isProfileReady(aiProfile), [aiProfile]);
+  const learnSession = useLearnSession();
+
   const [workflows, setWorkflows] = useState<Workflow[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -128,28 +189,36 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
   const [catalogueBusy, setCatalogueBusy] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [editor, setEditor] = useState<EditorState | null>(null);
+  const [editorDirty, setEditorDirty] = useState(false);
+  const [confirmCloseEditor, setConfirmCloseEditor] = useState(false);
+  const [draftSaving, setDraftSaving] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const [savedQuarantineNotice, setSavedQuarantineNotice] = useState<string | null>(null);
   const [draftMode, setDraftMode] = useState(false);
   const [draftText, setDraftText] = useState('');
   const [drafting, setDrafting] = useState(false);
   const [learnMode, setLearnMode] = useState(false);
   const [learnDoi, setLearnDoi] = useState('');
+  const [learnRepoUrl, setLearnRepoUrl] = useState('');
   const [learnPasteText, setLearnPasteText] = useState('');
-  const [learning, setLearning] = useState(false);
-  const [learnStatus, setLearnStatus] = useState('');
   const [learnNotice, setLearnNotice] = useState<LearnNotice | null>(null);
   const [paperReviewConfirmed, setPaperReviewConfirmed] = useState(false);
   // 文献学习草稿箱：学习内容持久化在服务端，切走页面也能找回
   const [learnDrafts, setLearnDrafts] = useState<LearnDraftSummary[]>([]);
   const [reviseText, setReviseText] = useState('');
   const [revising, setRevising] = useState(false);
+  const [reviseElapsed, setReviseElapsed] = useState(0);
   const [reviseNote, setReviseNote] = useState('');
-  // 学习耗时秒表：整篇论文提取通常 1–3 分钟，显示已用时间避免误以为卡死
-  const [learnElapsed, setLearnElapsed] = useState(0);
+  const reviseAbortRef = useRef<AbortController | null>(null);
+  const editorRef = useRef<EditorState | null>(null);
+  editorRef.current = editor;
+  const learning = learnSession.active;
+
   useEffect(() => {
-    if (!learning) { setLearnElapsed(0); return; }
-    const timer = setInterval(() => setLearnElapsed(s => s + 1), 1000);
+    if (!revising) { setReviseElapsed(0); return; }
+    const timer = setInterval(() => setReviseElapsed(s => s + 1), 1000);
     return () => clearInterval(timer);
-  }, [learning]);
+  }, [revising]);
+
   const [saving, setSaving] = useState(false);
   const [runs, setRuns] = useState<WorkflowRun[]>([]);
   const [realtimeConnected, setRealtimeConnected] = useState(() => !!socket?.connected);
@@ -314,17 +383,90 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
     } finally { setCatalogueBusy(null); }
   };
 
+  const mutateEditor = useCallback((updater: EditorState | ((prev: EditorState | null) => EditorState | null)) => {
+    setEditor(prev => (typeof updater === 'function' ? updater(prev) : updater));
+    setEditorDirty(true);
+    setConfirmCloseEditor(false);
+    setDraftSaving('idle');
+  }, []);
+
+  const buildDraftPayload = useCallback((state: EditorState): Partial<Workflow> => ({
+    name: state.name.trim(),
+    description: state.description.trim(),
+    keywords: state.keywords.split(/[,，]/).map(k => k.trim()).filter(Boolean),
+    category: state.category?.trim() || '',
+    params: state.params.filter(p => p.name.trim()),
+    steps: stableWorkflowStepIds(state.steps).filter(s => s.title.trim() && s.command.trim()),
+    manifest: state.manifest,
+    paperImport: state.paperImport,
+    source: state.source,
+  }), []);
+
+  const persistLearnDraftEdits = useCallback(async (state: EditorState, quiet = true) => {
+    if (!state.learnDraftId) return;
+    setDraftSaving('saving');
+    try {
+      const updated = await updateLearnDraftApi(state.learnDraftId, buildDraftPayload(state));
+      setEditor(prev => (prev && prev.learnDraftId === state.learnDraftId
+        ? { ...prev, paperImport: updated.paperImport ?? prev.paperImport }
+        : prev));
+      setEditorDirty(false);
+      setDraftSaving('saved');
+    } catch (e: any) {
+      setDraftSaving('idle');
+      if (!quiet) setError(e.message || '保存草稿失败');
+    }
+  }, [buildDraftPayload]);
+
+  // Debounced autosave for learn drafts so manual edits survive navigation and close cleanly.
+  useEffect(() => {
+    if (!editor?.learnDraftId || !editorDirty || revising || saving) return;
+    const snapshot = editor;
+    const timer = setTimeout(() => { void persistLearnDraftEdits(snapshot, true); }, 1500);
+    return () => clearTimeout(timer);
+  }, [editor, editorDirty, revising, saving, persistLearnDraftEdits]);
+
+  const closeEditor = useCallback((force = false) => {
+    if (!force && editorDirty && !editor?.learnDraftId) {
+      setConfirmCloseEditor(true);
+      return;
+    }
+    reviseAbortRef.current?.abort();
+    reviseAbortRef.current = null;
+    setEditor(null);
+    setLearnNotice(null);
+    setError('');
+    setReviseText('');
+    setReviseNote('');
+    setEditorDirty(false);
+    setConfirmCloseEditor(false);
+    setDraftSaving('idle');
+  }, [editorDirty, editor?.learnDraftId]);
+
   const handleSave = async () => {
-    if (!editor) return;
+    if (!editor || revising) return;
+    const blankStepIdx = editor.steps.findIndex(s => !s.title.trim() || !s.command.trim());
+    if (blankStepIdx >= 0) {
+      setError(isEnglish
+        ? `Step ${blankStepIdx + 1} is missing a title or command. Fill it in or delete the empty step before saving.`
+        : `第 ${blankStepIdx + 1} 步缺少标题或命令，请补全或删除该空步骤后再保存`);
+      return;
+    }
     const steps = stableWorkflowStepIds(editor.steps).filter(s => s.title.trim() && s.command.trim());
     if (!editor.name.trim() || steps.length === 0) {
       setError('流程名称和至少一个有效步骤（标题+命令）必填');
       return;
     }
     try { validateOrderedDependencies(steps); }
-    catch (cause) { setError(displayText('流程依赖配置有误') + ': ' + String(cause)); return; }
+    catch (cause) {
+      const msg = cause instanceof Error ? cause.message : String(cause);
+      setError(displayText('流程依赖配置有误') + ': ' + msg);
+      return;
+    }
     if (editor.paperImport && !paperReviewConfirmed) {
-      setError('请先查看文献完整度、未匹配工具和待确认问题，并勾选“我已检查文献提取结果”');
+      setError(isEnglish
+        ? 'Please review the literature audit and check the confirmation box before saving.'
+        : '请先查看文献完整度、原始数据映射、未匹配工具和待确认问题，并勾选下方复核确认框');
       return;
     }
     setSaving(true);
@@ -344,15 +486,26 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
           : undefined,
         source: editor.source,
       };
-      if (editor.id) await updateWorkflow(editor.id, payload);
-      else await createWorkflow(payload);
-      // 学习草稿已正式入库：从草稿箱移除对应条目（未保存的草稿仍留在草稿箱可找回）
+      const saved = editor.id ? await updateWorkflow(editor.id, payload) : await createWorkflow(payload);
+      // 学习草稿已正式入库：从草稿箱移除对应条目
       if (editor.learnDraftId) {
         void deleteLearnDraftApi(editor.learnDraftId).catch(() => { /* 清理失败不影响保存 */ });
       }
+      if (saved && isPendingDisposal(saved)) {
+        setSavedQuarantineNotice(saved.name);
+      } else {
+        setSavedQuarantineNotice(null);
+      }
       setEditor(null);
       setLearnNotice(null);
+      setError('');
+      setReviseText('');
+      setReviseNote('');
+      setEditorDirty(false);
+      setConfirmCloseEditor(false);
+      setDraftSaving('idle');
       await refresh();
+      void refreshLearnDrafts();
     } catch (e: any) {
       setError(e.message);
     } finally {
@@ -361,7 +514,7 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
   };
 
   const handleDraft = async () => {
-    if (!draftText.trim() || !aiProfile.apiKey) return;
+    if (!draftText.trim() || !aiReady) return;
     setDrafting(true);
     setError('');
     try {
@@ -370,15 +523,18 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
         name: draft.name || '',
         description: draft.description || '',
         keywords: (draft.keywords || []).join(', '),
+        category: draft.category,
         params: draft.params || [],
-        steps: draft.steps?.length ? draft.steps : [{ title: '', command: '' }],
+        steps: draft.steps?.length ? stableWorkflowStepIds(draft.steps) : [{ id: 'step-1', title: '', command: '' }],
         manifest: draft.manifest,
-        // 保留草稿来源（'ai'），保存后流程标记为“AI 生成”而不是“自定义”
         source: draft.source,
       });
       setDraftMode(false);
       setDraftText('');
       setLearnNotice(null);
+      setReviseText('');
+      setReviseNote('');
+      setEditorDirty(false);
       setPaperReviewConfirmed(false);
     } catch (e: any) {
       setError(e.message || 'AI 生成失败');
@@ -388,32 +544,39 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
   };
 
   /** 把学习到的流程草稿装进编辑器；draftId 指向服务端草稿箱条目（可找回/可修订） */
-  const openLearnedDraft = (
+  const openLearnedDraft = useCallback((
     draft: Partial<Workflow>,
     notice?: {
       repoUsed: string | null;
-      softwareCheck: Array<{ name: string; status: string; hit?: string }>;
+      softwareCheck: PaperToolCheckItem[];
       paperImport: WorkflowPaperImport;
     },
     learnDraftId?: string,
   ) => {
+    const resolvedPaperImport = notice?.paperImport || draft.paperImport;
+    const resolvedSoftwareCheck = notice?.softwareCheck?.length
+      ? notice.softwareCheck
+      : (resolvedPaperImport?.softwareCheck || []);
+    const resolvedRepoUsed = notice?.repoUsed ?? resolvedPaperImport?.repoUrl ?? null;
+
     setEditor({
       name: draft.name || '',
       description: draft.description || '',
       keywords: (draft.keywords || []).join(', '),
+      category: draft.category,
       params: draft.params || [],
-      steps: draft.steps?.length ? draft.steps : [{ title: '', command: '' }],
+      steps: draft.steps?.length ? stableWorkflowStepIds(draft.steps) : [{ id: 'step-1', title: '', command: '' }],
       manifest: draft.manifest,
-      paperImport: notice?.paperImport || draft.paperImport,
+      paperImport: resolvedPaperImport,
       learnDraftId,
       source: 'ai',
     });
-    if (notice) {
+    if (resolvedPaperImport && (resolvedRepoUsed || resolvedSoftwareCheck.length > 0)) {
       setLearnNotice({
-        repoUsed: notice.repoUsed,
-        missingTools: notice.softwareCheck.filter(s => s.status === 'missing').map(s => s.name),
-        okTools: notice.softwareCheck.filter(s => s.status === 'ok').map(s => ({ name: s.name, hit: s.hit })),
-        paperImport: notice.paperImport,
+        repoUsed: resolvedRepoUsed,
+        missingTools: resolvedSoftwareCheck.filter(s => s.status === 'missing').map(s => s.name),
+        okTools: resolvedSoftwareCheck.filter(s => s.status === 'ok').map(s => ({ name: s.name, hit: s.hit })),
+        paperImport: resolvedPaperImport,
       });
     } else {
       setLearnNotice(null);
@@ -421,88 +584,185 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
     setLearnMode(false);
     setDraftMode(false);
     setLearnDoi('');
-    setLearnStatus('');
+    setLearnRepoUrl('');
+    setLearnPasteText('');
+    setError('');
+    setReviseText('');
+    setReviseNote('');
+    setEditorDirty(false);
+    setConfirmCloseEditor(false);
+    setDraftSaving('idle');
     setPaperReviewConfirmed(false);
-  };
+  }, []);
 
-  // 从 DOI 学习：后端解析 DOI → 抓全文 → LLM 提取流程
+  const applyCompletedLearnResult = useCallback((result: LearnFromPaperResult) => {
+    openLearnedDraft(
+      result.draft,
+      { repoUsed: result.repoUsed, softwareCheck: result.softwareCheck, paperImport: result.paperImport },
+      result.draftId || undefined,
+    );
+    void refreshLearnDrafts();
+  }, [openLearnedDraft]);
+
+  // 监听后台学习完成：若用户未打开编辑器则直接载入草稿；若正在编辑其他流程则保留提示条不覆盖。
+  useEffect(() => {
+    if (!learnSession.completedResult) return;
+    if (!editorRef.current) {
+      const consumed = consumeCompletedLearnResult();
+      if (consumed) applyCompletedLearnResult(consumed);
+    } else {
+      void refreshLearnDrafts();
+    }
+  }, [learnSession.completedResult, applyCompletedLearnResult]);
+
+  // 从 DOI 学习：后端解析 DOI → 抓开放全文 → SSE 实时阶段进度 → LLM 提取流程
   const handleLearnDoi = async () => {
-    if (!learnDoi.trim() || !aiProfile.apiKey) return;
-    setLearning(true);
+    if (!learnDoi.trim() || !aiReady || learning) return;
     setError('');
-    setLearnStatus('正在解析 DOI 并获取全文…');
-    try {
-      const { draft, draftId, source, paperChars, repoUsed, softwareCheck, paperImport } = await learnFromPaper({ doi: learnDoi.trim() }, aiProfile);
-      setLearnStatus(`已学习 ${source}（${Math.round(paperChars / 1000)}k 字符），草稿已保存到学习草稿箱`);
-      openLearnedDraft(draft, { repoUsed, softwareCheck, paperImport }, draftId || undefined);
-      void refreshLearnDrafts();
-    } catch (e: any) {
-      setLearnStatus('');
-      setError(e.message || '文献学习失败');
-    } finally {
-      setLearning(false);
-    }
+    clearLearnSessionError();
+    const doiTrimmed = learnDoi.trim();
+    const repoTrimmed = learnRepoUrl.trim() || undefined;
+    await runLearnSessionTask(
+      `DOI ${doiTrimmed}`,
+      isEnglish ? 'Resolving DOI and fetching full text…' : '正在解析 DOI 并获取全文…',
+      ({ signal, setProgress }) => learnFromPaper(
+        { doi: doiTrimmed, ...(repoTrimmed ? { repoUrl: repoTrimmed } : {}) },
+        aiProfile,
+        { signal, onProgress: setProgress },
+      ),
+      isEnglish ? 'Literature learning failed' : '文献学习失败',
+    );
   };
 
-  // 从 PDF 学习：前端 pdfjs 提取文本（前 50 页）→ 后端 LLM 提取流程
-  const handleLearnPdf = async (file: File) => {
-    if (!aiProfile.apiKey) return;
-    setLearning(true);
-    setError('');
-    setLearnStatus('正在解析 PDF…');
-    try {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      const pdfjs = await import('pdfjs-dist');
-      pdfjs.GlobalWorkerOptions.workerSrc = new URL(
-        'pdfjs-dist/build/pdf.worker.min.mjs',
-        import.meta.url,
-      ).toString();
-      const loadingTask = pdfjs.getDocument({ data: bytes });
-      const doc = await loadingTask.promise;
-      const parts: string[] = [];
-      // Retain the beginning and the tail, but concatenate in original page order.
-      const totalPages = doc.numPages;
-      const pageNumbers = selectPaperPages(totalPages);
-      try {
-        for (const p of pageNumbers) {
-          const page = await doc.getPage(p);
-          const content = await page.getTextContent();
-          parts.push(`[Page ${p}]\n${paperPageText(content.items).slice(0, 20_000)}`);
-          page.cleanup();
-        }
-      } finally { await loadingTask.destroy(); }
-      const paperText = parts.join('\n');
-      if (paperText.length < 800) throw new Error('PDF 提取的文本太少（可能是扫描件图片型 PDF）');
-      setLearnStatus(`已按页序读取 ${pageNumbers.length}/${totalPages} 页，提取 ${Math.round(paperText.length / 1000)}k 字符，正在核对方法与数据来源…`);
-      const { draft, draftId, repoUsed, softwareCheck, paperImport } = await learnFromPaper({ paperText }, aiProfile);
-      openLearnedDraft(draft, { repoUsed, softwareCheck, paperImport }, draftId || undefined);
-      void refreshLearnDrafts();
-    } catch (e: any) {
-      setLearnStatus('');
-      setError(e.message || 'PDF 学习失败');
-    } finally {
-      setLearning(false);
+  // 从 PDF / 补充材料学习：前端 pdfjs 双栏重排提取 + 注解链接提取 + 密度校验 → SSE 提取流程
+  const handleLearnPdf = async (files: FileList | File[]) => {
+    const fileArr = Array.from(files);
+    if (!fileArr.length || !aiReady || learning) return;
+    const totalBytes = fileArr.reduce((sum, f) => sum + f.size, 0);
+    if (totalBytes > MAX_UPLOAD_BYTES) {
+      setError(isEnglish
+        ? `Selected files total ${Math.round(totalBytes / 1024 / 1024)} MB (limit 80 MB). Please upload the main paper PDF or paste Methods text.`
+        : `所选文件总大小 ${Math.round(totalBytes / 1024 / 1024)} MB，超过 80 MB 保护上限；请单独上传主论文 PDF 或直接粘贴方法学文本。`);
+      return;
     }
+    setError('');
+    clearLearnSessionError();
+    const repoTrimmed = learnRepoUrl.trim() || undefined;
+    const label = fileArr.length === 1 ? fileArr[0].name : `${fileArr[0].name} (+${fileArr.length - 1})`;
+
+    await runLearnSessionTask(
+      label,
+      isEnglish ? 'Parsing PDF pages…' : '正在解析 PDF…',
+      async ({ signal, setStatus, setProgress }) => {
+        const parts: string[] = [];
+        const rawPageBodies: string[] = [];
+        const annotationUrls = new Set<string>();
+        let totalPages = 0;
+        let pagesRead = 0;
+        let skippedRanges: string[] = [];
+
+        for (const file of fileArr) {
+          if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+          if (/\.pdf$/i.test(file.name) || file.type === 'application/pdf') {
+            const bytes = new Uint8Array(await file.arrayBuffer());
+            const pdfjs = await import('pdfjs-dist');
+            pdfjs.GlobalWorkerOptions.workerSrc = new URL(
+              'pdfjs-dist/build/pdf.worker.min.mjs',
+              import.meta.url,
+            ).toString();
+            const loadingTask = pdfjs.getDocument({ data: bytes, useSystemFonts: true });
+            const doc = await loadingTask.promise;
+            const fileTotal = doc.numPages;
+            const pageNumbers = selectPaperPages(fileTotal);
+            totalPages += fileTotal;
+            pagesRead += pageNumbers.length;
+            const fileSkipped = describeSkippedPages(fileTotal, pageNumbers);
+            if (fileSkipped.length) {
+              skippedRanges = [...skippedRanges, ...fileSkipped.map(r => (fileArr.length > 1 ? `${file.name}:${r}` : r))];
+            }
+            try {
+              for (let idx = 0; idx < pageNumbers.length; idx++) {
+                if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+                const p = pageNumbers[idx];
+                setStatus(isEnglish
+                  ? `Parsing ${file.name} (${idx + 1}/${pageNumbers.length} pages)…`
+                  : `正在解析 ${file.name}（第 ${idx + 1}/${pageNumbers.length} 页）…`);
+                const page = await doc.getPage(p);
+                const content = await page.getTextContent();
+                const pageText = paperPageText(content.items).slice(0, 20_000);
+                rawPageBodies.push(pageText);
+                parts.push(`[Page ${p}]\n${pageText}`);
+                try {
+                  const annots = await page.getAnnotations();
+                  for (const url of extractPdfAnnotationUrls(annots)) annotationUrls.add(url);
+                } catch { /* annotation extraction is best-effort */ }
+                page.cleanup();
+              }
+            } finally {
+              await loadingTask.destroy();
+            }
+          } else {
+            // Plain text / markdown supplementary Methods file
+            const textContent = (await file.text()).slice(0, 120_000);
+            if (textContent.trim()) {
+              rawPageBodies.push(textContent);
+              parts.push(`[Supplement: ${file.name}]\n${textContent}`);
+            }
+          }
+        }
+
+        const quality = analyzePdfTextQuality(rawPageBodies);
+        if (quality.likelyScanned) {
+          throw new Error(isEnglish
+            ? 'Too little text extracted. The PDF may contain scanned images without selectable text.'
+            : 'PDF 提取的文本太少（可能是扫描件图片型 PDF）');
+        }
+        if (annotationUrls.size > 0) {
+          parts.push(`\nData and Code Availability Links (PDF annotations)\n${[...annotationUrls].join('\n')}`);
+        }
+        const paperText = parts.join('\n');
+        const pdfMeta: PaperPdfMetadata | undefined = totalPages > 0
+          ? { pagesRead, totalPages, ...(skippedRanges.length ? { skippedRanges } : {}) }
+          : undefined;
+        setStatus(isEnglish
+          ? `Read ${pagesRead}/${totalPages || 1} pages (${Math.round(paperText.length / 1000)}k chars). Auditing methods and data sources…`
+          : `已按页序读取 ${pagesRead}/${totalPages || 1} 页，提取 ${Math.round(paperText.length / 1000)}k 字符，正在核对方法与数据来源…`);
+
+        return learnFromPaper(
+          {
+            paperText,
+            ...(repoTrimmed ? { repoUrl: repoTrimmed } : {}),
+            ...(pdfMeta ? { pdfMeta } : {}),
+          },
+          aiProfile,
+          { signal, onProgress: setProgress },
+        );
+      },
+      isEnglish ? 'Could not learn from PDF' : 'PDF 学习失败',
+    );
   };
 
   // 从粘贴的方法学文本学习：只贴生信分析部分可避免湿实验内容混入流程
   const handleLearnPaste = async () => {
     const text = learnPasteText.trim();
-    if (text.length < 100 || !aiProfile.apiKey) return;
-    setLearning(true);
+    if (text.length < MIN_PASTE_CHARS || !aiReady || learning) return;
     setError('');
-    setLearnStatus('AI 正在从粘贴文本学习…');
-    try {
-      const { draft, draftId, repoUsed, softwareCheck, paperImport } = await learnFromPaper({ paperText: text, pasteSource: 'paste' }, aiProfile);
-      setLearnStatus(`已学习粘贴文本（${Math.round(text.length / 1000)}k 字符），草稿已保存到学习草稿箱`);
-      openLearnedDraft(draft, { repoUsed, softwareCheck, paperImport }, draftId || undefined);
-      void refreshLearnDrafts();
-    } catch (e: any) {
-      setLearnStatus('');
-      setError(e.message || '粘贴文本学习失败');
-    } finally {
-      setLearning(false);
-    }
+    clearLearnSessionError();
+    const repoTrimmed = learnRepoUrl.trim() || undefined;
+    await runLearnSessionTask(
+      isEnglish ? 'Pasted Methods' : '粘贴的方法学文本',
+      isEnglish ? 'Learning from pasted text…' : 'AI 正在从粘贴文本学习…',
+      ({ signal, setProgress }) => learnFromPaper(
+        {
+          paperText: text,
+          pasteSource: 'paste',
+          ...(repoTrimmed ? { repoUrl: repoTrimmed } : {}),
+        },
+        aiProfile,
+        { signal, onProgress: setProgress },
+      ),
+      isEnglish ? 'Could not learn from pasted text' : '粘贴文本学习失败',
+    );
   };
 
   // ─── 学习草稿箱：持久化在学习面板，切走页面后仍可找回 ───
@@ -513,6 +773,10 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
   }, []);
 
   useEffect(() => {
+    void refreshLearnDrafts();
+  }, [refreshLearnDrafts]);
+
+  useEffect(() => {
     if (learnMode) void refreshLearnDrafts();
   }, [learnMode, refreshLearnDrafts]);
 
@@ -520,11 +784,17 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
     setError('');
     try {
       const entry = await getLearnDraft(id);
-      openLearnedDraft(entry.draft, undefined, entry.id);
-      setLearnNotice(null);
+      const paperImport = entry.draft.paperImport;
+      openLearnedDraft(
+        entry.draft,
+        paperImport ? {
+          repoUsed: entry.repoUrl || paperImport.repoUrl || null,
+          softwareCheck: entry.softwareCheck || paperImport.softwareCheck || [],
+          paperImport,
+        } : undefined,
+        entry.id,
+      );
       setLearnMode(false);
-      setReviseNote('');
-      setReviseText('');
     } catch (e: any) {
       setError(e.message || '打开学习草稿失败');
     }
@@ -539,32 +809,50 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
     }
   };
 
-  /** 与 AI 交流修订：把用户的修改意见发给服务端，草稿箱条目原地更新 */
+  /** 与 AI 交流修订：带上当前手动改动发给服务端，支持取消，草稿箱条目原地更新 */
   const handleRevise = async () => {
-    if (!editor?.learnDraftId || !reviseText.trim() || !aiProfile.apiKey) return;
+    if (!editor?.learnDraftId || !reviseText.trim() || !aiReady || revising) return;
+    const targetDraftId = editor.learnDraftId;
+    const currentDraft = buildDraftPayload(editor);
+    const abortController = new AbortController();
+    reviseAbortRef.current = abortController;
     setRevising(true);
     setError('');
     setReviseNote('');
     try {
-      const { draft, revisionNote, paperImport } = await reviseLearnDraft(editor.learnDraftId, reviseText.trim(), aiProfile);
-      setEditor({
-        ...editor,
-        name: draft.name ?? editor.name,
-        description: draft.description ?? editor.description,
-        keywords: (draft.keywords || []).join(', '),
-        params: draft.params || [],
-        steps: draft.steps?.length ? draft.steps : editor.steps,
-        manifest: draft.manifest ?? editor.manifest,
-        paperImport: paperImport || editor.paperImport,
+      const { draft, revisionNote, paperImport } = await reviseLearnDraft(
+        targetDraftId,
+        reviseText.trim(),
+        aiProfile,
+        { currentDraft, signal: abortController.signal },
+      );
+      setEditor(prev => {
+        if (!prev || prev.learnDraftId !== targetDraftId) return prev;
+        return {
+          ...prev,
+          name: draft.name ?? prev.name,
+          description: draft.description ?? prev.description,
+          keywords: (draft.keywords || []).join(', '),
+          category: draft.category ?? prev.category,
+          params: draft.params || [],
+          steps: draft.steps?.length ? stableWorkflowStepIds(draft.steps) : prev.steps,
+          manifest: draft.manifest ?? prev.manifest,
+          paperImport: paperImport || prev.paperImport,
+        };
       });
+      setEditorDirty(false);
+      setDraftSaving('saved');
       setReviseNote(revisionNote || '已按反馈修订，请复核改动。');
       setReviseText('');
       // 修订会改变审计结论，要求重新勾选复核
       setPaperReviewConfirmed(false);
       void refreshLearnDrafts();
     } catch (e: any) {
-      setError(e.message || '修订失败，草稿保持原样');
+      if (!abortController.signal.aborted) {
+        setError(e.message || '修订失败，草稿保持原样');
+      }
     } finally {
+      if (reviseAbortRef.current === abortController) reviseAbortRef.current = null;
       setRevising(false);
     }
   };
@@ -572,20 +860,106 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
   // ─── 编辑器视图 ───
   if (editor) {
     const editableManifest: FlowManifest = editor.manifest ?? { software: [], references: [], qcGates: [] };
-    const setManifest = (manifest: FlowManifest) => setEditor({ ...editor, manifest });
+    const setManifest = (manifest: FlowManifest) => mutateEditor(prev => (prev ? { ...prev, manifest } : prev));
     const paperAudit = editor.paperImport;
     const paperReadiness = paperAudit?.quality.readiness === 'ready_for_review'
       ? '结构较完整，仍需人工复核'
       : paperAudit?.quality.readiness === 'needs_input'
         ? '有缺口，需要补充/确认'
         : '证据不足，不建议直接运行';
+    const effectiveRepoUrl = learnNotice?.repoUsed || paperAudit?.repoUrl || null;
+    const effectiveSoftwareCheck: PaperToolCheckItem[] = paperAudit?.softwareCheck?.length
+      ? paperAudit.softwareCheck
+      : learnNotice
+        ? [
+          ...learnNotice.okTools.map(t => ({ name: t.name, status: 'ok' as const, hit: t.hit })),
+          ...learnNotice.missingTools.map(name => ({ name, status: 'missing' as const })),
+        ]
+        : [];
+    const okTools = effectiveSoftwareCheck.filter(t => t.status === 'ok');
+    const missingTools = effectiveSoftwareCheck.filter(t => t.status === 'missing');
+    const moveStep = (index: number, delta: -1 | 1) => {
+      const target = index + delta;
+      if (target < 0 || target >= editor.steps.length) return;
+      const ordered = stableWorkflowStepIds(editor.steps, true);
+      const next = [...ordered];
+      [next[index], next[target]] = [next[target], next[index]];
+      const indexMap = new Map<number, number | null>();
+      for (let idx = 0; idx < ordered.length; idx++) {
+        if (idx === index) indexMap.set(idx + 1, target + 1);
+        else if (idx === target) indexMap.set(idx + 1, index + 1);
+        else indexMap.set(idx + 1, idx + 1);
+      }
+      mutateEditor(prev => (prev ? remapEditorSteps(prev, next, indexMap) : prev));
+    };
+    const deleteStep = (index: number) => {
+      const ordered = stableWorkflowStepIds(editor.steps, true);
+      const removedId = ordered[index]?.id;
+      const next = ordered.filter((_, j) => j !== index);
+      const indexMap = new Map<number, number | null>();
+      let newPos = 0;
+      for (let idx = 0; idx < ordered.length; idx++) {
+        if (idx === index) {
+          indexMap.set(idx + 1, null);
+        } else {
+          newPos++;
+          indexMap.set(idx + 1, newPos);
+        }
+      }
+      mutateEditor(prev => (prev ? remapEditorSteps(prev, next, indexMap, removedId) : prev));
+    };
+
     return (
       <div className="flex-1 overflow-y-auto flex flex-col p-3 space-y-3">
-        <div className="flex items-center justify-between shrink-0">
-          <h3 className="text-sm font-medium text-scholar-100">{editor.id ? '编辑流程' : '新建流程'}</h3>
-          <button onClick={() => { setEditor(null); setLearnNotice(null); }} className="btn-icon" aria-label="返回"><X className="w-4 h-4" /></button>
+        <div className="flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <h3 className="text-sm font-medium text-scholar-100">{editor.id ? '编辑流程' : '新建流程'}</h3>
+            {editor.learnDraftId && (
+              <span className="text-[10px] text-scholar-400">
+                {draftSaving === 'saving' ? '保存中…' : draftSaving === 'saved' ? '草稿已自动保存' : ''}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1">
+            {editor.learnDraftId && (
+              <button
+                type="button"
+                disabled={draftSaving === 'saving' || revising}
+                onClick={() => void persistLearnDraftEdits(editor, false)}
+                className="btn-ghost !px-2 !py-1 !text-[10px]"
+                title="保存手动修改到草稿箱并刷新审计"
+              >
+                <Save className="w-3 h-3" /> 保存草稿
+              </button>
+            )}
+            <button onClick={() => closeEditor(false)} className="btn-icon" aria-label="返回"><X className="w-4 h-4" /></button>
+          </div>
         </div>
-        {error && <p className="text-xs text-red-600 flex items-center gap-1 shrink-0"><AlertCircle className="w-3 h-3" />{error}</p>}
+        {confirmCloseEditor && (
+          <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2 flex items-center justify-between gap-2 text-xs shrink-0">
+            <span className="text-amber-300">有未保存修改，确定放弃并返回？</span>
+            <div className="flex gap-1.5 shrink-0">
+              <button type="button" onClick={() => setConfirmCloseEditor(false)} className="btn-ghost !px-2 !py-0.5 !text-[11px]">继续编辑</button>
+              <button type="button" onClick={() => closeEditor(true)} className="btn-primary !px-2 !py-0.5 !text-[11px] !bg-amber-600">确认放弃</button>
+            </div>
+          </div>
+        )}
+        {learnSession.completedResult && (
+          <div className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 p-2 flex items-center justify-between gap-2 text-xs shrink-0">
+            <span className="text-emerald-400">后台文献学习已完成，点击打开草稿</span>
+            <button
+              type="button"
+              onClick={() => {
+                const consumed = consumeCompletedLearnResult();
+                if (consumed) applyCompletedLearnResult(consumed);
+              }}
+              className="btn-primary !px-2.5 !py-1 !text-[11px] shrink-0"
+            >
+              打开
+            </button>
+          </div>
+        )}
+        {error && <p className="text-xs text-red-600 flex items-center gap-1 shrink-0"><AlertCircle className="w-3 h-3 shrink-0" />{error}</p>}
         {editor.learnDraftId && (
           <div className="rounded-lg border border-accent/25 bg-accent/5 p-2.5 space-y-1.5 shrink-0">
             <p className="text-[11px] font-medium text-scholar-200 flex items-center gap-1.5">
@@ -594,27 +968,48 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
             <textarea value={reviseText} onChange={e => setReviseText(e.target.value)} rows={2}
               placeholder="例如：第 3 步不应该用 SPP，改成 MACS2 callpeak；或：比对步骤加上 MAPQ≥30 过滤"
               className="w-full bg-scholar-950 border border-scholar-600 rounded-lg px-2.5 py-1.5 text-[11px] focus:outline-none focus:ring-2 focus:ring-accent/50 resize-none" />
-            <div className="flex items-center gap-2">
-              <button onClick={() => void handleRevise()} disabled={revising || !reviseText.trim() || !aiProfile.apiKey}
+            <div className="flex items-center flex-wrap gap-2">
+              <button onClick={() => void handleRevise()} disabled={revising || !reviseText.trim() || !aiReady}
                 className="btn-primary !px-2.5 !py-1 !text-[11px]">
-                {revising ? <><Loader2 className="w-3 h-3 animate-spin" /> 修订中…</> : '让 AI 修改'}
+                {revising ? <><Loader2 className="w-3 h-3 animate-spin" /> 修订中…{reviseElapsed > 0 ? ` (${reviseElapsed}s)` : ''}</> : '让 AI 修改'}
               </button>
+              {revising && (
+                <button
+                  type="button"
+                  onClick={() => { reviseAbortRef.current?.abort(); }}
+                  className="btn-ghost !px-2 !py-1 !text-[11px] !text-amber-500"
+                >
+                  取消修订
+                </button>
+              )}
               {reviseNote && <span className="text-[10px] text-emerald-500">{reviseNote}</span>}
             </div>
-            <p className="text-[10px] text-scholar-500">只改你指出的问题，其余步骤原样保留；修订后质量审计会重新计算，需重新勾选复核。</p>
+            <p className="text-[10px] text-scholar-500">只改你指出的问题，当前手动编辑会自动带入；修订后质量审计会重新计算，需重新勾选复核。</p>
           </div>
         )}
-        {learnNotice && (
-          <div className="text-[11px] rounded-lg border border-accent/20 bg-accent/5 p-2 space-y-0.5 shrink-0">
-            {learnNotice.repoUsed && (
-              <p className="text-scholar-300">已参考代码仓库：<code className="text-accent/90">{learnNotice.repoUsed}</code>（论文与代码参数冲突会标记待核对）{editor.paperImport?.repoCommit && <span className="ml-1" title={editor.paperImport.repoCommit}>版本：{editor.paperImport.repoCommit.slice(0, 12)}</span>}</p>
+        {(effectiveRepoUrl || okTools.length > 0 || missingTools.length > 0) && (
+          <div className="text-[11px] rounded-lg border border-accent/20 bg-accent/5 p-2 space-y-1 shrink-0">
+            {effectiveRepoUrl && (
+              <p className="text-scholar-300">
+                已参考代码仓库：<code className="text-accent/90 break-all">{effectiveRepoUrl}</code>（论文与代码参数冲突会标记待核对）
+                {paperAudit?.repoCommit && <span className="ml-1" title={paperAudit.repoCommit}><span>版本：</span>{paperAudit.repoCommit.slice(0, 12)}</span>}
+              </p>
             )}
-            {learnNotice.okTools.length > 0 && (
-              <p className="text-emerald-500">Bioconda 已收录：{learnNotice.okTools.map(t => t.hit && t.hit !== t.name.toLowerCase() ? `${t.name}→${t.hit}` : t.name).join('、')}</p>
+            {(paperAudit?.repoFiles?.length ?? 0) > 0 && (
+              <p className="text-[10px] text-scholar-400 break-all">
+                <span>配套仓库文件：</span>{paperAudit!.repoFiles!.join(listSep)}
+              </p>
             )}
-            {learnNotice.missingTools.length > 0 && (
-              <p className="text-amber-500 flex items-center gap-1"><AlertTriangle className="w-3 h-3" />
-                以下工具名未在 Bioconda 收录，请确认：{learnNotice.missingTools.join('、')}
+            {okTools.length > 0 && (
+              <p className="text-emerald-500">
+                <span>Bioconda 已收录：</span>
+                {okTools.map(t => t.hit && t.hit !== 'runtime' && t.hit !== t.name.toLowerCase() ? `${t.name}→${t.hit}` : t.name).join(listSep)}
+              </p>
+            )}
+            {missingTools.length > 0 && (
+              <p className="text-amber-500 flex items-center gap-1">
+                <AlertTriangle className="w-3 h-3 shrink-0" />
+                <span><span>以下工具名未在 Bioconda 收录，请确认：</span>{missingTools.map(t => t.name).join(listSep)}</span>
               </p>
             )}
           </div>
@@ -629,8 +1024,23 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
                 {paperAudit.quality.score}/100 · {paperReadiness}
               </span>
             </div>
-            <p className="text-scholar-400">来源：{paperAudit.sourceLabel}{paperAudit.doi ? ` · DOI ${paperAudit.doi}` : ''}</p>
-            {paperAudit.primaryPath && <p className="text-scholar-300">主路径：{paperAudit.primaryPath}</p>}
+            <p className="text-scholar-400">
+              <span>来源：</span>{paperAudit.sourceLabel}{paperAudit.doi ? ` · DOI ${paperAudit.doi}` : ''}
+              {paperAudit.quality.totalSteps > 0 && (
+                <span> · <span>有依据步骤：</span>{paperAudit.quality.supportedSteps}/{paperAudit.quality.totalSteps}</span>
+              )}
+            </p>
+            {paperAudit.methodSections.length > 0 && (
+              <p className="text-[10px] text-scholar-400">
+                <span>已定位方法章节：</span>{paperAudit.methodSections.join(listSep)}
+              </p>
+            )}
+            {paperAudit.pdfMeta?.skippedRanges && paperAudit.pdfMeta.skippedRanges.length > 0 && (
+              <p className="text-[10px] text-amber-500">
+                PDF: {paperAudit.pdfMeta.pagesRead}/{paperAudit.pdfMeta.totalPages} · skipped {paperAudit.pdfMeta.skippedRanges.join(', ')}
+              </p>
+            )}
+            {paperAudit.primaryPath && <p className="text-scholar-300"><span>主路径：</span>{paperAudit.primaryPath}</p>}
             {paperAudit.reproducibility && (
               <div className="grid grid-cols-3 gap-1 text-center text-[9px]">
                 <div className="rounded bg-scholar-950/80 px-1 py-1 text-scholar-400">
@@ -667,22 +1077,45 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
                 {paperAudit.quality.blockers.map((item, index) => <p key={index} className="text-red-400">• {item}</p>)}
               </div>
             )}
+            {paperAudit.quality.warnings.length > 0 && (
+              <div>
+                <p className="text-amber-500 font-medium">注意事项与审计警告</p>
+                {paperAudit.quality.warnings.map((item, index) => <p key={index} className="text-amber-400/90">• {item}</p>)}
+              </div>
+            )}
             {paperAudit.unresolvedQuestions.length > 0 && (
               <div>
                 <p className="text-amber-500 font-medium">待确认问题</p>
                 {paperAudit.unresolvedQuestions.map((item, index) => (
-                  <p key={index} className="text-scholar-300">• {item.question}{item.affectsSteps?.length ? `（影响步骤 ${item.affectsSteps.join('、')}）` : ''}</p>
+                  <p key={index} className="text-scholar-300 flex items-start gap-1">
+                    <span className={`text-[9px] px-1 rounded shrink-0 mt-0.5 ${item.blocking ? 'bg-red-500/15 text-red-400' : 'bg-scholar-700 text-scholar-400'}`}>
+                      {item.blocking ? '阻断' : '提示'}
+                    </span>
+                    <span>{item.question}{item.affectsSteps?.length ? ` (${item.affectsSteps.join(', ')})` : ''}</span>
+                  </p>
                 ))}
               </div>
             )}
             {(paperAudit.rawData?.length ?? 0) > 0 && (
               <details open>
-                <summary className="text-scholar-300 font-medium cursor-pointer">原始数据与样本映射（{paperAudit.rawData!.length}）</summary>
+                <summary className="text-scholar-300 font-medium cursor-pointer">
+                  <span>原始数据与样本映射（</span>{paperAudit.rawData!.length}{isEnglish ? ')' : '）'}
+                </summary>
                 <div className="mt-1 space-y-1 max-h-48 overflow-y-auto">
                   {paperAudit.rawData!.map((item, index) => (
-                    <div key={`${item.id}-${index}`} className="rounded bg-scholar-950/70 px-1.5 py-1 text-scholar-300">
-                      <p><span className="text-accent/90">{item.id}</span> {item.sampleName || item.sampleAccession || '未标明样本'}{item.condition ? ` · ${item.condition}` : ''}{item.replicate ? ` · 重复 ${item.replicate}` : ''}</p>
+                    <div key={`${item.id}-${index}`} className="rounded bg-scholar-950/70 px-1.5 py-1 text-scholar-300 space-y-0.5">
+                      <p>
+                        <span className="text-accent/90">{item.id}</span> {item.sampleName || item.sampleAccession || '未标明样本'}
+                        {item.assay ? ` · ${item.assay}` : ''}{item.layout ? ` · ${item.layout}` : ''}
+                        {item.condition ? ` · ${item.condition}` : ''}{item.replicate ? ` · 重复 ${item.replicate}` : ''}
+                      </p>
                       <p className="text-scholar-400 break-all">{[item.repository, item.projectAccession, item.sampleAccession, ...item.runAccessions, ...item.files].filter(Boolean).join(' · ') || '缺少 accession/原始文件定位'}</p>
+                      {item.evidence && (
+                        <details className="text-[10px] text-scholar-500">
+                          <summary className="cursor-pointer">原文证据</summary>
+                          <p className="mt-0.5 break-all whitespace-pre-wrap">{item.evidence}</p>
+                        </details>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -691,14 +1124,17 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
             {(paperAudit.parameterEvidence?.length ?? 0) > 0 && (
               <details>
                 <summary className="text-scholar-300 font-medium cursor-pointer">
-                  论文参数证据（{paperAudit.parameterEvidence!.filter(item => item.covered).length}/{paperAudit.parameterEvidence!.length} 已纳入）
+                  <span>论文参数证据（</span>{paperAudit.parameterEvidence!.filter(item => item.covered).length}/{paperAudit.parameterEvidence!.length} <span>已纳入）</span>
                 </summary>
                 <div className="mt-1 space-y-1 max-h-48 overflow-y-auto">
                   {paperAudit.parameterEvidence!.map((item, index) => (
-                    <div key={`${item.id}-${index}`} className="flex gap-1.5 rounded bg-scholar-950/70 px-1.5 py-1">
-                      <span className={item.covered ? 'text-emerald-500' : 'text-red-500'}>{item.covered ? '已纳入' : '未纳入'}</span>
-                      <span className="text-scholar-200">{item.name} = {item.value}</span>
-                      {item.appliesTo && <span className="text-scholar-500 ml-auto">{item.appliesTo}</span>}
+                    <div key={`${item.id}-${index}`} className="rounded bg-scholar-950/70 px-1.5 py-1 space-y-0.5">
+                      <div className="flex gap-1.5">
+                        <span className={item.covered ? 'text-emerald-500' : 'text-red-500'}>{item.covered ? '已纳入' : '未纳入'}</span>
+                        <span className="text-scholar-200">{item.name} = {item.value}</span>
+                        {item.appliesTo && <span className="text-scholar-500 ml-auto">{item.appliesTo}</span>}
+                      </div>
+                      {item.evidence && <p className="text-[10px] text-scholar-500 break-words">{item.evidence}</p>}
                     </div>
                   ))}
                 </div>
@@ -709,12 +1145,19 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
                 <p className="text-scholar-300 font-medium">论文 ↔ 代码工具对照（CoPaLink 思路）</p>
                 <div className="mt-1 space-y-1">
                   {paperAudit.toolLinks.map((link, index) => (
-                    <div key={`${link.canonicalName}-${index}`} className="flex items-center gap-1.5 rounded bg-scholar-950/70 px-1.5 py-1">
-                      <span className={link.status === 'matched' ? 'text-emerald-500' : 'text-amber-500'}>
-                        {link.status === 'matched' ? '已匹配' : link.status === 'paper_only' ? '仅论文' : link.status === 'code_only' ? '仅代码' : '未验证'}
-                      </span>
-                      <span className="text-scholar-200">{link.paperMention || '—'} ↔ {link.codeMention || '—'}</span>
-                      {link.knowledgeBase && <span className="text-scholar-500 ml-auto">{link.knowledgeBase}</span>}
+                    <div key={`${link.canonicalName}-${index}`} className="rounded bg-scholar-950/70 px-1.5 py-1 space-y-0.5">
+                      <div className="flex items-center gap-1.5">
+                        <span className={link.status === 'matched' ? 'text-emerald-500' : 'text-amber-500'}>
+                          {link.status === 'matched' ? '已匹配' : link.status === 'paper_only' ? '仅论文' : link.status === 'code_only' ? '仅代码' : '未验证'}
+                        </span>
+                        <span className="text-scholar-200">{link.paperMention || '—'} ↔ {link.codeMention || '—'}</span>
+                        {link.knowledgeBase && <span className="text-scholar-500 ml-auto">{link.knowledgeBase}</span>}
+                      </div>
+                      {(link.paperSection || link.codePath) && (
+                        <p className="text-[9px] text-scholar-500 break-all">
+                          {[link.paperSection, link.codePath].filter(Boolean).join(' · ')}
+                        </p>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -722,7 +1165,9 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
             )}
             {paperAudit.excludedBranches.length > 0 && (
               <details>
-                <summary className="text-scholar-300 cursor-pointer">未混入主流程的对照/替代分支（{paperAudit.excludedBranches.length}）</summary>
+                <summary className="text-scholar-300 cursor-pointer">
+                  <span>未混入主流程的对照/替代分支（</span>{paperAudit.excludedBranches.length}{isEnglish ? ')' : '）'}
+                </summary>
                 {paperAudit.excludedBranches.map((item, index) => <p key={index} className="text-scholar-400 mt-0.5">• {item}</p>)}
               </details>
             )}
@@ -733,50 +1178,64 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
           </div>
         )}
 
-        <input value={editor.source === 'builtin' ? displayText(editor.name) : editor.name} onChange={e => setEditor({ ...editor, name: e.target.value })}
+        <input value={editor.source === 'builtin' ? displayText(editor.name) : editor.name} onChange={e => mutateEditor({ ...editor, name: e.target.value })}
           placeholder="流程名称 *" className="w-full bg-scholar-950 border border-scholar-600 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-accent/50 focus:border-accent" />
-        <input value={editor.source === 'builtin' ? displayText(editor.description) : editor.description} onChange={e => setEditor({ ...editor, description: e.target.value })}
+        <input value={editor.source === 'builtin' ? displayText(editor.description) : editor.description} onChange={e => mutateEditor({ ...editor, description: e.target.value })}
           placeholder="一句话描述用途" className="w-full bg-scholar-950 border border-scholar-600 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-accent/50 focus:border-accent" />
-        <input value={editor.source === 'builtin' ? editor.keywords.split(/[,，]/).map(k => displayText(k.trim())).join(', ') : editor.keywords} onChange={e => setEditor({ ...editor, keywords: e.target.value })}
+        <input value={editor.source === 'builtin' ? editor.keywords.split(/[,，]/).map(k => displayText(k.trim())).join(', ') : editor.keywords} onChange={e => mutateEditor({ ...editor, keywords: e.target.value })}
           placeholder="触发关键词，用逗号分隔（如：转录组, rnaseq, 质控）" className="w-full bg-scholar-950 border border-scholar-600 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-accent/50 focus:border-accent" />
-        <CategoryPicker value={editor.category} onChange={category => setEditor({ ...editor, category })} />
+        <CategoryPicker value={editor.category} onChange={category => mutateEditor({ ...editor, category })} />
 
         {/* 参数 */}
         <div className="space-y-1.5">
           <div className="flex items-center justify-between">
             <span className="text-xs text-scholar-300">参数（命令里用 {'{{参数名}}'} 占位）</span>
-            <button onClick={() => setEditor({ ...editor, params: [...editor.params, { name: '', label: '' }] })}
+            <button onClick={() => mutateEditor({ ...editor, params: [...editor.params, { name: '', label: '' }] })}
               className="text-xs text-accent hover:underline">+ 参数</button>
           </div>
           {editor.params.map((p, i) => (
-            <div key={i} className="flex gap-1.5">
-              <input value={p.name} placeholder="参数名" onChange={e => {
-                const params = [...editor.params]; params[i] = { ...p, name: e.target.value };
-                setEditor({ ...editor, params });
-              }} className="w-24 bg-scholar-950 border border-scholar-600 rounded px-2 py-1 text-xs focus:outline-none" />
-              <input value={editor.source === 'builtin' ? displayText(p.label) : p.label} placeholder="说明" onChange={e => {
-                const params = [...editor.params]; params[i] = { ...p, label: e.target.value };
-                setEditor({ ...editor, params });
-              }} className="flex-1 bg-scholar-950 border border-scholar-600 rounded px-2 py-1 text-xs focus:outline-none" />
-              <input value={p.defaultValue || ''} placeholder="默认值" onChange={e => {
-                const params = [...editor.params]; params[i] = { ...p, defaultValue: e.target.value };
-                setEditor({ ...editor, params });
-              }} className="w-20 bg-scholar-950 border border-scholar-600 rounded px-2 py-1 text-xs focus:outline-none" />
-              <select value={p.type || 'text'} onChange={e => {
-                const params = [...editor.params]; params[i] = { ...p, type: e.target.value as WorkflowParam['type'] };
-                setEditor({ ...editor, params });
-              }} className="w-20 bg-scholar-950 border border-scholar-600 rounded px-1 py-1 text-[10px] focus:outline-none">
-                <option value="text">文本</option><option value="number">数字</option><option value="select">选项</option>
-                <option value="boolean">开关</option><option value="path">路径</option>
-              </select>
-              <label className="flex items-center gap-1 text-[10px] text-scholar-400 shrink-0">
-                <input type="checkbox" checked={p.required === true} onChange={e => {
-                  const params = [...editor.params]; params[i] = { ...p, required: e.target.checked };
-                  setEditor({ ...editor, params });
-                }} />必填
-              </label>
-              <button onClick={() => setEditor({ ...editor, params: editor.params.filter((_, j) => j !== i) })}
-                className="text-scholar-400 hover:text-red-600 px-1" aria-label="删除参数"><X className="w-3 h-3" /></button>
+            <div key={i} className="space-y-1">
+              <div className="flex gap-1.5">
+                <input value={p.name} placeholder="参数名" onChange={e => {
+                  const params = [...editor.params]; params[i] = { ...p, name: e.target.value };
+                  mutateEditor({ ...editor, params });
+                }} className="w-24 bg-scholar-950 border border-scholar-600 rounded px-2 py-1 text-xs focus:outline-none" />
+                <input value={editor.source === 'builtin' ? displayText(p.label) : p.label} placeholder="说明" onChange={e => {
+                  const params = [...editor.params]; params[i] = { ...p, label: e.target.value };
+                  mutateEditor({ ...editor, params });
+                }} className="flex-1 bg-scholar-950 border border-scholar-600 rounded px-2 py-1 text-xs focus:outline-none" />
+                <input value={p.defaultValue || ''} placeholder="默认值" onChange={e => {
+                  const params = [...editor.params]; params[i] = { ...p, defaultValue: e.target.value };
+                  mutateEditor({ ...editor, params });
+                }} className="w-20 bg-scholar-950 border border-scholar-600 rounded px-2 py-1 text-xs focus:outline-none" />
+                <select value={p.type || 'text'} onChange={e => {
+                  const params = [...editor.params]; params[i] = { ...p, type: e.target.value as WorkflowParam['type'] };
+                  mutateEditor({ ...editor, params });
+                }} className="w-20 bg-scholar-950 border border-scholar-600 rounded px-1 py-1 text-[10px] focus:outline-none">
+                  <option value="text">文本</option><option value="number">数字</option><option value="select">选项</option>
+                  <option value="boolean">开关</option><option value="path">路径</option>
+                </select>
+                <label className="flex items-center gap-1 text-[10px] text-scholar-400 shrink-0">
+                  <input type="checkbox" checked={p.required === true} onChange={e => {
+                    const params = [...editor.params]; params[i] = { ...p, required: e.target.checked };
+                    mutateEditor({ ...editor, params });
+                  }} />必填
+                </label>
+                <button onClick={() => mutateEditor({ ...editor, params: editor.params.filter((_, j) => j !== i) })}
+                  className="text-scholar-400 hover:text-red-600 px-1" aria-label="删除参数"><X className="w-3 h-3" /></button>
+              </div>
+              {p.type === 'select' && (
+                <input
+                  value={(p.options || []).join(', ')}
+                  placeholder="选项列表（逗号分隔）"
+                  onChange={e => {
+                    const params = [...editor.params];
+                    params[i] = { ...p, options: e.target.value.split(/[,，]/).map(v => v.trim()).filter(Boolean) };
+                    mutateEditor({ ...editor, params });
+                  }}
+                  className="w-full bg-scholar-950 border border-scholar-700 rounded px-2 py-1 text-[10px] focus:outline-none"
+                />
+              )}
             </div>
           ))}
         </div>
@@ -787,6 +1246,12 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
             <span className="text-xs text-scholar-300">环境与 QC 配置</span>
             <span className="text-[10px] text-scholar-500">AI 与运行器共同使用</span>
           </div>
+          <input
+            value={editableManifest.inputHint || ''}
+            placeholder="输入数据提示（运行前询问用户数据位置的提示语）"
+            onChange={e => setManifest({ ...editableManifest, inputHint: e.target.value })}
+            className="w-full bg-scholar-900 border border-scholar-600 rounded px-2 py-1 text-[10px] focus:outline-none"
+          />
           <div className="space-y-1">
             <div className="flex items-center justify-between">
               <span className="text-[10px] text-scholar-400">必要软件</span>
@@ -868,35 +1333,39 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
         <div className="space-y-2">
           <div className="flex items-center justify-between">
             <span className="text-xs text-scholar-300">步骤（按执行顺序）</span>
-            <button onClick={() => setEditor({ ...editor, steps: stableWorkflowStepIds([...editor.steps, { title: '', command: '' }]) })}
+            <button onClick={() => mutateEditor({ ...editor, steps: stableWorkflowStepIds([...editor.steps, { title: '', command: '' }]) })}
               className="text-xs text-accent hover:underline">+ 步骤</button>
           </div>
           {editor.steps.map((s, i) => (
-            <div key={i} className="bg-scholar-950 border border-scholar-700 rounded-lg p-2 space-y-1.5">
+            <div key={s.id || `step-${i}`} className="bg-scholar-950 border border-scholar-700 rounded-lg p-2 space-y-1.5">
               <div className="flex items-center gap-1.5">
                 <span className="text-[10px] text-scholar-400 w-4 shrink-0">{i + 1}.</span>
                 <input value={editor.source === 'builtin' ? displayText(s.title) : s.title} placeholder="步骤标题 *" onChange={e => {
                   const steps = [...editor.steps]; steps[i] = { ...s, title: e.target.value };
-                  setEditor({ ...editor, steps });
+                  mutateEditor({ ...editor, steps });
                 }} className="flex-1 bg-scholar-900 border border-scholar-600 rounded px-2 py-1 text-xs focus:outline-none" />
                 <label className="flex items-center gap-1 text-[10px] text-scholar-400 shrink-0">
                   <input type="checkbox" checked={!!s.optional} onChange={e => {
                     const steps = [...editor.steps]; steps[i] = { ...s, optional: e.target.checked };
-                    setEditor({ ...editor, steps });
+                    mutateEditor({ ...editor, steps });
                   }} />可选
                 </label>
-                <button onClick={() => setEditor({ ...editor, steps: stableWorkflowStepIds(editor.steps, true).filter((_, j) => j !== i) })}
+                <button type="button" disabled={i === 0} onClick={() => moveStep(i, -1)}
+                  className="text-scholar-400 hover:text-scholar-100 disabled:opacity-30 px-0.5" title="上移步骤" aria-label="上移步骤"><ArrowUp className="w-3 h-3" /></button>
+                <button type="button" disabled={i === editor.steps.length - 1} onClick={() => moveStep(i, 1)}
+                  className="text-scholar-400 hover:text-scholar-100 disabled:opacity-30 px-0.5" title="下移步骤" aria-label="下移步骤"><ArrowDown className="w-3 h-3" /></button>
+                <button onClick={() => deleteStep(i)}
                   className="text-scholar-400 hover:text-red-600 px-0.5" aria-label="删除步骤"><Trash2 className="w-3 h-3" /></button>
               </div>
-              <WorkflowStepDependencies steps={editor.steps} index={i} onChange={steps => setEditor({ ...editor, steps })} />
+              <WorkflowStepDependencies steps={editor.steps} index={i} onChange={steps => mutateEditor({ ...editor, steps })} />
               <textarea value={s.command} placeholder="命令模板 *（如：bsub -q normal -n 8 &quot;fastqc {{SAMPLE}}.fq.gz&quot;）" rows={2}
                 onChange={e => {
                   const steps = [...editor.steps]; steps[i] = { ...s, command: e.target.value };
-                  setEditor({ ...editor, steps });
+                  mutateEditor({ ...editor, steps });
                 }} className="w-full bg-scholar-900 border border-scholar-600 rounded px-2 py-1 text-xs font-mono focus:outline-none resize-y" />
               <input value={editor.source === 'builtin' ? displayText(s.notes || '') : s.notes || ''} placeholder="备注（可选）" onChange={e => {
                 const steps = [...editor.steps]; steps[i] = { ...s, notes: e.target.value };
-                setEditor({ ...editor, steps });
+                mutateEditor({ ...editor, steps });
               }} className="w-full bg-scholar-900 border border-scholar-600 rounded px-2 py-1 text-xs focus:outline-none" />
               <div className="rounded border border-scholar-700/80 p-1.5 space-y-1">
                 <div className="flex items-center justify-between">
@@ -904,37 +1373,51 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
                   <button onClick={() => {
                     const steps = [...editor.steps];
                     steps[i] = { ...s, params: [...(s.params || []), { name: '', label: '', type: 'text', required: false }] };
-                    setEditor({ ...editor, steps });
+                    mutateEditor({ ...editor, steps });
                   }} className="text-[10px] text-accent hover:underline">+ 参数</button>
                 </div>
                 {(s.params || []).map((param, paramIndex) => (
-                  <div key={paramIndex} className="flex gap-1">
-                    <input value={param.name} placeholder="参数名" onChange={event => {
-                      const steps = [...editor.steps]; const params = [...(s.params || [])];
-                      params[paramIndex] = { ...param, name: event.target.value }; steps[i] = { ...s, params }; setEditor({ ...editor, steps });
-                    }} className="w-20 bg-scholar-900 border border-scholar-600 rounded px-1.5 py-1 text-[10px]" />
-                    <input value={editor.source === 'builtin' ? displayText(param.label) : param.label} placeholder="说明" onChange={event => {
-                      const steps = [...editor.steps]; const params = [...(s.params || [])];
-                      params[paramIndex] = { ...param, label: event.target.value }; steps[i] = { ...s, params }; setEditor({ ...editor, steps });
-                    }} className="flex-1 bg-scholar-900 border border-scholar-600 rounded px-1.5 py-1 text-[10px]" />
-                    <input value={param.defaultValue || ''} placeholder="默认值/留空" onChange={event => {
-                      const steps = [...editor.steps]; const params = [...(s.params || [])];
-                      params[paramIndex] = { ...param, defaultValue: event.target.value }; steps[i] = { ...s, params }; setEditor({ ...editor, steps });
-                    }} className="w-20 bg-scholar-900 border border-scholar-600 rounded px-1.5 py-1 text-[10px]" />
-                    <select value={param.type || 'text'} onChange={event => {
-                      const steps = [...editor.steps]; const params = [...(s.params || [])];
-                      params[paramIndex] = { ...param, type: event.target.value as WorkflowParam['type'] }; steps[i] = { ...s, params }; setEditor({ ...editor, steps });
-                    }} className="w-16 bg-scholar-900 border border-scholar-600 rounded px-1 text-[9px]">
-                      <option value="text">文本</option><option value="number">数字</option><option value="select">选项</option>
-                      <option value="boolean">开关</option><option value="path">路径</option>
-                    </select>
-                    <label className="flex items-center gap-0.5 text-[9px] text-scholar-400"><input type="checkbox" checked={param.required === true} onChange={event => {
-                      const steps = [...editor.steps]; const params = [...(s.params || [])];
-                      params[paramIndex] = { ...param, required: event.target.checked }; steps[i] = { ...s, params }; setEditor({ ...editor, steps });
-                    }} />必填</label>
-                    <button onClick={() => {
-                      const steps = [...editor.steps]; steps[i] = { ...s, params: (s.params || []).filter((_, index) => index !== paramIndex) }; setEditor({ ...editor, steps });
-                    }} aria-label="删除步骤参数" className="text-scholar-500 hover:text-red-500"><X className="w-3 h-3" /></button>
+                  <div key={paramIndex} className="space-y-1">
+                    <div className="flex gap-1">
+                      <input value={param.name} placeholder="参数名" onChange={event => {
+                        const steps = [...editor.steps]; const params = [...(s.params || [])];
+                        params[paramIndex] = { ...param, name: event.target.value }; steps[i] = { ...s, params }; mutateEditor({ ...editor, steps });
+                      }} className="w-20 bg-scholar-900 border border-scholar-600 rounded px-1.5 py-1 text-[10px]" />
+                      <input value={editor.source === 'builtin' ? displayText(param.label) : param.label} placeholder="说明" onChange={event => {
+                        const steps = [...editor.steps]; const params = [...(s.params || [])];
+                        params[paramIndex] = { ...param, label: event.target.value }; steps[i] = { ...s, params }; mutateEditor({ ...editor, steps });
+                      }} className="flex-1 bg-scholar-900 border border-scholar-600 rounded px-1.5 py-1 text-[10px]" />
+                      <input value={param.defaultValue || ''} placeholder="默认值/留空" onChange={event => {
+                        const steps = [...editor.steps]; const params = [...(s.params || [])];
+                        params[paramIndex] = { ...param, defaultValue: event.target.value }; steps[i] = { ...s, params }; mutateEditor({ ...editor, steps });
+                      }} className="w-20 bg-scholar-900 border border-scholar-600 rounded px-1.5 py-1 text-[10px]" />
+                      <select value={param.type || 'text'} onChange={event => {
+                        const steps = [...editor.steps]; const params = [...(s.params || [])];
+                        params[paramIndex] = { ...param, type: event.target.value as WorkflowParam['type'] }; steps[i] = { ...s, params }; mutateEditor({ ...editor, steps });
+                      }} className="w-16 bg-scholar-900 border border-scholar-600 rounded px-1 text-[9px]">
+                        <option value="text">文本</option><option value="number">数字</option><option value="select">选项</option>
+                        <option value="boolean">开关</option><option value="path">路径</option>
+                      </select>
+                      <label className="flex items-center gap-0.5 text-[9px] text-scholar-400"><input type="checkbox" checked={param.required === true} onChange={event => {
+                        const steps = [...editor.steps]; const params = [...(s.params || [])];
+                        params[paramIndex] = { ...param, required: event.target.checked }; steps[i] = { ...s, params }; mutateEditor({ ...editor, steps });
+                      }} />必填</label>
+                      <button onClick={() => {
+                        const steps = [...editor.steps]; steps[i] = { ...s, params: (s.params || []).filter((_, index) => index !== paramIndex) }; mutateEditor({ ...editor, steps });
+                      }} aria-label="删除步骤参数" className="text-scholar-500 hover:text-red-500"><X className="w-3 h-3" /></button>
+                    </div>
+                    {param.type === 'select' && (
+                      <input
+                        value={(param.options || []).join(', ')}
+                        placeholder="选项列表（逗号分隔）"
+                        onChange={event => {
+                          const steps = [...editor.steps]; const params = [...(s.params || [])];
+                          params[paramIndex] = { ...param, options: event.target.value.split(/[,，]/).map(v => v.trim()).filter(Boolean) };
+                          steps[i] = { ...s, params }; mutateEditor({ ...editor, steps });
+                        }}
+                        className="w-full bg-scholar-900 border border-scholar-700 rounded px-1.5 py-0.5 text-[9px]"
+                      />
+                    )}
                   </div>
                 ))}
               </div>
@@ -946,29 +1429,42 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
                   </summary>
                   <div className="mt-1.5 grid grid-cols-2 gap-1">
                     <select value={s.agent.kind} onChange={event => {
-                      const steps = [...editor.steps]; steps[i] = { ...s, agent: { ...s.agent!, kind: event.target.value as NonNullable<WorkflowStep['agent']>['kind'] } }; setEditor({ ...editor, steps });
+                      const steps = [...editor.steps]; steps[i] = { ...s, agent: { ...s.agent!, kind: event.target.value as NonNullable<WorkflowStep['agent']>['kind'] } }; mutateEditor({ ...editor, steps });
                     }} className="bg-scholar-900 border border-scholar-600 rounded px-1.5 py-1 text-[10px]">
                       <option value="decision">决策</option><option value="compute">计算</option><option value="qc">QC</option><option value="report">报告</option>
                     </select>
                     <select value={s.agent.confidence || 'low'} onChange={event => {
-                      const steps = [...editor.steps]; steps[i] = { ...s, agent: { ...s.agent!, confidence: event.target.value as NonNullable<WorkflowStep['agent']>['confidence'] } }; setEditor({ ...editor, steps });
+                      const steps = [...editor.steps]; steps[i] = { ...s, agent: { ...s.agent!, confidence: event.target.value as NonNullable<WorkflowStep['agent']>['confidence'] } }; mutateEditor({ ...editor, steps });
                     }} className="bg-scholar-900 border border-scholar-600 rounded px-1.5 py-1 text-[10px]">
                       <option value="high">高可信</option><option value="medium">中可信</option><option value="low">低可信</option>
                     </select>
                     <input value={s.agent.sourceSection || ''} placeholder="论文章节/代码规则" onChange={event => {
-                      const steps = [...editor.steps]; steps[i] = { ...s, agent: { ...s.agent!, sourceSection: event.target.value } }; setEditor({ ...editor, steps });
+                      const steps = [...editor.steps]; steps[i] = { ...s, agent: { ...s.agent!, sourceSection: event.target.value } }; mutateEditor({ ...editor, steps });
                     }} className="col-span-2 bg-scholar-900 border border-scholar-600 rounded px-1.5 py-1 text-[10px]" />
                     <textarea value={s.agent.evidence || ''} placeholder="来源证据的短句转述" rows={2} onChange={event => {
-                      const steps = [...editor.steps]; steps[i] = { ...s, agent: { ...s.agent!, evidence: event.target.value } }; setEditor({ ...editor, steps });
+                      const steps = [...editor.steps]; steps[i] = { ...s, agent: { ...s.agent!, evidence: event.target.value } }; mutateEditor({ ...editor, steps });
                     }} className="col-span-2 bg-scholar-900 border border-scholar-600 rounded px-1.5 py-1 text-[10px] resize-y" />
-                    <textarea value={(s.agent.inputs || []).join('\n')} placeholder="预期输入，每行一个" rows={2} onChange={event => {
-                      const steps = [...editor.steps]; steps[i] = { ...s, agent: { ...s.agent!, inputs: event.target.value.split('\n').map(value => value.trim()).filter(Boolean) } }; setEditor({ ...editor, steps });
-                    }} className="bg-scholar-900 border border-scholar-600 rounded px-1.5 py-1 text-[10px] resize-y" />
-                    <textarea value={(s.agent.outputs || []).join('\n')} placeholder="预期输出，每行一个" rows={2} onChange={event => {
-                      const steps = [...editor.steps]; steps[i] = { ...s, agent: { ...s.agent!, outputs: event.target.value.split('\n').map(value => value.trim()).filter(Boolean) } }; setEditor({ ...editor, steps });
-                    }} className="bg-scholar-900 border border-scholar-600 rounded px-1.5 py-1 text-[10px] resize-y" />
+                    {s.agent.sourceQuote && s.agent.sourceQuote !== s.agent.evidence && (
+                      <p className="col-span-2 text-[9px] text-scholar-500 bg-scholar-900/60 rounded px-1.5 py-1 break-words">
+                        <span>原文证据</span>: {s.agent.sourceQuote}
+                      </p>
+                    )}
+                    <StepLineListTextarea
+                      values={s.agent.inputs || []}
+                      placeholder="预期输入，每行一个"
+                      onCommit={inputs => {
+                        const steps = [...editor.steps]; steps[i] = { ...s, agent: { ...s.agent!, inputs } }; mutateEditor({ ...editor, steps });
+                      }}
+                    />
+                    <StepLineListTextarea
+                      values={s.agent.outputs || []}
+                      placeholder="预期输出，每行一个"
+                      onCommit={outputs => {
+                        const steps = [...editor.steps]; steps[i] = { ...s, agent: { ...s.agent!, outputs } }; mutateEditor({ ...editor, steps });
+                      }}
+                    />
                     <label className="col-span-2 flex items-center gap-1 text-[10px] text-amber-500"><input type="checkbox" checked={s.agent.requiresReview === true} onChange={event => {
-                      const steps = [...editor.steps]; steps[i] = { ...s, agent: { ...s.agent!, requiresReview: event.target.checked } }; setEditor({ ...editor, steps });
+                      const steps = [...editor.steps]; steps[i] = { ...s, agent: { ...s.agent!, requiresReview: event.target.checked } }; mutateEditor({ ...editor, steps });
                     }} />运行前必须由用户确认本步骤</label>
                   </div>
                 </details>
@@ -977,11 +1473,12 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
           ))}
         </div>
 
+        {error && <p className="text-xs text-red-600 flex items-center gap-1 shrink-0"><AlertCircle className="w-3 h-3 shrink-0" />{error}</p>}
         <div className="flex gap-2 shrink-0 pt-1">
-          <button onClick={handleSave} disabled={saving} className="btn-primary flex-1">
+          <button onClick={handleSave} disabled={saving || revising} className="btn-primary flex-1">
             {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : null} 保存流程
           </button>
-          <button onClick={() => { setEditor(null); setLearnNotice(null); }} className="btn-ghost">取消</button>
+          <button onClick={() => closeEditor(false)} className="btn-ghost">取消</button>
         </div>
       </div>
     );
@@ -1011,13 +1508,52 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
         <button onClick={() => { setDraftMode(m => !m); setLearnMode(false); }} className="btn-ghost !px-2.5 text-xs" title="AI 辅助生成流程">
           <Sparkles className="w-3.5 h-3.5 text-accent" /> AI 生成
         </button>
-        <button onClick={() => { setLearnMode(m => !m); setDraftMode(false); }} className="btn-ghost !px-2.5 text-xs" title="从论文 PDF 或 DOI 学习分析流程">
-          <BookOpen className="w-3.5 h-3.5 text-accent" /> 文献学习
+        <button onClick={() => { setLearnMode(m => !m); setDraftMode(false); }} className="btn-ghost !px-2.5 text-xs relative" title="从论文 PDF 或 DOI 学习分析流程">
+          {learning ? <Loader2 className="w-3.5 h-3.5 text-accent animate-spin" /> : <BookOpen className="w-3.5 h-3.5 text-accent" />} 文献学习
+          {learnDrafts.length > 0 && (
+            <span className="ml-0.5 text-[9px] px-1 rounded-full bg-accent/20 text-accent font-medium">{learnDrafts.length}</span>
+          )}
         </button>
-        <button onClick={() => { setLearnNotice(null); setPaperReviewConfirmed(false); setEditor(emptyEditor()); }} className="btn-primary !px-2.5 text-xs" title="新建流程">
+        <button onClick={() => { setLearnNotice(null); setError(''); setReviseNote(''); setReviseText(''); setEditorDirty(false); setPaperReviewConfirmed(false); setEditor(emptyEditor()); }} className="btn-primary !px-2.5 text-xs" title="新建流程">
           <Plus className="w-3.5 h-3.5" /> 新建
         </button>
       </div>
+      {savedQuarantineNotice && (
+        <div className="mx-3 mt-2 rounded-lg border border-amber-500/35 bg-amber-500/10 p-2 flex items-center justify-between gap-2 text-xs shrink-0">
+          <span className="text-amber-400">
+            <span>流程已保存，但因审计仍有未解决项被放入「待弃置」</span>（{savedQuarantineNotice}）
+          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => { setCatalogueView('pending_disposal'); setSavedQuarantineNotice(null); }}
+              className="btn-ghost !px-2 !py-0.5 !text-[11px] !text-amber-300"
+            >
+              去「待弃置」查看
+            </button>
+            <button type="button" onClick={() => setSavedQuarantineNotice(null)} className="btn-icon !p-0.5" aria-label="关闭">
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+        </div>
+      )}
+      {learning && !learnMode && (
+        <div className="mx-3 mt-2 rounded-lg border border-accent/30 bg-accent/5 p-2 space-y-1.5 shrink-0">
+          <div className="flex items-center justify-between gap-2 text-[11px]">
+            <span className="text-scholar-200 flex items-center gap-1.5 min-w-0 truncate">
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-accent shrink-0" />
+              <span className="truncate">{learnSession.status || learnSession.sourceSummary}</span>
+              {learnSession.elapsed > 0 && <span className="text-scholar-400 shrink-0">({learnSession.elapsed}s)</span>}
+            </span>
+            <button type="button" onClick={() => cancelActiveLearnSession()} className="btn-ghost !px-2 !py-0.5 !text-[10px] !text-amber-500 shrink-0">
+              取消学习
+            </button>
+          </div>
+          <div className="h-1.5 w-full rounded-full bg-scholar-800 overflow-hidden">
+            <div className="h-full bg-accent transition-all duration-300" style={{ width: `${Math.max(5, learnSession.progress?.percent ?? 10)}%` }} />
+          </div>
+        </div>
+      )}
       {/* 分类筛选：选项为当前库中实际出现的分类（7 个内置分类 + 自定义 + 其他） */}
       <div className="shrink-0 px-3 pt-1.5">
         <select value={categoryFilter} onChange={e => setCategoryFilter(e.target.value)}
@@ -1042,12 +1578,12 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
             placeholder="例如：我想做 ChIP-seq 分析，从质控到 peak calling"
             className="w-full bg-scholar-950 border border-scholar-600 rounded-lg px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-accent/50 resize-none" />
           <div className="flex gap-2">
-            <button onClick={handleDraft} disabled={drafting || !draftText.trim() || !aiProfile.apiKey} className="btn-primary flex-1 !text-xs">
+            <button onClick={handleDraft} disabled={drafting || !draftText.trim() || !aiReady} className="btn-primary flex-1 !text-xs">
               {drafting ? <><Loader2 className="w-3.5 h-3.5 animate-spin" /> 生成中...</> : <><Sparkles className="w-3.5 h-3.5" /> 生成草稿</>}
             </button>
             <button onClick={() => setDraftMode(false)} className="btn-ghost !text-xs">取消</button>
           </div>
-          {!aiProfile.apiKey && <p className="text-[10px] text-scholar-400">需要先在 AI 设置里配置 API Key</p>}
+          {!aiReady && <p className="text-[10px] text-scholar-400">请先在 AI 设置里完成模型配置</p>}
         </div>
       )}
 
@@ -1056,39 +1592,83 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
         <div className="mx-3 mt-2 p-3 bg-accent/5 border border-accent/20 rounded-lg space-y-2 shrink-0">
           <p className="text-xs text-scholar-200 font-medium">从文献生成可审计流程：提取 Methods 主路径，对齐论文与仓库工具，再检查完整度</p>
           <div className="flex gap-1.5">
-            <input value={learnDoi} onChange={e => setLearnDoi(e.target.value)}
+            <input
+              value={learnDoi}
+              onChange={e => setLearnDoi(e.target.value)}
+              onKeyDown={e => { if (e.key === 'Enter' && learnDoi.trim() && aiReady && !learning) { e.preventDefault(); void handleLearnDoi(); } }}
               placeholder="DOI，如 10.1093/bioinformatics/xxx"
-              className="flex-1 bg-scholar-950 border border-scholar-600 rounded-lg px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-accent/50" />
-            <button onClick={handleLearnDoi} disabled={learning || !learnDoi.trim() || !aiProfile.apiKey}
+              className="flex-1 bg-scholar-950 border border-scholar-600 rounded-lg px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-accent/50"
+            />
+            <button onClick={() => void handleLearnDoi()} disabled={learning || !learnDoi.trim() || !aiReady}
               className="btn-primary !px-2.5 !text-xs">
               {learning ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <BookOpen className="w-3.5 h-3.5" />} 学习
             </button>
           </div>
-          <div className="flex items-center gap-2">
-            <label className={`btn-ghost !text-xs cursor-pointer ${learning ? 'opacity-50 pointer-events-none' : ''}`}>
-              <FileText className="w-3.5 h-3.5" /> 上传 PDF
-              <input type="file" accept=".pdf,application/pdf" className="hidden"
+          <input
+            value={learnRepoUrl}
+            onChange={e => setLearnRepoUrl(e.target.value)}
+            placeholder="配套代码仓库 URL（选填，如 https://github.com/owner/repo）"
+            className="w-full bg-scholar-950 border border-scholar-700 rounded-lg px-3 py-1 text-[11px] focus:outline-none focus:ring-2 focus:ring-accent/50"
+          />
+          <div className="flex items-center flex-wrap gap-2">
+            <label className={`btn-ghost !text-xs ${learning || !aiReady ? 'opacity-50 pointer-events-none cursor-not-allowed' : 'cursor-pointer'}`}>
+              <FileText className="w-3.5 h-3.5" /> 上传 PDF / 补充材料
+              <input
+                type="file"
+                accept=".pdf,application/pdf,.txt,.md,text/plain,text/markdown"
+                multiple
+                disabled={learning || !aiReady}
+                className="hidden"
                 onChange={e => {
-                  const f = e.target.files?.[0];
-                  if (f) void handleLearnPdf(f);
+                  if (e.target.files?.length) void handleLearnPdf(e.target.files);
                   e.target.value = '';
-                }} />
+                }}
+              />
             </label>
-            {learnStatus && <span className="text-[10px] text-scholar-400">{learnStatus}{learning && learnElapsed > 5 ? `（已用 ${learnElapsed} 秒；正在提取证据、核对代码和审计流程）` : ''}</span>}
+            {learning && (
+              <button
+                type="button"
+                onClick={() => cancelActiveLearnSession()}
+                className="btn-ghost !px-2 !py-1 !text-[11px] !text-amber-500"
+              >
+                取消学习
+              </button>
+            )}
           </div>
+          {learning && (
+            <div className="rounded-md bg-scholar-950/75 border border-accent/20 p-2 space-y-1.5">
+              <div className="flex items-center justify-between gap-2 text-[10px] text-scholar-300">
+                <span className="truncate">{learnSession.status || '正在分析文献…'}</span>
+                <span className="text-scholar-400 shrink-0">
+                  {learnSession.progress ? `${learnSession.progress.percent}% · ` : ''}{learnSession.elapsed}s
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-scholar-800 overflow-hidden">
+                <div
+                  className="h-full bg-accent transition-all duration-300"
+                  style={{ width: `${Math.max(5, learnSession.progress?.percent ?? 10)}%` }}
+                />
+              </div>
+            </div>
+          )}
           {/* 直接粘贴方法学文本：只贴生信分析部分，避免整篇投喂带入湿实验步骤 */}
           <details className="rounded-md bg-scholar-950/60 px-2 py-1.5">
             <summary className="text-[10px] text-scholar-400 cursor-pointer select-none">或直接粘贴方法学文本（推荐：只贴生信分析部分，湿实验操作会自动排除）</summary>
             <textarea value={learnPasteText} onChange={e => setLearnPasteText(e.target.value)} rows={4}
               placeholder="粘贴论文中数据分析相关的 Methods 段落（英文原文即可）…"
               className="mt-1.5 w-full bg-scholar-950 border border-scholar-600 rounded-lg px-2.5 py-1.5 text-[11px] focus:outline-none focus:ring-2 focus:ring-accent/50 resize-y" />
-            <button onClick={() => void handleLearnPaste()} disabled={learning || learnPasteText.trim().length < 100 || !aiProfile.apiKey}
-              className="btn-primary !px-2.5 !py-1 !text-[11px] mt-1">
-              {learning ? <Loader2 className="w-3 h-3 animate-spin" /> : <BookOpen className="w-3 h-3" />} 从粘贴文本学习
-            </button>
+            <div className="flex items-center justify-between gap-2 mt-1">
+              <button onClick={() => void handleLearnPaste()} disabled={learning || learnPasteText.trim().length < MIN_PASTE_CHARS || !aiReady}
+                className="btn-primary !px-2.5 !py-1 !text-[11px]">
+                {learning ? <Loader2 className="w-3 h-3 animate-spin" /> : <BookOpen className="w-3 h-3" />} 从粘贴文本学习
+              </button>
+              <span className={`text-[10px] ${learnPasteText.trim().length >= MIN_PASTE_CHARS ? 'text-emerald-500' : 'text-scholar-500'}`}>
+                {learnPasteText.trim().length}/{MIN_PASTE_CHARS}
+              </span>
+            </div>
           </details>
-          <p className="text-[10px] text-scholar-500">DOI 优先取 PMC 开放全文；非开放论文请上传 PDF（最多 50 页）。低可信步骤、未匹配工具和缺失参数会明确标出，必须人工确认后才能保存。</p>
-          {!aiProfile.apiKey && <p className="text-[10px] text-scholar-400">需要先在 AI 设置里配置 API Key</p>}
+          <p className="text-[10px] text-scholar-500">DOI 优先取 Europe PMC / PMC / bioRxiv / arXiv 开放全文；非开放论文可上传 PDF 及补充材料（支持多文件，单 PDF 最多 50 页）。低可信步骤、未匹配工具和缺失参数会明确标出，必须人工确认后才能保存。</p>
+          {!aiReady && <p className="text-[10px] text-scholar-400">请先在 AI 设置里完成模型配置</p>}
           {/* 学习草稿箱：每次学习自动存档；点错/切走页面后可从这里找回继续编辑或修订 */}
           {learnDrafts.length > 0 && (
             <div className="border-t border-accent/15 pt-2 space-y-1">
@@ -1099,7 +1679,7 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
                     className="flex-1 min-w-0 text-left" title="打开继续编辑/修订">
                     <span className="block text-[11px] text-scholar-200 truncate">{item.name}</span>
                     <span className="block text-[9px] text-scholar-500 truncate">
-                      {new Date(item.updatedAt).toLocaleString()} · {item.stepCount} 步
+                      {new Date(item.updatedAt).toLocaleString(locale)} · {item.stepCount} 步
                       {typeof item.qualityScore === 'number' ? ` · ${item.qualityScore}/100` : ''}
                       {item.revisionNotes.length > 0 ? ` · 已修订 ${item.revisionNotes.length} 次` : ''}
                       {item.doi ? ` · DOI ${item.doi}` : ''}
@@ -1116,7 +1696,16 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
         </div>
       )}
 
-      {error && <p className="mx-3 mt-2 text-xs text-red-600 flex items-center gap-1 shrink-0"><AlertCircle className="w-3 h-3" />{error}</p>}
+      {(error || learnSession.error) && (
+        <div className="mx-3 mt-2 text-xs text-red-600 flex items-center justify-between gap-2 shrink-0">
+          <p className="flex items-center gap-1 min-w-0"><AlertCircle className="w-3 h-3 shrink-0" /><span>{error || learnSession.error}</span></p>
+          {learnSession.error && !error && (
+            <button type="button" onClick={() => clearLearnSessionError()} className="btn-icon !p-0.5 shrink-0" aria-label="关闭">
+              <X className="w-3 h-3" />
+            </button>
+          )}
+        </div>
+      )}
 
       {/* 运行监控：无法归属到任何流程的运行（正常应很少；各流程的任务在对应卡片内管理） */}
       {orphanRuns.length > 0 && (
@@ -1144,7 +1733,7 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
           <p className="text-center text-scholar-400 text-xs mt-8">{search || categoryFilter !== 'all' ? '无匹配流程' : '暂无流程，点击"新建"或"AI 生成"创建'}</p>
         ) : groupedWorkflows.map(group => (
           <div key={group.category} className="space-y-1.5">
-            <p className="px-1 pt-1 text-[10px] font-medium text-scholar-500">{group.category}（{group.items.length}）</p>
+            <p className="px-1 pt-1 text-[10px] font-medium text-scholar-500">{group.category} ({group.items.length})</p>
             {group.items.map(w => {
           const preflight = preflights[w.id];
           const busy = !!preflightBusy[w.id];
@@ -1199,10 +1788,16 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
                   type="button"
                   onClick={() => {
                     setLearnNotice(null);
+                    setError('');
+                    setReviseNote('');
+                    setReviseText('');
+                    setEditorDirty(false);
+                    setConfirmCloseEditor(false);
                     setPaperReviewConfirmed(Boolean(w.paperImport?.reviewedAt));
                     setEditor({
                       id: w.id, name: w.name, description: w.description,
-                      keywords: w.keywords.join(', '), category: w.category, params: w.params, steps: w.steps,
+                      keywords: w.keywords.join(', '), category: w.category, params: w.params,
+                      steps: stableWorkflowStepIds(w.steps),
                       manifest: w.manifest, paperImport: w.paperImport, source: w.source,
                     });
                   }}
@@ -1252,7 +1847,7 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
                 {/* 本流程的任务记录（环境 + 任务一体管理） */}
                 {flowRuns.length > 0 && (
                   <div className="mt-1.5 space-y-1">
-                    <p className="text-[10px] font-medium text-scholar-400">任务记录（{flowRuns.length}）</p>
+                    <p className="text-[10px] font-medium text-scholar-400"><span>任务记录</span> ({flowRuns.length})</p>
                     {flowRuns.slice(0, 3).map(run => (
                       <RunCard
                         key={run.runDir}
@@ -1285,9 +1880,9 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
                     {s.agent?.sourceSection && (
                       <p className="text-[9px] text-scholar-500 mt-0.5">
                         来源：{s.agent.sourceSection}
-                        {s.agent.skillRefs?.length ? ` · 技能：${s.agent.skillRefs.join('、')}` : ''}
-                        {s.agent.confidence ? ` · ${s.agent.confidence === 'high' ? '高可信' : s.agent.confidence === 'medium' ? '中可信' : '低可信'}` : ''}
-                        {s.agent.requiresReview ? ' · 运行前确认' : ''}
+                        {s.agent.skillRefs?.length ? ` · 技能：${s.agent.skillRefs.join(listSep)}` : ''}
+                        {s.agent.confidence ? <> · <span>{s.agent.confidence === 'high' ? '高可信' : s.agent.confidence === 'medium' ? '中可信' : '低可信'}</span></> : null}
+                        {s.agent.requiresReview ? <> · <span>运行前确认</span></> : null}
                       </p>
                     )}
                     {s.agent?.evidence && <p className="text-[9px] text-scholar-400 mt-0.5">依据：{s.agent.evidence}</p>}
@@ -1311,10 +1906,16 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
                   )}
                   <button onClick={() => {
                     setLearnNotice(null);
+                    setError('');
+                    setReviseNote('');
+                    setReviseText('');
+                    setEditorDirty(false);
+                    setConfirmCloseEditor(false);
                     setPaperReviewConfirmed(Boolean(w.paperImport?.reviewedAt));
                     setEditor({
                       id: w.id, name: w.name, description: w.description,
-                      keywords: w.keywords.join(', '), category: w.category, params: w.params, steps: w.steps,
+                      keywords: w.keywords.join(', '), category: w.category, params: w.params,
+                      steps: stableWorkflowStepIds(w.steps),
                       manifest: w.manifest, paperImport: w.paperImport, source: w.source,
                     });
                   }} className="btn-ghost !text-xs"><Pencil className="w-3 h-3" /> 编辑</button>
@@ -1329,6 +1930,40 @@ export default function WorkflowPanel({ onUseWorkflow, onOpenRunner, aiProfile, 
         ))}
       </div>
     </div>
+  );
+}
+
+/** 多行列表文本域：编辑期间保留换行与空格，失焦时再规范化为非空行数组，避免按键吞掉回车或空格。 */
+function StepLineListTextarea({
+  values,
+  placeholder,
+  onCommit,
+}: {
+  values: string[];
+  placeholder: string;
+  onCommit: (next: string[]) => void;
+}) {
+  const joined = values.join('\n');
+  const [raw, setRaw] = useState(joined);
+  const focusedRef = useRef(false);
+  useEffect(() => {
+    if (!focusedRef.current) setRaw(joined);
+  }, [joined]);
+  return (
+    <textarea
+      value={raw}
+      placeholder={placeholder}
+      rows={2}
+      onFocus={() => { focusedRef.current = true; }}
+      onChange={event => { setRaw(event.target.value); }}
+      onBlur={() => {
+        focusedRef.current = false;
+        const parsed = raw.split('\n').map(v => v.trim()).filter(Boolean);
+        setRaw(parsed.join('\n'));
+        onCommit(parsed);
+      }}
+      className="bg-scholar-900 border border-scholar-600 rounded px-1.5 py-1 text-[10px] resize-y"
+    />
   );
 }
 
@@ -1359,7 +1994,9 @@ function CategoryPicker({ value, onChange }: { value?: string; onChange: (catego
         <option value="__custom__">自定义分类…</option>
       </select>
       {showInput && (
-        <input value={value || ''} onChange={e => onChange(e.target.value.trim() || undefined)}
+        <input value={value || ''}
+          onChange={e => onChange(e.target.value || undefined)}
+          onBlur={e => onChange(e.target.value.trim() || undefined)}
           placeholder="自定义分类名" className="flex-1 bg-scholar-950 border border-scholar-600 rounded-lg px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-accent/50 focus:border-accent" />
       )}
     </div>
@@ -1380,8 +2017,9 @@ function FlowSections({ workflow, preflight, runs, latestReport, sessionId }: {
   const hasChecks = preflight !== undefined && preflight !== null;
   const swOk = swItems.filter(i => i.ok).length;
   const refOk = refItems.filter(i => i.ok).length;
+  const locale = useWorkflowLocale();
   const activeRun = runs.find(r => r.status === 'running' || r.status === 'waiting_user' || r.status === 'waiting_jobs' || r.status === 'blocked_env');
-  const checkedAt = preflight ? new Date(preflight.checkedAt).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
+  const checkedAt = preflight ? new Date(preflight.checkedAt).toLocaleString(locale, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
 
   return (
     <div className="mt-1.5 mb-1 rounded-lg border border-scholar-700/60 bg-scholar-900/40 divide-y divide-scholar-700/40">
@@ -1475,8 +2113,9 @@ function RunCard({ run, expanded, onToggle, sessionId }: { run: WorkflowRun; exp
   const total = run.totalSteps || run.steps?.length || 0;
   const current = run.currentStep ?? (run.steps?.filter(s => s.status === 'done').length ?? 0);
   const pct = total > 0 ? Math.round((current / total) * 100) : 0;
+  const locale = useWorkflowLocale();
   const currentTitle = run.steps?.find(s => s.status === 'running')?.title;
-  const started = run.startedAt ? new Date(run.startedAt).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
+  const started = run.startedAt ? new Date(run.startedAt).toLocaleString(locale, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
 
   return (
     <div className="bg-scholar-800/60 border border-scholar-700/60 rounded-lg">

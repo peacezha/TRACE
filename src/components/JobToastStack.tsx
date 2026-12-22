@@ -2,7 +2,7 @@
 // Portal 挂到 body，深色专业风（scholar 色板随主题切换），点击整条执行跳转，右上角 × 关闭。
 import { createPortal } from 'react-dom';
 import { BellRing, MessageSquareText, X } from 'lucide-react';
-import { getStoredLocale } from '../i18n';
+import { useWorkflowLocale } from '../i18n';
 import type { JobToastItem } from '../services/jobNotifications';
 
 interface JobToastStackProps {
@@ -18,8 +18,8 @@ const TOAST_STATUS_STYLES: Record<string, string> = {
 };
 
 export default function JobToastStack({ toasts, onActivate, onDismiss }: JobToastStackProps) {
+  const dateLocale = useWorkflowLocale();
   if (toasts.length === 0) return null;
-  const dateLocale = getStoredLocale();
   return createPortal(
     <div className="fixed bottom-4 right-4 z-[90] flex w-80 max-w-[calc(100vw-2rem)] flex-col gap-2" role="status" aria-live="polite">
       {toasts.map(toast => (
@@ -47,7 +47,7 @@ export default function JobToastStack({ toasts, onActivate, onDismiss }: JobToas
                     {toast.status}
                   </span>
                 )}
-                <span className="truncate text-xs font-medium text-scholar-100">{toast.title}</span>
+                <span data-user-content={toast.kind === "job" ? "true" : undefined} className="truncate text-xs font-medium text-scholar-100">{toast.title}</span>
               </div>
               {toast.body && (
                 <p className="mt-1 line-clamp-2 break-all text-[11px] leading-4 text-scholar-400" data-user-content="true">

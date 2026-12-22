@@ -1,6 +1,7 @@
 // Scientific Visual Gallery, Zoomable Lightbox, Interactive Portal Launchers &
 // Multi-Dimensional Bioinformatics Analytics Dashboard for TRACE Lab BioHub.
 
+import { useWorkflowLocale, useWorkflowText } from '../i18n';
 import { useEffect, useMemo, useState } from 'react';
 import {
   BookOpen,
@@ -69,6 +70,8 @@ export default function BioVisualGallery({
   onAskAi,
   expanded = false,
 }: BioVisualGalleryProps) {
+  const english = useWorkflowLocale() === 'en-US';
+  const t = useWorkflowText();
   const [selectedKind, setSelectedKind] = useState<'all' | FederatedVisualKind>('all');
   // Track images that fell back from proxy -> direct URL, and images that completely failed
   const [fallbackIds, setFallbackIds] = useState<Record<string, boolean>>({});
@@ -414,7 +417,7 @@ export default function BioVisualGallery({
                     viewBox={`0 0 ${chartW} ${chartH}`}
                     className="h-32 w-full"
                     role="img"
-                    aria-label="文献发表年份与被引趋势图"
+                    aria-label={t('文献发表年份与被引趋势图')}
                   >
                     {/* Gridlines */}
                     {[0, 0.5, 1].map(t => {
@@ -447,7 +450,7 @@ export default function BioVisualGallery({
                             fill="#0284c7"
                             fillOpacity={0.78}
                           >
-                            <title>{`${r.year} 年发表 ${r.count} 篇 · 已知被引合计 ${r.citations.toLocaleString()} 次`}</title>
+                            <title>{english ? `${r.year} · ${r.count} papers · ${r.citations.toLocaleString()} known citations` : `${r.year} 年发表 ${r.count} 篇 · 已知被引合计 ${r.citations.toLocaleString()} 次`}</title>
                           </rect>
                           <text
                             x={bx + barW / 2}
@@ -476,7 +479,7 @@ export default function BioVisualGallery({
                       const cy = padT + plotH - (r.citations / maxCites) * plotH;
                       return (
                         <circle key={`dot-${r.year}`} cx={cx} cy={cy} r={3.2} fill="#f59e0b" stroke="#fff" strokeWidth={1}>
-                          <title>{`${r.year} 年发表的文献累计被引 ${r.citations.toLocaleString()} 次`}</title>
+                          <title>{english ? `${r.citations.toLocaleString()} citations of papers published in ${r.year}` : `${r.year} 年发表的文献累计被引 ${r.citations.toLocaleString()} 次`}</title>
                         </circle>
                       );
                     })}
@@ -498,18 +501,18 @@ export default function BioVisualGallery({
                               type="button"
                               onClick={() => openUrl(paper.url!, paper.title)}
                               className="min-w-0 flex-1 truncate text-left text-scholar-200 hover:text-accent hover:underline"
-                              title={paper.title}
+                              data-user-content="true" title={paper.title}
                             >
                               {paper.title}
                             </button>
                           ) : (
-                            <span className="min-w-0 flex-1 truncate text-scholar-200">{paper.title}</span>
+                            <span data-user-content="true" className="min-w-0 flex-1 truncate text-scholar-200">{paper.title}</span>
                           )}
                           <span className="shrink-0 font-mono text-scholar-100">
                             {paper.citations.toLocaleString()} 次
                           </span>
                         </div>
-                        <span className="text-scholar-200">{paper.source} · {paper.year === '—' ? '发表年份未知' : `${paper.year} 年`}</span>
+                        <span className="text-scholar-200">{paper.source} · {paper.year === '—' ? '发表年份未知' : english ? paper.year : `${paper.year} 年`}</span>
                         <div className="h-1.5 w-full overflow-hidden rounded bg-scholar-800/80">
                           <div className="h-full rounded bg-amber-500/80" style={{ width: `${pct}%` }} />
                         </div>
@@ -558,7 +561,7 @@ export default function BioVisualGallery({
                     viewBox={`0 0 ${w} ${h}`}
                     className="h-40 w-full"
                     role="img"
-                    aria-label="化合物分子量与脂水分配系数散点图"
+                    aria-label={t('化合物分子量与脂水分配系数散点图')}
                   >
                     {/* Lipinski Rule-of-5 Drug-like quadrant */}
                     <rect
@@ -582,7 +585,7 @@ export default function BioVisualGallery({
 
                     {/* Axis Labels */}
                     <text x={w / 2} y={h - 6} textAnchor="middle" className="fill-[var(--color-scholar-400)] font-mono text-[9px]">
-                      分子量 MW (Da)
+                      {t('分子量 MW (Da)')}
                     </text>
                     <text
                       x={12}

@@ -36,7 +36,7 @@ export default function PlanDocumentCard({ plan, english }: { plan: PlanDocument
     : plan.reviewStatus === 'expired' ? (english ? 'Review expired' : '审批已过期')
     : plan.reviewStatus === 'pending' ? (english ? 'Awaiting approval' : '待批准') : (english ? 'Plan' : '计划');
   return <details className="lab-plan-document" open>
-    <summary><ChevronDown size={15}/><ListChecks size={17}/><strong>{plan.goal}</strong><span>{status}</span></summary>
+    <summary><ChevronDown size={15}/><ListChecks size={17}/><strong data-user-content="true">{plan.goal}</strong><span>{status}</span></summary>
     <PlanSections brief={plan.brief} english={english}><PlanSteps steps={plan.steps}/></PlanSections>
   </details>;
 }

@@ -31,6 +31,8 @@ export interface WorkflowStepAgent {
   sourceSection?: string;
   /** 对来源内容的短句转述，禁止把模型推测伪装成论文原文。 */
   evidence?: string;
+  /** 原文或仓库代码中的逐字证据句，供确定性溯源核验。 */
+  sourceQuote?: string;
   confidence?: 'high' | 'medium' | 'low';
   /** 本步骤预期消费/产出的文件或数据对象，供 Agent 逐步核对。 */
   inputs?: string[];
@@ -107,6 +109,25 @@ export interface PaperReproducibilityAudit {
   missing: string[];
 }
 
+export interface PaperToolCheckItem {
+  name: string;
+  status: 'ok' | 'missing' | 'unknown';
+  hit?: string;
+}
+
+export interface PaperPdfMetadata {
+  pagesRead: number;
+  totalPages: number;
+  skippedRanges?: string[];
+}
+
+export interface LearnProgressEvent {
+  stage: 'source' | 'public_data' | 'repository' | 'evidence' | 'outline' | 'steps' | 'audit' | 'done';
+  label: string;
+  detail?: string;
+  percent: number;
+}
+
 /** 文献导入的可追溯信息与确定性质量报告；随流程保存，避免导入提示关闭后丢失。 */
 export interface WorkflowPaperImport {
   importerVersion: string;
@@ -127,6 +148,13 @@ export interface WorkflowPaperImport {
   parameterEvidence?: PaperParameterEvidence[];
   /** 能否按当前草稿直接取得数据并复现的确定性审计。 */
   reproducibility?: PaperReproducibilityAudit;
+  /** Bioconda / 运行时软件收录核验结果（持久化，重新打开草稿不丢失）。 */
+  softwareCheck?: PaperToolCheckItem[];
+  /** PDF 页数与跳页信息（超过页数上限时保留透明记录）。 */
+  pdfMeta?: PaperPdfMetadata;
+  /** 上下文选取模式与截断状态，供修订和前端审计透出。 */
+  contextSelectionMode?: 'methods' | 'fulltext-fallback';
+  contextTruncated?: boolean;
   quality: PaperWorkflowQuality;
   /** 用户已在编辑器查看并确认过缺口；不代表论文没有缺失信息。 */
   reviewedAt?: number;

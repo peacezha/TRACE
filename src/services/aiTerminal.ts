@@ -2,6 +2,7 @@ import { searchCommands, suggestByContext } from './commandIndex';
 import { getRecentCommands, searchHistory } from './commandHistory';
 import { isAIProfileConfigured, loadAIProfile } from './aiProfile';
 import { analyzeOutputWithGateway, requestGatewayAutocomplete } from './aiGateway';
+import { getStoredLocale } from '../i18n';
 
 export interface Suggestion {
   completion: string;
@@ -90,7 +91,8 @@ export function cancelAutocomplete(): void {
 
 export async function analyzeTerminalOutput(selectedText: string): Promise<string> {
   const profile = loadAIProfile();
-  if (!isAIProfileConfigured(profile)) return '请先在 AI 助手中配置 API Key';
+  if (!isAIProfileConfigured(profile)) return getStoredLocale() === 'en-US'
+    ? 'Configure an API key in the AI assistant first.' : '请先在 AI 助手中配置 API Key';
 
   const text = selectedText.length > 5000
     ? `${selectedText.slice(0, 5000)}\n...[truncated]`

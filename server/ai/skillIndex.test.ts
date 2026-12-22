@@ -149,6 +149,22 @@ it('ranks direct names and localized chart tags above adjacent expanded search t
   expect(searchSkillIndex(catalog, 'system:scientific-agent-skills/seaborn', 1)[0].name).toBe('seaborn');
 });
 
+it('accepts English skill references and preserves quoted prose and unmatched delimiters', () => {
+  expect(parseSkillRequest([
+    'Use skill “user:example”',
+    '参考技能「user:example」',
+    'Use skill “system:目录/plot”',
+    'Explain Use skill “user:sample” here.',
+    'Use skill “user:mismatch」',
+  ].join('\r\n'))).toEqual({
+    text: 'Explain Use skill “user:sample” here.\r\nUse skill “user:mismatch」',
+    references: [
+      { source: 'user', filename: 'example' },
+      { source: 'system', filename: '目录/plot' },
+    ],
+  });
+});
+
 it('shares the library reference parser between readers and ignores inline quotations', () => {
   const query = [
     '参考技能「user:test」',

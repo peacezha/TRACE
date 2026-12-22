@@ -54,7 +54,7 @@ export default function CodeCard({ content }: CardProps) {
             onClick={handleCopy}
             className="trace-code-copy"
             data-copied={copied ? 'true' : undefined}
-            aria-label="复制代码"
+            aria-label={english ? 'Copy code' : '复制代码'}
           >
             {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
             <span>{copied ? (english ? 'Copied' : '已复制') : (english ? 'Copy' : '复制')}</span>
@@ -68,7 +68,7 @@ export default function CodeCard({ content }: CardProps) {
               a.click();
             }}
             className="trace-code-copy"
-            aria-label="下载文件"
+            aria-label={english ? 'Download file' : '下载文件'}
             title={english ? 'Download file' : '下载文件'}
           >
             <Download className="w-3 h-3" />
@@ -79,7 +79,7 @@ export default function CodeCard({ content }: CardProps) {
       <pre className="max-h-80 overflow-y-auto overflow-x-auto leading-relaxed">
         <code>
           {highlightCode(displayedText, ext)}
-          {codeText.length > 50000 && '\n\n... (文件过大，仅显示前 50000 字符)'}
+          {codeText.length > 50000 && (english ? '\n\n... (Only the first 50,000 characters are shown.)' : '\n\n... (文件过大，仅显示前 50000 字符)')}
         </code>
       </pre>
     </div>

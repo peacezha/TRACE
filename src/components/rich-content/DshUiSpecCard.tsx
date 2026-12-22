@@ -1,6 +1,7 @@
 // validate_dsh_ui 工具产出的 UI spec 卡片：title 标题、table→表格、text→段落、
 // image→与 ImageCard 同源的文件直出、link→外链。深色专业风与 rich-content 卡片对齐。
 
+import { useWorkflowText } from '../../i18n';
 import { useState } from 'react';
 import { LayoutGrid, Link2, Loader2 } from 'lucide-react';
 import type { DshUiSpec } from './DshUiSpec';
@@ -72,6 +73,7 @@ function SpecTable({ item }: { item: Record<string, unknown> }) {
 }
 
 function SpecImage({ item, sessionId, local, workspace, onExpand }: { item: Record<string, unknown> } & Pick<DshUiSpecCardProps, 'sessionId' | 'local' | 'workspace'> & { onExpand?: (src: string, title?: string) => void }) {
+  const t = useWorkflowText();
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState(false);
   const source = asText(item.path ?? item.src ?? item.url);
@@ -83,7 +85,7 @@ function SpecImage({ item, sessionId, local, workspace, onExpand }: { item: Reco
     : buildFileViewUrl(source, { sessionId, local, workspace });
 
   if (error) {
-    return <div className="text-xs text-zinc-400">图片加载失败：{source}</div>;
+    return <div className="text-xs text-zinc-400">{t('图片加载失败：')}{source}</div>;
   }
   return (
     <figure className="space-y-1">
@@ -97,7 +99,7 @@ function SpecImage({ item, sessionId, local, workspace, onExpand }: { item: Reco
           src={src}
           alt={caption || source}
           className={`max-h-80 max-w-full object-contain ${onExpand ? 'cursor-pointer' : ''}`}
-          title={onExpand ? '点击放大' : undefined}
+          title={onExpand ? t('点击放大') : undefined}
           onLoad={() => setLoaded(true)}
           onError={() => setError(true)}
           onClick={onExpand ? () => onExpand(src, caption || undefined) : undefined}

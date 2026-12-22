@@ -1,3 +1,4 @@
+import { useWorkflowLocale, useWorkflowText } from '../../i18n';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
@@ -77,6 +78,8 @@ export default function FigureChatPanel({
   onFocusItems,
   onOpenAiSettings,
 }: FigureChatPanelProps) {
+  const english = useWorkflowLocale() === 'en-US';
+  const t = useWorkflowText();
   const [streaming, setStreaming] = useState(false);
   const [statusText, setStatusText] = useState('');
   const [streamContent, setStreamContent] = useState('');
@@ -317,7 +320,7 @@ export default function FigureChatPanel({
         <div className="flex flex-wrap items-center gap-1">
           <span className="inline-flex items-center gap-1 rounded-full bg-sky-100/80 px-2 py-0.5 text-[10px] font-medium text-sky-800 dark:bg-sky-950 dark:text-sky-300">
             <Sparkles size={10} />
-            {activeSkills.length > 0 ? `优先使用：${activeSkills.map(s => s.title).join('、')}` : `AI 自动匹配技能（${skills.length} 项）`}
+            {activeSkills.length > 0 ? english ? `Preferred skills: ${activeSkills.map(s => s.titleEn || t(s.title)).join(', ')}` : `优先使用：${activeSkills.map(s => s.title).join('、')}` : `AI 自动匹配技能（${skills.length} 项）`}
           </span>
           {dataSources.map(ds => (
             <span
@@ -364,7 +367,7 @@ export default function FigureChatPanel({
                 onClick={() => void handleSend(prompt)}
                 className="block w-full rounded-xl border border-slate-200/80 bg-slate-50/70 p-2.5 text-left text-[11px] leading-relaxed text-slate-700 transition hover:border-sky-400 hover:bg-sky-50/60 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-200"
               >
-                {prompt}
+                {t(prompt)}
               </button>
             ))}
           </div>
@@ -439,7 +442,7 @@ export default function FigureChatPanel({
                 </div>
               )}
 
-              <div className={`prose prose-xs max-w-none leading-relaxed ${msg.role === 'user' ? 'prose-invert text-white' : 'dark:prose-invert'}`}>
+              <div data-user-content="true" className={`prose prose-xs max-w-none leading-relaxed ${msg.role === 'user' ? 'prose-invert text-white' : 'dark:prose-invert'}`}>
                 <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
               </div>
 

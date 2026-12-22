@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import { Suggestion } from '../services/aiTerminal';
 import { useI18n } from '../i18n';
+import { englishCommandDescription } from '../i18n/commandDescriptions';
 
 interface CommandSuggestProps {
   suggestions: Suggestion[];
@@ -168,7 +169,7 @@ export default function CommandSuggest({
         }}
       >
         <span
-          className="font-mono text-sm text-scholar-500 opacity-40"
+          data-user-content="true" className="font-mono text-sm text-scholar-500 opacity-40"
         >
           {topSuggestion.completion}
         </span>
@@ -199,13 +200,11 @@ export default function CommandSuggest({
               onMouseEnter={() => setActiveIndex(i)}
               onClick={() => onAccept(s.completion)}
             >
-              <div className={i === activeIndex ? 'text-accent-dark font-medium' : 'text-scholar-200'}>
+              <div data-user-content="true" className={i === activeIndex ? 'text-accent-dark font-medium' : 'text-scholar-200'}>
                 {i === activeIndex ? '\u25B6 ' : '  '}{s.completion}
               </div>
-              <div className={`text-[11px] mt-0.5 ml-4 ${danger ? 'text-red-600' : 'text-scholar-400'}`}>
-                {danger ? '\u26A0 ' : ''}{isEnglish && /[\u3400-\u9fff]/.test(s.explanation)
-                  ? (danger ? 'Potentially destructive command' : 'Command suggestion')
-                  : s.explanation}
+              <div data-i18n-skip="true" className={`text-[11px] mt-0.5 ml-4 ${danger ? 'text-red-600' : 'text-scholar-400'}`}>
+                {danger ? '\u26A0 ' : ''}{isEnglish ? englishCommandDescription(s.explanation, danger) : s.explanation}
               </div>
             </div>
           );
@@ -214,7 +213,7 @@ export default function CommandSuggest({
         {/* Footer hint */}
         <div className="px-3 py-1.5 text-[10px] text-scholar-500 bg-scholar-900/50 border-t border-scholar-700/30 flex gap-3">
           <span>Tab 补全</span>
-          <span>\u2191\u2193 浏览</span>
+          <span>{isEnglish ? '↑↓ Navigate' : '↑↓ 浏览'}</span>
           <span>Esc 关闭</span>
         </div>
       </div>

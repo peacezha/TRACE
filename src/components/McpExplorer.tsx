@@ -1,3 +1,4 @@
+import { useWorkflowLocale } from '../i18n';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
@@ -89,6 +90,7 @@ export default function McpExplorer({
   onOpenWebPanel,
   initialPresetId,
 }: McpExplorerProps) {
+  const english = useWorkflowLocale() === 'en-US';
   const [servers, setServers] = useState<McpServerSummary[]>([]);
   const [loadingServers, setLoadingServers] = useState(true);
   const [selectedServerId, setSelectedServerId] = useState<string>('');
@@ -462,7 +464,11 @@ export default function McpExplorer({
             </span>
           ) : servers.length === 0 ? (
             <div className="w-full rounded-lg border border-dashed border-scholar-700 bg-scholar-900/40 px-3.5 py-4 text-xs text-scholar-400">
-              当前尚未添加自定义 MCP 服务。点击右上角 <span className="font-medium text-scholar-200">「添加 MCP 服务」</span> 可接入任意兼容 Streamable HTTP 协议的实验室工具或第三方生信 MCP 服务；日常多物种检索请直接使用上方 <span className="font-medium text-scholar-200">「多物种数据库」</span> 页签。
+              {english ? <>
+                No custom MCP services yet. Select <strong>Add MCP service</strong> in the top right to connect lab tools or third-party services that support Streamable HTTP. For routine searches, use the <strong>Multi-species databases</strong> tab above.
+              </> : <>
+                当前尚未添加自定义 MCP 服务。点击右上角 <span className="font-medium text-scholar-200">「添加 MCP 服务」</span> 可接入任意兼容 Streamable HTTP 协议的实验室工具或第三方生信 MCP 服务；日常多物种检索请直接使用上方 <span className="font-medium text-scholar-200">「多物种数据库」</span> 页签。
+              </>}
             </div>
           ) : (
             servers.map(srv => {
@@ -686,7 +692,9 @@ export default function McpExplorer({
                       type="button"
                       onClick={() =>
                         onAskAi(
-                          `请调用 MCP 工具 ${activeServer.id}/${selectedTool.name}（参数参考：${JSON.stringify(formValues)}）并帮我详细解读结果。`,
+                          english
+                            ? `Call the MCP tool ${activeServer.id}/${selectedTool.name} with these parameters: ${JSON.stringify(formValues)}. Explain the results in detail.`
+                            : `请调用 MCP 工具 ${activeServer.id}/${selectedTool.name}（参数参考：${JSON.stringify(formValues)}）并帮我详细解读结果。`,
                         )
                       }
                       className="btn-ghost !px-2.5 !py-1.5 text-xs"

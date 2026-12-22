@@ -1,3 +1,4 @@
+import { useWorkflowLocale, useWorkflowText } from '../../i18n';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
@@ -104,6 +105,8 @@ export default function FigureSkillPicker({
   onSelectItemIds,
   onChangeItems,
 }: FigureSkillPickerProps) {
+  const english = useWorkflowLocale() === 'en-US';
+  const t = useWorkflowText();
   const [paneTab, setPaneTab] = useState<'skills' | 'data' | 'layers'>('data');
   const prevItemCountRef = useRef(items.length);
   useEffect(() => {
@@ -363,7 +366,7 @@ export default function FigureSkillPicker({
                           style={{ backgroundColor: skill.accentColor }}
                         />
                         <h4 className="truncate text-xs font-semibold text-slate-800 dark:text-slate-100">
-                          {skill.title}
+                          {english ? skill.titleEn || t(skill.title) : skill.title}
                         </h4>
                       </div>
                       <span className={`shrink-0 rounded border px-1.5 py-0.2 text-[10px] font-medium ${badge.cls}`}>
@@ -390,7 +393,7 @@ export default function FigureSkillPicker({
                       <div className="flex shrink-0 items-center gap-1">
                         <button
                           type="button"
-                          aria-label={`优先使用 ${skill.title}`}
+                          aria-label={english ? `Prefer ${skill.titleEn || t(skill.title)}` : `优先使用 ${skill.title}`}
                           aria-pressed={selected}
                           disabled={!selected && selectedSkillIds.length >= 4}
                           onClick={() => onToggleSkill(skill.id)}
@@ -493,7 +496,7 @@ export default function FigureSkillPicker({
                     <div className="flex items-start justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-1.5">
                         <FileSpreadsheet size={14} className="shrink-0 text-emerald-600" />
-                        <span className="truncate text-xs font-semibold text-slate-800 dark:text-slate-100" title={ds.path}>
+                        <span className="truncate text-xs font-semibold text-slate-800 dark:text-slate-100" data-user-content="true" title={ds.path}>
                           {ds.name}
                         </span>
                       </div>
@@ -684,7 +687,7 @@ export default function FigureSkillPicker({
             <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3 dark:border-slate-800">
               <div>
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  {skillModal?.meta.title || '加载技能规范…'}
+                  {(english ? skillModal?.meta.titleEn : undefined) || skillModal?.meta.title || '加载技能规范…'}
                 </h3>
                 {skillModal && (
                   <p className="text-[11px] text-slate-400">{skillModal.meta.sourcePath}</p>
@@ -835,7 +838,7 @@ export default function FigureSkillPicker({
                         ) : (
                           <FileSpreadsheet size={14} className="shrink-0 text-emerald-600" />
                         )}
-                        <span className="truncate text-slate-700 dark:text-slate-200">{entry.name}</span>
+                        <span data-user-content="true" className="truncate text-slate-700 dark:text-slate-200">{entry.name}</span>
                       </button>
                       {!isDir && (
                         <button

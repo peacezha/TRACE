@@ -1,5 +1,7 @@
 // 流程（Workflow）前端 API 客户端
-import type { Workflow, WorkflowPaperImport } from '@/shared/workflow';
+import type {
+  LearnProgressEvent, PaperPdfMetadata, PaperToolCheckItem, Workflow, WorkflowPaperImport,
+} from '@/shared/workflow';
 import type { PreflightResult, PreflightRunReport } from '@/shared/flowManifest';
 import { workflowSlug, workflowSlugLegacy, workflowSlugParenLegacy } from '@/shared/flowManifest';
 import { getStoredLocale } from '../../i18n';
@@ -9,16 +11,29 @@ function notifyCatalogue(detail: { workflow?: Workflow; deletedId?: string }): v
   if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(WORKFLOW_CATALOG_CHANGED, { detail }));
 }
 
-export type { Workflow, WorkflowStep, WorkflowParam } from '@/shared/workflow';
+export type {
+  LearnProgressEvent, PaperPdfMetadata, PaperToolCheckItem, Workflow, WorkflowStep, WorkflowParam,
+} from '@/shared/workflow';
 export type { FlowManifest, PreflightResult, PreflightItemResult, PreflightRunIssue, PreflightRunReport } from '@/shared/flowManifest';
+
+function friendlyHttpError(status: number, serverMessage?: string): string {
+  if (serverMessage) return serverMessage;
+  const en = getStoredLocale() === 'en-US';
+  if (status === 504 || status === 502) {
+    return en
+      ? `Server/proxy timed out (HTTP ${status}). The AI model took too long to respond; please retry or shorten the input.`
+      : `服务或网关响应超时（HTTP ${status}）。模型处理耗时较长，请重试或缩短输入内容。`;
+  }
+  return `HTTP ${status}`;
+}
 
 async function request(path: string, options: RequestInit = {}): Promise<any> {
   const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
     ...options,
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+  if (!res.ok) throw new Error(friendlyHttpError(res.status, data?.error));
   return data;
 }
 
@@ -38,7 +53,7 @@ export async function matchWorkflows(query: string): Promise<(Workflow & { score
 export async function createWorkflow(input: Partial<Workflow>): Promise<Workflow> {
   const data = await request('/api/workflows', {
     method: 'POST',
-    body: JSON.stringify(input),
+    body: JSON.stringify({ ...input, locale: getStoredLocale() }),
   });
   notifyCatalogue({ workflow: data.workflow });
   return data.workflow;
@@ -47,7 +62,7 @@ export async function createWorkflow(input: Partial<Workflow>): Promise<Workflow
 export async function updateWorkflow(id: string, input: Partial<Workflow>): Promise<Workflow> {
   const data = await request(`/api/workflows/${encodeURIComponent(id)}`, {
     method: 'PUT',
-    body: JSON.stringify(input),
+    body: JSON.stringify({ ...input, locale: getStoredLocale() }),
   });
   notifyCatalogue({ workflow: data.workflow });
   return data.workflow;
@@ -66,19 +81,20 @@ export async function setWorkflowLifecycle(id: string, state: 'active' | 'pendin
   return data.workflow;
 }
 
-export async function draftWorkflow(description: string, profile: { provider: string; model: string; apiKey: string; baseUrl?: string }): Promise<Partial<Workflow>> {
+export async function draftWorkflow(
+  description: string,
+  profile: { provider: string; model: string; apiKey: string; baseUrl?: string },
+  options?: { signal?: AbortSignal },
+): Promise<Partial<Workflow>> {
   const data = await request('/api/workflows/draft', {
     method: 'POST',
+    signal: options?.signal,
     body: JSON.stringify({ description, profile, locale: getStoredLocale() }),
   });
   return data.draft;
 }
 
-/** 从文献学习流程：DOI 或 PDF 提取的论文文本 → AI 提取为流程草稿 */
-export async function learnFromPaper(
-  input: { doi?: string; paperText?: string; pasteSource?: 'paste' },
-  profile: { provider: string; model: string; apiKey: string; baseUrl?: string },
-): Promise<{
+export interface LearnFromPaperResult {
   draft: Partial<Workflow>;
   /** 草稿箱条目 id：学习内容已持久化，可找回、可继续修订 */
   draftId: string | null;
@@ -86,8 +102,20 @@ export async function learnFromPaper(
   paperChars: number;
   repoUsed: string | null;
   repoFiles: string[];
-  softwareCheck: Array<{ name: string; status: 'ok' | 'missing' | 'unknown'; hit?: string }>;
+  softwareCheck: PaperToolCheckItem[];
   paperImport: WorkflowPaperImport;
+  parameterCoverage?: {
+    covered: number;
+    missingCount: number;
+    missing: Array<{ token: string; kind: string; sentence: string }>;
+  };
+  evidenceStats?: {
+    tools: number;
+    parameters: number;
+    thresholds: number;
+    references: number;
+    datasets: number;
+  } | null;
   context: {
     selectedChars: number;
     methodSections: string[];
@@ -95,11 +123,9 @@ export async function learnFromPaper(
     selectionMode: 'methods' | 'fulltext-fallback';
     truncated: boolean;
   };
-}> {
-  const data = await request('/api/workflows/learn', {
-    method: 'POST',
-    body: JSON.stringify({ ...input, profile, locale: getStoredLocale() }),
-  });
+}
+
+function normalizeLearnResult(data: any): LearnFromPaperResult {
   return {
     draft: data.draft,
     draftId: data.draftId || null,
@@ -109,8 +135,99 @@ export async function learnFromPaper(
     repoFiles: data.repoFiles || [],
     softwareCheck: data.softwareCheck || [],
     paperImport: data.paperImport,
+    parameterCoverage: data.parameterCoverage,
+    evidenceStats: data.evidenceStats ?? null,
     context: data.context || { selectedChars: 0, methodSections: [], dataSections: [], selectionMode: 'fulltext-fallback', truncated: false },
   };
+}
+
+/** 从文献学习流程：DOI 或 PDF 提取的论文文本 → AI 提取为流程草稿（支持 SSE 实时分阶段进度与取消） */
+export async function learnFromPaper(
+  input: {
+    doi?: string;
+    paperText?: string;
+    pasteSource?: 'paste';
+    repoUrl?: string;
+    pdfMeta?: PaperPdfMetadata;
+  },
+  profile: { provider: string; model: string; apiKey: string; baseUrl?: string },
+  options?: {
+    signal?: AbortSignal;
+    onProgress?: (event: LearnProgressEvent) => void;
+  },
+): Promise<LearnFromPaperResult> {
+  const wantStream = Boolean(options?.onProgress);
+  const res = await fetch('/api/workflows/learn', {
+    method: 'POST',
+    signal: options?.signal,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(wantStream ? { Accept: 'text/event-stream' } : {}),
+    },
+    body: JSON.stringify({
+      ...input,
+      ...(wantStream ? { stream: true } : {}),
+      profile,
+      locale: getStoredLocale(),
+    }),
+  });
+
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}));
+    throw new Error(friendlyHttpError(res.status, errData?.error));
+  }
+
+  if (wantStream && contentType.includes('text/event-stream') && res.body) {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finalPayload: any = null;
+    let streamError: string | null = null;
+
+    const handleFrame = (frame: string) => {
+      let eventName = 'message';
+      const dataLines: string[] = [];
+      for (const line of frame.split(/\r?\n/)) {
+        if (line.startsWith('event:')) eventName = line.slice(6).trim();
+        else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+      }
+      if (!dataLines.length) return;
+      const rawData = dataLines.join('\n');
+      try {
+        const parsed = JSON.parse(rawData);
+        if (eventName === 'progress') options?.onProgress?.(parsed as LearnProgressEvent);
+        else if (eventName === 'result') finalPayload = parsed;
+        else if (eventName === 'error') streamError = parsed?.error || friendlyHttpError(parsed?.status || 502);
+      } catch { /* ignore malformed heartbeat frames */ }
+    };
+
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (value) {
+          buffer += decoder.decode(value, { stream: !done });
+          const frames = buffer.split(/\r?\n\r?\n/);
+          buffer = frames.pop() || '';
+          for (const frame of frames) handleFrame(frame);
+        }
+        if (done) break;
+      }
+      if (buffer.trim()) handleFrame(buffer);
+    } finally {
+      reader.releaseLock();
+    }
+    if (streamError) throw new Error(streamError);
+    if (!finalPayload) {
+      throw new Error(getStoredLocale() === 'en-US'
+        ? 'Literature learning stream ended unexpectedly before returning a result. Please retry.'
+        : '文献学习连接提前断开，未收到最终结果，请重试。');
+    }
+    return normalizeLearnResult(finalPayload);
+  }
+
+  const data = await res.json().catch(() => ({}));
+  return normalizeLearnResult(data);
 }
 
 // ── 文献学习草稿箱（持久化，避免切走页面后学习内容丢失） ────────────────────
@@ -137,24 +254,44 @@ export async function getLearnDraft(id: string): Promise<{
   id: string;
   name: string;
   sourceLabel: string;
+  doi?: string;
+  repoUrl?: string;
   createdAt: number;
   updatedAt: number;
   revisionNotes: string[];
+  softwareCheck?: PaperToolCheckItem[];
+  pdfMeta?: PaperPdfMetadata;
   draft: Partial<Workflow>;
 }> {
   const data = await request(`/api/workflows/learn-drafts/${encodeURIComponent(id)}`);
   return data.draft;
 }
 
+/** 持久化编辑器里的手动修改到学习草稿箱，并同步服务端确定性审计分数 */
+export async function updateLearnDraftApi(
+  id: string,
+  draft: Partial<Workflow>,
+): Promise<{ draft: Partial<Workflow>; paperImport?: WorkflowPaperImport; updatedAt?: number }> {
+  const data = await request(`/api/workflows/learn-drafts/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify({ draft, locale: getStoredLocale() }),
+  });
+  return { draft: data.draft, paperImport: data.paperImport, updatedAt: data.updatedAt };
+}
+
 export async function deleteLearnDraftApi(id: string): Promise<void> {
   await request(`/api/workflows/learn-drafts/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
 
-/** 按用户反馈让 AI 修订学习草稿；返回修订后的完整草稿与一句话修订说明 */
+/** 按用户反馈让 AI 修订学习草稿；支持带入当前手动改动与取消信号 */
 export async function reviseLearnDraft(
   id: string,
   feedback: string,
   profile: { provider: string; model: string; apiKey: string; baseUrl?: string },
+  options?: {
+    currentDraft?: Partial<Workflow>;
+    signal?: AbortSignal;
+  },
 ): Promise<{
   draft: Partial<Workflow>;
   revisionNote: string;
@@ -162,7 +299,13 @@ export async function reviseLearnDraft(
 }> {
   const data = await request(`/api/workflows/learn-drafts/${encodeURIComponent(id)}/revise`, {
     method: 'POST',
-    body: JSON.stringify({ feedback, profile, locale: getStoredLocale() }),
+    signal: options?.signal,
+    body: JSON.stringify({
+      feedback,
+      profile,
+      locale: getStoredLocale(),
+      ...(options?.currentDraft ? { currentDraft: options.currentDraft } : {}),
+    }),
   });
   return { draft: data.draft, revisionNote: data.revisionNote || '', paperImport: data.paperImport };
 }

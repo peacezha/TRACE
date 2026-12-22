@@ -1,3 +1,4 @@
+import { useWorkflowLocale } from '../i18n';
 import { useState } from 'react';
 import { Plus, X, Server } from 'lucide-react';
 
@@ -24,6 +25,7 @@ interface ClusterTabStripProps {
 export default function ClusterTabStrip({
   tabs, activeId, onSelect, onReorder, onClose, onAdd, size = 'md',
 }: ClusterTabStripProps) {
+  const english = useWorkflowLocale() === 'en-US';
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [overIndex, setOverIndex] = useState<number | null>(null);
 
@@ -62,12 +64,12 @@ export default function ClusterTabStrip({
             } ${isDropTarget ? 'border-l-2 !border-l-accent' : ''} ${dragIndex === i ? 'opacity-40' : ''}`}
           >
             <Server className={`${size === 'sm' ? 'w-3 h-3' : 'w-3.5 h-3.5'} shrink-0 ${isActive ? 'text-accent' : ''}`} />
-            <span className={`${size === 'sm' ? 'text-[11px]' : 'text-xs'} font-medium max-w-40 truncate`}>{tab.label}</span>
+            <span data-user-content="true" className={`${size === 'sm' ? 'text-[11px]' : 'text-xs'} font-medium max-w-40 truncate`}>{tab.label}</span>
             {onClose && tab.closable !== false && (
               <button
                 onClick={e => { e.stopPropagation(); onClose(tab.id); }}
                 className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 text-scholar-500 hover:text-red-500 transition-all shrink-0"
-                aria-label={`断开 ${tab.label}`}
+                aria-label={english ? `Disconnect ${tab.label}` : `断开 ${tab.label}`}
                 title="断开并关闭"
               >
                 <X className="w-3 h-3" />

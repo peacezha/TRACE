@@ -12,6 +12,11 @@ import { BIOINFORMATICS_PHRASES } from './bioinformatics';
 import { WORKFLOW_PHRASES, translateWorkflowTemplate } from './workflowCopy';
 import { WORKFLOW_RUNTIME_PHRASES } from '../../shared/workflowLocale';
 import { currentProductText } from '../../shared/branding';
+import { workspaceCopy, translateWorkspaceDynamic } from './workspaceCopy';
+import { chatCopy, translateChatDynamic } from './chatCopy';
+import { computeCopy, translateComputeDynamic } from './computeCopy';
+import { scienceCopy, translateScienceDynamic } from './scienceCopy';
+import { panelCopy, translatePanelDynamic } from './panelCopy';
 
 export type AppLocale = 'zh-CN' | 'en-US';
 
@@ -929,6 +934,13 @@ for (const [zh, en] of UI_PHRASES) {
   if (!ZH_TO_EN.has(zh)) ZH_TO_EN.set(zh, en);
   if (!EN_TO_ZH.has(en)) EN_TO_ZH.set(en, zh);
 }
+// Only extend the Chinese source catalog. The DOM remembers its original text,
+// so reverse aliases here could accidentally rename native English labels.
+for (const copy of [workspaceCopy, panelCopy, chatCopy, computeCopy, scienceCopy]) {
+  for (const [zh, en] of Object.entries(copy)) {
+    if (!ZH_TO_EN.has(zh)) ZH_TO_EN.set(zh, en);
+  }
+}
 // Runtime metadata has one authoritative reviewed translation shared with
 // generated reports; legacy display-only aliases must not override it.
 for (const [zh, en] of WORKFLOW_RUNTIME_PHRASES) {
@@ -972,6 +984,11 @@ function translateUiTextUncached(value: string, locale: AppLocale): string {
   // Chinese hybrid). Exact phrases and typed templates keep the boundary
   // between interface copy and domain/user content auditable.
   if (locale === 'en-US') {
+    if (!/\p{Script=Han}/u.test(core)) return value;
+    const nested = (s: string) => s.length < core.length ? translateUiText(s, locale) : s;
+    const translated = translateWorkspaceDynamic(core, nested) ?? translatePanelDynamic(core, nested)
+      ?? translateChatDynamic(core) ?? translateComputeDynamic(core) ?? translateScienceDynamic(core);
+    if (translated !== undefined) return leading + translated + trailing;
     const stepCount = core.match(/^(\d+) 步( · 默认按流程执行)?$/);
     if (stepCount) return `${leading}${stepCount[1]} ${Number(stepCount[1]) === 1 ? 'step' : 'steps'}${stepCount[2] ? ' · Follow the workflow by default' : ''}${trailing}`;
     const parameterCount = core.match(/^(\d+) 个参数$/);
@@ -1031,7 +1048,7 @@ const SOURCE_TEXT = new WeakMap<Node, { source: string; rendered: string }>();
 const HAS_ASCII_LETTER = /[A-Za-z]/;
 const SKIP_TAG_NAMES = new Set(['SCRIPT', 'STYLE', 'CODE', 'PRE', 'SVG']);
 const SKIP_SELECTOR = 'script, style, code, pre, svg, textarea, .xterm, [data-i18n-skip="true"], [data-user-content="true"]';
-const LOCALIZED_ATTRS = ['title', 'aria-label', 'placeholder'] as const;
+const LOCALIZED_ATTRS = ['title', 'aria-label', 'aria-description', 'aria-valuetext', 'placeholder', 'alt', 'data-tooltip', 'label'];
 
 function isSkippedElementSelf(element: Element): boolean {
   if (SKIP_TAG_NAMES.has(element.tagName)) return true;
@@ -1199,7 +1216,7 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
       subtree: true,
       characterData: true,
       attributes: true,
-      attributeFilter: ['title', 'aria-label', 'placeholder'],
+      attributeFilter: LOCALIZED_ATTRS,
     });
     return () => observer.disconnect();
   }, [locale]);

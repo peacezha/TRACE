@@ -136,7 +136,7 @@ const TaskRow = memo(function TaskRow({ task, onPause, onResume, onCancel, onRet
       {/* Source filename */}
       <div className="queue-col queue-col-source" data-testid={`task-source-${task.id}`}>
         <div className="min-w-0 flex-1">
-          <span className="queue-filename block" title={getSourceDisplay(task)}>
+          <span data-user-content="true" className="queue-filename block" title={getSourceDisplay(task)}>
             {getSourceDisplay(task)}
           </span>
           {task.error && (
@@ -149,7 +149,7 @@ const TaskRow = memo(function TaskRow({ task, onPause, onResume, onCancel, onRet
 
       {/* Destination */}
       <div className="queue-col queue-col-dest" data-testid={`task-dest-${task.id}`}>
-        <span className="queue-dest" title={getDestDisplay(task)}>
+        <span data-user-content="true" className="queue-dest" title={getDestDisplay(task)}>
           {getDestDisplay(task)}
         </span>
       </div>

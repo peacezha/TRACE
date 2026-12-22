@@ -1,3 +1,4 @@
+import { desktopModelFetch } from './desktopModelFetch';
 // LangGraph.js 引擎：第三套 Agent 引擎（普通对话的规划执行）。
 // 与原生引擎共用同一批集群工具与纪律（run_command 守卫、计划状态机、技能检索、
 // 回答打磨层），但由 LangGraph 的 ReAct 状态图驱动"思考→工具→观察→再思考"循环，
@@ -44,7 +45,7 @@ function modelFor(profile: AgentCtx['profile']): ChatOpenAI {
   const omitTemp = /reasoner|v4-pro|r1|qwq|qwen3|^o[134](?:-|$)|^gpt-5|kimi-k[23]/i.test(profile.model || '');
   // @langchain/openai 的 completions 转换器不会将 additional_kwargs.reasoning_content 写回出站请求，
   // 通过 reasoning-aware fetch 旁路捕获并原样回填真实 reasoning_content（以及缺失项兜底 ""）。
-  const reasoningFetch = createReasoningAwareFetch(globalThis.fetch, {
+  const reasoningFetch = createReasoningAwareFetch(desktopModelFetch(profile), {
     alwaysEnsureAssistants: needsReasoningContentPassback(profile),
     trackStreamReasoning: true,
   });

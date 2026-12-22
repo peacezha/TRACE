@@ -65,7 +65,7 @@ export default function AgentPlanPanel({ plan, english, initiallyOpen = false }:
       >
         <span className={`font-medium ${cancelled ? 'text-scholar-500' : 'text-accent'}`}>{english ? 'Task list' : '任务清单'}</span>
         <span className="text-scholar-400">{english ? `Step ${finished}/${total}` : `步骤 ${finished}/${total}`}</span>
-        <span className={`min-w-0 flex-1 truncate ${cancelled ? 'text-scholar-500 line-through' : 'text-scholar-300'}`}>{summary}</span>
+        <span data-user-content="true" className={`min-w-0 flex-1 truncate ${cancelled ? 'text-scholar-500 line-through' : 'text-scholar-300'}`}>{summary}</span>
         {open ? <ChevronUp className="h-3.5 w-3.5 shrink-0 text-scholar-500" /> : <ChevronDown className="h-3.5 w-3.5 shrink-0 text-scholar-500" />}
       </button>
       {open && (
@@ -73,7 +73,7 @@ export default function AgentPlanPanel({ plan, english, initiallyOpen = false }:
           {plan.steps.map(step => (
             <li key={step.id} className="flex items-start gap-2" data-step-status={step.status}>
               <span className="mt-0.5"><StepStatusIcon status={step.status} /></span>
-              <div className={`min-w-0 flex-1 break-words ${step.status === 'done' || step.status === 'skipped' ? 'text-scholar-500' : step.status === 'running' ? 'text-scholar-100' : step.status === 'failed' ? 'text-red-400' : 'text-scholar-300'}`}>
+              <div data-user-content="true" className={`min-w-0 flex-1 break-words ${step.status === 'done' || step.status === 'skipped' ? 'text-scholar-500' : step.status === 'running' ? 'text-scholar-100' : step.status === 'failed' ? 'text-red-400' : 'text-scholar-300'}`}>
                 {step.verification ? <details className="lab-todo-step">
                   <summary>{step.id}. {step.title}</summary>
                   <p>{step.verification}</p>

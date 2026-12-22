@@ -339,7 +339,9 @@ export function buildClusterJobDirectives(
 export function renderClusterJobHeaderPreview(
   config: ClusterJobConfig,
   effectiveScheduler?: ResolvedSchedulerKind,
+  locale: 'zh-CN' | 'en-US' = 'zh-CN',
 ): string {
+  const english = locale === 'en-US';
   const sched: ResolvedSchedulerKind =
     config.scheduler !== 'auto'
       ? config.scheduler
@@ -347,10 +349,10 @@ export function renderClusterJobHeaderPreview(
 
   if (sched === 'none') {
     const out = ['#!/usr/bin/env bash'];
-    if (config.cores) out.push(`export OMP_NUM_THREADS=${config.cores}  # 默认并发线程`);
+    if (config.cores) out.push(`export OMP_NUM_THREADS=${config.cores}  # ${english ? 'Default thread limit' : '默认并发线程'}`);
     if (config.workDir) out.push(`cd "${config.workDir}"`);
     if (config.envInit) out.push(config.envInit);
-    out.push('# 长任务后台执行：nohup bash job.sh > job.log 2>&1 &');
+    out.push(english ? '# Run long jobs in the background: nohup bash job.sh > job.log 2>&1 &' : '# 长任务后台执行：nohup bash job.sh > job.log 2>&1 &');
     return out.join('\n');
   }
 
@@ -359,7 +361,7 @@ export function renderClusterJobHeaderPreview(
   if (directives.length > 0) {
     out.push(...directives);
   } else {
-    out.push(`# 将按 ${sched.toUpperCase()} 调度器自动适配提交参数`);
+    out.push(english ? `# Submission options will be set automatically for ${sched.toUpperCase()}` : `# 将按 ${sched.toUpperCase()} 调度器自动适配提交参数`);
   }
   if (config.workDir) out.push(`cd "${config.workDir}"`);
   if (config.envInit) out.push('', config.envInit);
@@ -369,24 +371,28 @@ export function renderClusterJobHeaderPreview(
 export function formatClusterJobConfigSummary(
   config?: ClusterJobConfig | null,
   effectiveScheduler?: ResolvedSchedulerKind,
+  locale: 'zh-CN' | 'en-US' = 'zh-CN',
 ): string {
-  if (!config) return '自动探测';
+  const english = locale === 'en-US';
+  const automatic = english ? 'Auto-detect' : '自动探测';
+  if (!config) return automatic;
   const sched = config.scheduler !== 'auto'
     ? config.scheduler
     : (effectiveScheduler || config.probed?.scheduler || 'auto');
   const schedMap: Record<string, string> = {
-    auto: '自动探测',
+    auto: automatic,
     lsf: 'LSF',
     slurm: 'Slurm',
     pbs: 'PBS',
-    donau: '多瑙',
-    none: '无调度器',
-    unknown: '自动探测',
+    donau: english ? 'Donau' : '多瑙',
+    none: english ? 'No scheduler' : '无调度器',
+    unknown: automatic,
   };
-  const parts: string[] = [schedMap[sched] || '自动探测'];
-  if (config.queue) parts.push(`${sched === 'slurm' ? '分区' : '队列'} ${config.queue}`);
-  if (config.account) parts.push(`账号 ${config.account}`);
-  if (config.cores) parts.push(`${config.cores}核`);
+  const parts: string[] = [schedMap[sched] || automatic];
+  const queueLabel = sched === 'slurm' ? (english ? 'Partition' : '分区') : (english ? 'Queue' : '队列');
+  if (config.queue) parts.push(`${queueLabel} ${config.queue}`);
+  if (config.account) parts.push(`${english ? 'Account' : '账号'} ${config.account}`);
+  if (config.cores) parts.push(english ? `${config.cores} ${config.cores === 1 ? 'core' : 'cores'}` : `${config.cores}核`);
   if (config.memory) parts.push(config.memory);
   if (config.accelerator) parts.push(config.accelerator);
   return parts.join(' · ');

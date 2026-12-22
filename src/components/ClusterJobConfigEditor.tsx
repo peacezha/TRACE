@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { useWorkflowLocale } from '../i18n';
 import { ChevronDown, ChevronRight, Code2, Cpu, Sparkles, RotateCcw } from 'lucide-react';
 import {
   CLUSTER_JOB_PRESETS,
@@ -28,6 +29,7 @@ export default function ClusterJobConfigEditor({
   effectiveScheduler,
   compact = false,
 }: ClusterJobConfigEditorProps) {
+  const locale = useWorkflowLocale();
   const [showAdvanced, setShowAdvanced] = useState(
     Boolean(value.envInit || value.workDir || value.extraDirectives),
   );
@@ -127,6 +129,7 @@ export default function ClusterJobConfigEditor({
   const previewText = renderClusterJobHeaderPreview(
     value,
     effectiveScheduler && effectiveScheduler !== 'unknown' ? effectiveScheduler : probed?.scheduler,
+    locale,
   );
 
   return (
@@ -188,14 +191,14 @@ export default function ClusterJobConfigEditor({
           {probed.queues && probed.queues.length > 0 && !isDirectHost && (
             <div>
               <span className="block text-[10px] text-scholar-400 mb-1">
-                点击快速填入可用{isSlurm ? '分区' : '队列'}：
+                {locale === 'en-US' ? (isSlurm ? 'Select an available partition:' : 'Select an available queue:') : `点击快速填入可用${isSlurm ? '分区' : '队列'}：`}
               </span>
               <div className="flex flex-wrap gap-1">
                 {probed.queues.slice(0, 16).map(q => {
                   const selected = value.queue === q;
                   return (
                     <button
-                      key={q}
+                      key={q} data-user-content="true"
                       type="button"
                       onClick={() => update({ queue: selected ? undefined : q })}
                       className={`px-1.5 py-0.5 rounded font-mono text-[10px] border transition-colors ${
@@ -219,7 +222,7 @@ export default function ClusterJobConfigEditor({
                   const selected = value.account === acct;
                   return (
                     <button
-                      key={acct}
+                      key={acct} data-user-content="true"
                       type="button"
                       onClick={() => update({ account: selected ? undefined : acct })}
                       className={`px-1.5 py-0.5 rounded font-mono text-[10px] border transition-colors ${

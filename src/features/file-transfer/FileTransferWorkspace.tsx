@@ -1,3 +1,4 @@
+import { useWorkflowLocale } from '../../i18n';
 import { useReducer, useEffect, useCallback, useRef, useState, useMemo } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 import type { Socket } from 'socket.io-client';
@@ -108,6 +109,7 @@ export default function FileTransferWorkspace({
   onConnectStorage,
   onReconnectEndpoint,
 }: FileTransferWorkspaceProps) {
+  const english = useWorkflowLocale() === 'en-US';
   const [state, dispatch] = useReducer(
     reduceFileTransfer,
     initialFileTransferState,
@@ -1275,14 +1277,16 @@ export default function FileTransferWorkspace({
     if (!desktop?.remoteEdits) return;
     if (editSession.dirty) {
       const name = editSession.remotePath.split('/').pop() || editSession.remotePath;
-      if (!window.confirm(`移除 ${name} 的编辑会话？未同步的修改将不再自动上传（本地缓存副本仍保留在磁盘上）。`)) {
+      if (!window.confirm(english
+        ? `Remove the editing session for “${name}”? Unsynced changes will no longer upload automatically. The cached copy will stay on disk.`
+        : `移除 ${name} 的编辑会话？未同步的修改将不再自动上传（本地缓存副本仍保留在磁盘上）。`)) {
         return;
       }
     }
     await desktop.remoteEdits.discard(editSession.id);
     editSessionsRef.current.delete(editSession.id);
     setEditSessions([...editSessionsRef.current.values()]);
-  }, []);
+  }, [english]);
 
   useEffect(() => {
     const desktop = window.traceDesktop;
@@ -1468,9 +1472,11 @@ export default function FileTransferWorkspace({
       .filter(task => ['queued', 'running', 'paused', 'retrying'].includes(task.state))
       .map(task => task.id);
     if (ids.length === 0) return;
-    if (!window.confirm(`确定停止全部 ${ids.length} 个未完成的传输任务吗？已完成的数据不会删除。`)) return;
+    if (!window.confirm(english
+      ? `Stop all unfinished transfers (${ids.length})? Completed data will be kept.`
+      : `确定停止全部 ${ids.length} 个未完成的传输任务吗？已完成的数据不会删除。`)) return;
     void Promise.allSettled(ids.map(handleCancel));
-  }, [handleCancel]);
+  }, [english, handleCancel]);
 
   const handleClearCompleted = useCallback(async () => {
     const completed = Object.values(state.transfers)
@@ -1600,8 +1606,10 @@ export default function FileTransferWorkspace({
   const pairedEndpoints = Boolean(leftEndpoint && rightEndpoint && leftEndpoint !== rightEndpoint);
   const leftEndpointObj = endpoints.find(endpoint => endpoint.id === leftEndpoint);
   const rightEndpointObj = endpoints.find(endpoint => endpoint.id === rightEndpoint);
-  const leftLabel = leftEndpointObj?.label ?? leftEndpoint;
-  const rightLabel = rightEndpointObj?.label ?? rightEndpoint;
+  const leftLabel = endpointName(leftEndpointObj, leftEndpoint, english);
+  const rightLabel = endpointName(rightEndpointObj, rightEndpoint, english);
+  const leftPath = english && leftEndpoint === 'local' && isLocalDrivesRoot(state.local.path) ? 'This PC' : state.local.path;
+  const rightPath = english && rightEndpoint === 'local' && isLocalDrivesRoot(state.remote.path) ? 'This PC' : state.remote.path;
   const clusterEndpoints = endpoints.filter(endpoint => endpoint.id !== 'local');
   const disconnectedEndpoints = clusterEndpoints.filter(ep => ep.connectionState && ep.connectionState !== 'connected');
   const connectedClusterCount = clusterEndpoints.length - disconnectedEndpoints.length;
@@ -1636,11 +1644,13 @@ export default function FileTransferWorkspace({
                       disabled={reconnecting}
                       onClick={() => onReconnectEndpoint(ep.id)}
                       className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/12 px-2 py-0.5 text-[11px] font-medium text-[var(--color-warn)] hover:bg-amber-500/20 disabled:opacity-60"
-                      title={`恢复 ${ep.label} 连接`}
+                      title={english ? `Reconnect to ${ep.label}` : `恢复 ${ep.label} 连接`}
                       data-testid={`ft-reconnect-${ep.id}`}
                     >
                       {reconnecting ? <Loader2 size={11} className="animate-spin" /> : <RefreshCw size={11} />}
-                      <span>{reconnecting ? `正在重连 ${ep.label}…` : `恢复连接 ${ep.label}`}</span>
+                      <span>{english
+                        ? (reconnecting ? `Reconnecting to ${ep.label}…` : `Reconnect to ${ep.label}`)
+                        : (reconnecting ? `正在重连 ${ep.label}…` : `恢复连接 ${ep.label}`)}</span>
                     </button>
                   );
                 })}
@@ -1712,7 +1722,7 @@ export default function FileTransferWorkspace({
                 className="remote-edit-session-item"
                 data-state={editSession.state}
               >
-                <span className="remote-edit-session-name" title={editSession.remotePath}>
+                <span data-user-content="true" className="remote-edit-session-name" title={editSession.remotePath}>
                   {editSession.remotePath.split('/').pop() || editSession.remotePath}
                 </span>
                 <span className="remote-edit-session-state">
@@ -1807,8 +1817,8 @@ export default function FileTransferWorkspace({
                         : <WifiOff size={12} className="shrink-0" />}
                       <span className="truncate">
                         {leftEndpointObj.connectionState === 'reconnecting'
-                          ? `${leftEndpointObj.label} 正在自动恢复连接…`
-                          : `${leftEndpointObj.label} 连接已断开`}
+                          ? (english ? `Reconnecting to ${leftLabel}…` : `${leftEndpointObj.label} 正在自动恢复连接…`)
+                          : (english ? `${leftLabel} disconnected` : `${leftEndpointObj.label} 连接已断开`)}
                       </span>
                     </span>
                     {onReconnectEndpoint && (
@@ -1824,7 +1834,7 @@ export default function FileTransferWorkspace({
                   </div>
                 )}
                 {pairedEndpoints && <button type="button" className="file-transfer-send file-transfer-send-left"
-                  title={`发送到 ${rightLabel} · ${state.remote.path}`}
+                  title={`${english ? 'Send to' : '发送到'} ${rightLabel} · ${rightPath}`}
                   disabled={!leftReady || !rightReady || state.local.selected.size === 0}
                   onClick={() => handleLeftTransfer([...state.local.selected])}>
                   <ArrowRight size={14} /> 发送至右侧{state.local.selected.size > 0 && `（${state.local.selected.size}）`}
@@ -1910,8 +1920,8 @@ export default function FileTransferWorkspace({
                         : <WifiOff size={12} className="shrink-0" />}
                       <span className="truncate">
                         {rightEndpointObj.connectionState === 'reconnecting'
-                          ? `${rightEndpointObj.label} 正在自动恢复连接…`
-                          : `${rightEndpointObj.label} 连接已断开`}
+                          ? (english ? `Reconnecting to ${rightLabel}…` : `${rightEndpointObj.label} 正在自动恢复连接…`)
+                          : (english ? `${rightLabel} disconnected` : `${rightEndpointObj.label} 连接已断开`)}
                       </span>
                     </span>
                     {onReconnectEndpoint && (
@@ -1927,7 +1937,7 @@ export default function FileTransferWorkspace({
                   </div>
                 )}
                 {pairedEndpoints && <button type="button" className="file-transfer-send file-transfer-send-right"
-                  title={`发送到 ${leftLabel} · ${state.local.path}`}
+                  title={`${english ? 'Send to' : '发送到'} ${leftLabel} · ${leftPath}`}
                   disabled={!leftReady || !rightReady || state.remote.selected.size === 0}
                   onClick={() => handleRightTransfer([...state.remote.selected])}>
                   <ArrowLeft size={14} /> 发送至左侧{state.remote.selected.size > 0 && `（${state.remote.selected.size}）`}
@@ -2050,8 +2060,8 @@ export default function FileTransferWorkspace({
             onApply={handleSyncApply}
             leftEntries={state.local.entries}
             rightEntries={state.remote.entries}
-            leftLabel={`${leftLabel} · ${state.local.path}`}
-            rightLabel={`${rightLabel} · ${state.remote.path}`}
+            leftLabel={`${leftLabel} · ${leftPath}`}
+            rightLabel={`${rightLabel} · ${rightPath}`}
             leftIsLocal={leftEndpoint === 'local'}
             rightIsLocal={rightEndpoint === 'local'}
           />
@@ -2080,6 +2090,12 @@ export default function FileTransferWorkspace({
   );
 }
 
+function endpointName(endpoint: EndpointOption | undefined, fallback: string, english: boolean) {
+  if (english && endpoint?.id === 'local' && endpoint.label === '本地') return 'Local';
+  if (english && endpoint?.label === '计算资源') return 'Compute resource';
+  return endpoint?.label ?? fallback;
+}
+
 /** Xftp 风格可拖动端点标签栏：左右独立视觉色标，永不灰置，支持同侧排序与跨侧拖放切换 */
 function XftpPaneTabBar({
   side,
@@ -2102,6 +2118,7 @@ function XftpPaneTabBar({
   onDropOnTab: (targetId: string, payload?: { side: 'left' | 'right'; endpointId: string }) => void;
   onDropOnBar: (payload?: { side: 'left' | 'right'; endpointId: string }) => void;
 }) {
+  const english = useWorkflowLocale() === 'en-US';
   const [dragOverBar, setDragOverBar] = useState(false);
   const [dragOverTabId, setDragOverTabId] = useState<string | null>(null);
 
@@ -2176,7 +2193,7 @@ function XftpPaneTabBar({
                 setDragOverTabId(null);
                 onDropOnTab(ep.id, readPayload(e.dataTransfer));
               }}
-              title={`${ep.label}（可同侧拖动排序，或拖到另一侧窗格自由切换）`}
+              title={english ? `${endpointName(ep, ep.id, true)} (drag to reorder or move to the other pane)` : `${ep.label}（可同侧拖动排序，或拖到另一侧窗格自由切换）`}
               className={`xftp-tab xftp-tab-${side}${active ? ' is-active' : ''}${isDropTarget ? ' is-drop-target' : ''}`}
             >
               <GripVertical size={11} className="xftp-tab-grip" aria-hidden="true" />
@@ -2196,7 +2213,7 @@ function XftpPaneTabBar({
                   <Server size={12} className="shrink-0" />
                 </>
               )}
-              <span className="truncate">{ep.label}</span>
+              <span data-user-content="true" className="truncate">{endpointName(ep, ep.id, english)}</span>
             </button>
           );
         })}

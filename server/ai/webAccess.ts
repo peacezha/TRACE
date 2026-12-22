@@ -2,6 +2,8 @@ import dns from 'node:dns/promises';
 import net from 'node:net';
 import { Agent } from 'undici';
 import { classifyAddress } from '../publicWeb/network';
+import { TEAM_DEEPSEEK_MARKER } from '../../shared/aiProviderConfig';
+import { postTeamDeepSeek } from './teamDeepSeek';
 
 const USER_AGENT = 'TRACE/0.3 (safe web research)';
 const MAX_RESPONSE_BYTES = 1_000_000;
@@ -38,17 +40,25 @@ function extractApiError(status: number, body: string): string {
   return `HTTP ${status}`;
 }
 
+function deepSeekToolRequest(base: string, tool: 'search' | 'fetch', apiKey: string, payload: object) {
+  const body = JSON.stringify(payload);
+  const signal = AbortSignal.timeout(tool === 'search' ? 25_000 : 30_000);
+  if (apiKey === TEAM_DEEPSEEK_MARKER) {
+    if (base !== 'https://api.deepseek.com') throw new Error('Invalid team DeepSeek tool endpoint.');
+    return postTeamDeepSeek(tool, body, signal);
+  }
+  return fetch(`${base}/v1/tools/${tool}`, {
+    method: 'POST', signal, body,
+    headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+  });
+}
+
 /** DeepSeek Search:结构化结果(标题/链接/长短摘要/日期/权威度)。 */
 export async function searchWebDeepSeek(input: { query: string; maxResults?: number }, base: string, apiKey: string): Promise<string> {
   const query = String(input.query || '').replace(/\s+/g, ' ').trim().slice(0, 128);
   if (!query) throw new Error('搜索关键词不能为空');
   const count = Math.max(1, Math.min(50, Number(input.maxResults) || 5));
-  const response = await fetch(`${base}/v1/tools/search`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ query, count, need_content: false }),
-    signal: AbortSignal.timeout(25_000),
-  });
+  const response = await deepSeekToolRequest(base, 'search', apiKey, { query, count, need_content: false });
   if (!response.ok) throw new Error(`DeepSeek 搜索失败：${extractApiError(response.status, (await response.text()).slice(0, 300))}`);
   const data = await response.json() as { results?: Array<Record<string, unknown>> };
   const results = Array.isArray(data.results) ? data.results : [];
@@ -68,12 +78,7 @@ export async function searchWebDeepSeek(input: { query: string; maxResults?: num
 async function fetchWebPageDeepSeek(input: { url: string }, base: string, apiKey: string): Promise<WebDocument> {
   // 先做本地 SSRF 预检:内网/带凭据的地址不应发给第三方抓取服务。
   await assertPublicHttpUrl(input.url);
-  const response = await fetch(`${base}/v1/tools/fetch`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url: input.url }),
-    signal: AbortSignal.timeout(30_000),
-  });
+  const response = await deepSeekToolRequest(base, 'fetch', apiKey, { url: input.url });
   if (!response.ok) throw new Error(`DeepSeek 抓取失败：${extractApiError(response.status, (await response.text()).slice(0, 300))}`);
   const data = JSON.parse(await readLimited(response)) as { title?: string; content?: string };
   const content = String(data.content || '').trim();

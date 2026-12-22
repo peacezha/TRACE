@@ -1,3 +1,4 @@
+import { desktopModelFetch } from './desktopModelFetch';
 import type { AIMessage, AIProfile, GatewayRequest, LegacyAIProvider, StreamEvent } from './types';
 
 import { normalizeProvider, normalizeProviderModel, normalizeBaseUrl, normalizeProviderKey, PROVIDER_MODELS, PROVIDER_BASE_URLS, KIMI_CODE_BASE_URL } from '../../shared/aiProviderConfig';
@@ -101,7 +102,7 @@ export async function completeAI(request: GatewayRequest): Promise<any> {
     return { choices: [{ message: { content: response.text || '' } }] };
   }
 
-  const safeFetch = createReasoningAwareFetch(globalThis.fetch, {
+  const safeFetch = createReasoningAwareFetch(desktopModelFetch(request.profile), {
     alwaysEnsureAssistants: needsReasoningContentPassback(request.profile),
     trackStreamReasoning: false,
   });
@@ -136,7 +137,7 @@ export async function streamAICompletion(
     return;
   }
 
-  const safeFetch = createReasoningAwareFetch(globalThis.fetch, {
+  const safeFetch = createReasoningAwareFetch(desktopModelFetch(request.profile), {
     alwaysEnsureAssistants: needsReasoningContentPassback(request.profile),
     trackStreamReasoning: false,
   });

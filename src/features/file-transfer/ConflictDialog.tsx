@@ -56,7 +56,7 @@ export default function ConflictDialog({
           </h3>
           {totalConflicts > 1 && (
             <span className="rounded-full bg-amber-500/15 border border-amber-500/35 px-2 py-0.5 text-[11px] font-medium text-[var(--color-warn)]">
-              第 {conflictIndex} / {totalConflicts} 个重名项
+              {`第 ${conflictIndex} / ${totalConflicts} 个重名项`}
             </span>
           )}
         </div>
@@ -70,7 +70,7 @@ export default function ConflictDialog({
         <div className="conflict-info">
           <div className="conflict-info-row">
             <span className="conflict-label">源文件:</span>
-            <span className="conflict-value" title={conflict.sourcePath}>{conflict.sourcePath}</span>
+            <span data-user-content="true" className="conflict-value" title={conflict.sourcePath}>{conflict.sourcePath}</span>
           </div>
           {conflict.sourceSize !== undefined && (
             <div className="conflict-info-row">
@@ -80,7 +80,7 @@ export default function ConflictDialog({
           )}
           <div className="conflict-info-row">
             <span className="conflict-label">目标路径:</span>
-            <span className="conflict-value" title={conflict.targetPath}>{conflict.targetPath}</span>
+            <span data-user-content="true" className="conflict-value" title={conflict.targetPath}>{conflict.targetPath}</span>
           </div>
           <div className="conflict-info-row">
             <span className="conflict-label">已有目标类型:</span>
@@ -104,7 +104,7 @@ export default function ConflictDialog({
               onChange={e => setApplyToAll(e.target.checked)}
               data-testid="conflict-apply-all"
             />
-            <span>将此选择应用到本次剩余的全部 {totalConflicts - conflictIndex + 1} 个同名项</span>
+            <span>{`将此选择应用到本次剩余的全部 ${totalConflicts - conflictIndex + 1} 个同名项`}</span>
           </label>
         )}
 

@@ -1,3 +1,4 @@
+import { useWorkflowLocale, useWorkflowText } from '../i18n';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   BarChart3,
@@ -878,6 +879,7 @@ function extractGeneHighlights(parsed: unknown): {
 
 /** SVG Donut Ring Chart */
 function DonutChart({ chart }: { chart: ChartSpec }) {
+  const t = useWorkflowText();
   const total = chart.bars.reduce((acc, b) => acc + Math.max(0, b.value), 0) || 1;
   const radius = 34;
   const circumference = 2 * Math.PI * radius;
@@ -885,7 +887,7 @@ function DonutChart({ chart }: { chart: ChartSpec }) {
 
   return (
     <div className="flex flex-wrap items-center gap-4">
-      <svg viewBox="0 0 92 92" className="h-24 w-24 shrink-0" role="img" aria-label={chart.title}>
+      <svg viewBox="0 0 92 92" className="h-24 w-24 shrink-0" role="img" aria-label={t(chart.title)}>
         <circle cx="46" cy="46" r={radius} fill="none" stroke="rgb(var(--line-rgb) / 0.22)" strokeWidth="11" />
         {chart.bars.map((bar, idx) => {
           const fraction = Math.max(0, bar.value) / total;
@@ -911,7 +913,7 @@ function DonutChart({ chart }: { chart: ChartSpec }) {
           {Number.isInteger(total) ? total : total.toFixed(1)}
         </text>
         <text x="46" y="56" textAnchor="middle" className="fill-[var(--color-scholar-400)] text-[8px]">
-          总计
+          {t('总计')}
         </text>
       </svg>
       <div className="flex min-w-0 flex-1 flex-col gap-1.5">
@@ -964,6 +966,7 @@ function HeatmapChart({ chart }: { chart: ChartSpec }) {
 
 /** SVG Genomic Locus & Exon Coordinate Track */
 function GenomicTrackCard({ locus }: { locus: GenomicLocusInfo }) {
+  const t = useWorkflowText();
   const span = Math.max(1, locus.end - locus.start);
   const spanLabel = span >= 1_000_000
     ? `${(span / 1_000_000).toFixed(2)} Mb`
@@ -996,7 +999,7 @@ function GenomicTrackCard({ locus }: { locus: GenomicLocusInfo }) {
         </span>
       </div>
 
-      <svg viewBox="0 0 600 44" className="h-11 w-full" role="img" aria-label="基因组定位轨迹">
+      <svg viewBox="0 0 600 44" className="h-11 w-full" role="img" aria-label={t('基因组定位轨迹')}>
         {/* Backbone chromosome rail */}
         <line x1="16" y1="22" x2="584" y2="22" stroke="rgb(var(--line-rgb) / 0.45)" strokeWidth="2.5" strokeLinecap="round" />
         {/* End ticks */}
@@ -1028,7 +1031,7 @@ function GenomicTrackCard({ locus }: { locus: GenomicLocusInfo }) {
         )}
         <text x="16" y="41" className="fill-[var(--color-scholar-400)] font-mono text-[9px]">{locus.start.toLocaleString()}</text>
         <text x="300" y="41" textAnchor="middle" className="fill-[var(--color-scholar-300)] font-mono text-[9px]">
-          {locus.geneName ? `${locus.geneName} · ` : ''}{spanLabel}{locus.exons ? ` · ${locus.exons.length} 外显子` : ''}
+          {locus.geneName ? `${locus.geneName} · ` : ''}{spanLabel}{locus.exons ? t(` · ${locus.exons.length} 外显子`) : ''}
         </text>
         <text x="584" y="41" textAnchor="end" className="fill-[var(--color-scholar-400)] font-mono text-[9px]">{locus.end.toLocaleString()}</text>
       </svg>
@@ -1526,6 +1529,8 @@ export default function DataResultVisualizer({
   onOpenWebPanel,
   compact = false,
 }: DataResultVisualizerProps) {
+  const t = useWorkflowText();
+  const english = useWorkflowLocale() === 'en-US';
   const parsed = useMemo(() => tryParseStructured(data, text), [data, text]);
   const charts = useMemo(() => extractCharts(parsed), [parsed]);
   const kpis = useMemo(() => extractKpis(parsed), [parsed]);
@@ -1681,7 +1686,10 @@ export default function DataResultVisualizer({
               type="button"
               onClick={() =>
                 onAskAi(
-                  `请结合以下数据库/MCP 返回结果（${title || '查询结果'}），为我做结构化生物学解读、提取核心结论并给出后续实验或分析建议：\n\n\`\`\`${isJson ? 'json' : 'text'}\n${rawString.slice(0, 4200)}\n\`\`\``,
+                  (english
+                    ? `Summarize the key findings in these database/MCP results (${title || 'Query results'}). Explain their biological context and suggest follow-up analyses.`
+                    : `请结合以下数据库/MCP 返回结果（${title || '查询结果'}），为我做结构化生物学解读、提取核心结论并给出后续实验或分析建议：`)
+                  + `\n\n\`\`\`${isJson ? 'json' : 'text'}\n${rawString.slice(0, 4200)}\n\`\`\``,
                 )
               }
               className="btn-primary !px-2.5 !py-1 text-[11px]"
@@ -1838,7 +1846,7 @@ export default function DataResultVisualizer({
                 onChange={event => setTableIndex(Number(event.target.value))}
               >
                 {tables.map((item, i) => (
-                  <option key={i} value={i}>{fieldPath(item.sourceKey)}（{item.rows.length} 条）</option>
+                  <option key={i} value={i}>{fieldPath(item.sourceKey).split(' / ').map(t).join(' / ')} ({t(`${item.rows.length} 条`)})</option>
                 ))}
               </select>
             </label>

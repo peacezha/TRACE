@@ -68,8 +68,8 @@ export default function SyncPlannerDialog({
             </select>
           </label>
           <dl>
-            <dt>来源</dt><dd>{reverse ? rightLabel : leftLabel}</dd>
-            <dt>目标</dt><dd>{reverse ? leftLabel : rightLabel}</dd>
+            <dt>来源</dt><dd data-user-content="true">{reverse ? rightLabel : leftLabel}</dd>
+            <dt>目标</dt><dd data-user-content="true">{reverse ? leftLabel : rightLabel}</dd>
           </dl>
           <p>补传目标中缺少的普通文件。目标已有文件会保留，子目录和链接跳过。</p>
           <div className="sync-counts" data-testid="sync-summary">
@@ -81,7 +81,7 @@ export default function SyncPlannerDialog({
                 onChange={event => setExcluded(event.target.checked ? new Set() : new Set(plan.files.map(file => file.path)))} />全选
             </label>
             <div className="sync-file-list" data-testid="sync-action-list">
-              {plan.files.map(file => <label key={file.path} className="sync-file-check" title={file.path}>
+              {plan.files.map(file => <label data-user-content="true" key={file.path} className="sync-file-check" title={file.path}>
                 <input type="checkbox" checked={!excluded.has(file.path)} disabled={applying} onChange={event => {
                   const checked = event.target.checked;
                   setExcluded(previous => {

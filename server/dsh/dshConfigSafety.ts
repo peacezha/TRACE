@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { load as yamlLoad, dump as yamlDump } from 'js-yaml';
+import { TEAM_DEEPSEEK_MARKER } from '../../shared/aiProviderConfig';
 import { writeFileAtomic0600 } from './fileUtils';
 
 const OFFICIAL_ORIGIN = 'https://api.deepseek.com';
@@ -46,6 +47,9 @@ export function normalizeDeepSeekBaseUrl(value: unknown): string {
 // The SDK inherits DEEPSEEK_API_KEY from the desktop process when the
 // launcher omits it. A custom endpoint needs its own matching credential.
 export function dshDeepSeekEnvironment(endpoint: string, apiKey?: string): Record<string, string> | undefined {
+  // Restored DSH jobs may pick up the current shared profile. Never pass a
+  // desktop marker to the sidecar or silently fall back to an inherited key.
+  if (apiKey?.trim() === TEAM_DEEPSEEK_MARKER) return undefined;
   if (!apiKey?.trim()) {
     if (endpoint !== DEFAULT_DEEPSEEK_BASE_URL) return undefined;
     return { DEEPSEEK_BASE_URL: endpoint };

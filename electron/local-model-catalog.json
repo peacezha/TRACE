@@ -1,0 +1,8 @@
+[
+  { "name": "lfm3:1.7b", "bytes": 1099638463, "minVersion": "0.40.13", "zh": "中文问答与工具调用", "en": "Chat and tool use" },
+  { "name": "bonsai-2:2b", "bytes": 911364059, "minVersion": "0.40.6", "zh": "快速试用与短问答", "en": "Quick questions" },
+  { "name": "qwen3.5:0.8b", "bytes": 1322069043, "minVersion": "0.30.0", "zh": "中文改写与信息提取", "en": "Rewriting and extraction" },
+  { "name": "bonsai-2:4b", "bytes": 1579008347, "minVersion": "0.40.6", "zh": "文档摘要与分类", "en": "Summaries and classification" },
+  { "name": "bonsai-2:9b", "bytes": 3180879995, "minVersion": "0.40.6", "zh": "资料整理与对比", "en": "Review and comparison" },
+  { "name": "qwen3.5:4b", "bytes": 3324173757, "minVersion": "0.30.0", "zh": "中文分析与任务规划", "en": "Analysis and planning" }
+]

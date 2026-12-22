@@ -1,6 +1,7 @@
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('traceDesktop', {
+  teamDeepSeek: process.argv.includes('--trace-team-deepseek'),
   editing: {
     setFocusScope: scope => ipcRenderer.send('trace:editing-focus', scope),
   },
@@ -15,6 +16,18 @@ contextBridge.exposeInMainWorld('traceDesktop', {
     readText: () => ipcRenderer.invoke('trace:clipboard:readText'),
     writeText: (text) => ipcRenderer.invoke('trace:clipboard:writeText', text),
   },
+  ...(process.env.TRACE_EDITION === 'competition' ? {} : {
+    localModels: {
+      status: () => ipcRenderer.invoke('trace:localModels:status'),
+      install: model => ipcRenderer.invoke('trace:localModels:install', model),
+      chooseFolder: () => ipcRenderer.invoke('trace:localModels:chooseFolder'),
+      openInstaller: () => ipcRenderer.invoke('trace:localModels:openInstaller'),
+      start: () => ipcRenderer.invoke('trace:localModels:start'),
+      pull: model => ipcRenderer.invoke('trace:localModels:pull', model),
+      cancel: () => ipcRenderer.invoke('trace:localModels:cancel'),
+      check: model => ipcRenderer.invoke('trace:localModels:check', model),
+    },
+  }),
   profiles: {
     list: () => ipcRenderer.invoke('trace:profiles:list'),
     save: (profile) => ipcRenderer.invoke('trace:profiles:save', profile),

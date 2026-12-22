@@ -1,6 +1,7 @@
 // 分析流程（Workflow）数据模型：用户可自定义、关键词可触发的分步命令模板。
 import type { FlowManifest } from '../../shared/flowManifest';
-import type { WorkflowLifecycle } from '../../shared/workflow';
+import type { PaperPdfMetadata, PaperToolCheckItem, WorkflowLifecycle } from '../../shared/workflow';
+export type { LearnProgressEvent, PaperPdfMetadata, PaperToolCheckItem } from '../../shared/workflow';
 
 export interface WorkflowStep {
   /** 稳定步骤标识；依赖图使用它连边。 */
@@ -26,6 +27,7 @@ export interface WorkflowStepAgent {
   sourcePath?: string;
   sourceSection?: string;
   evidence?: string;
+  sourceQuote?: string;
   confidence?: 'high' | 'medium' | 'low';
   inputs?: string[];
   outputs?: string[];
@@ -116,6 +118,10 @@ export interface WorkflowPaperImport {
   rawData?: PaperRawDataRecord[];
   parameterEvidence?: PaperParameterEvidence[];
   reproducibility?: PaperReproducibilityAudit;
+  softwareCheck?: PaperToolCheckItem[];
+  pdfMeta?: PaperPdfMetadata;
+  contextSelectionMode?: 'methods' | 'fulltext-fallback';
+  contextTruncated?: boolean;
   quality: PaperWorkflowQuality;
   reviewedAt?: number;
 }

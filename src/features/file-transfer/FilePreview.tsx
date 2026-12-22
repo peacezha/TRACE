@@ -1,3 +1,4 @@
+import { useWorkflowLocale } from '../../i18n';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertCircle, ExternalLink, FileIcon, Loader2, Pencil, RotateCcw, Save, X } from 'lucide-react';
 import type { FileEntry, FileSide } from '@/shared/fileTransfer';
@@ -56,6 +57,7 @@ export default function FilePreview({
   onOpen,
   onSaved,
 }: FilePreviewProps) {
+  const english = useWorkflowLocale() === 'en-US';
   const [file, setFile] = useState<FileEntry | null>(requestedFile);
   const [pendingAction, setPendingAction] = useState<{ run: () => void } | null>(null);
   const resolvedSource: FileSide = source || (sessionId ? 'remote' : 'local');
@@ -243,7 +245,7 @@ export default function FilePreview({
           ? <SheetPreview text={payload.content} />
           : <SheetPreview bytes={binary!} />;
       case 'html':
-        return <HtmlReportFrame path={file.path} sessionId={resolvedSource === 'remote' ? sessionId : undefined} workspace={resolvedSource === 'local' ? file.path.slice(0, Math.max(file.path.lastIndexOf('/'), file.path.lastIndexOf('\\'))) : undefined} title={`HTML 预览 ${file.name}`} initialScripts={false} />;
+        return <HtmlReportFrame path={file.path} sessionId={resolvedSource === 'remote' ? sessionId : undefined} workspace={resolvedSource === 'local' ? file.path.slice(0, Math.max(file.path.lastIndexOf('/'), file.path.lastIndexOf('\\'))) : undefined} title={english ? `HTML preview of ${file.name}` : `HTML 预览 ${file.name}`} initialScripts={false} />;
       case 'audio':
       case 'video':
         return (
@@ -270,11 +272,11 @@ export default function FilePreview({
         onClick={event => event.stopPropagation()}
         data-testid="preview-dialog"
         role="dialog"
-        aria-label={`预览 ${file.name}`}
+        aria-label={english ? `Preview ${file.name}` : `预览 ${file.name}`}
       >
         <div className="dialog-title preview-dialog-title">
           <FileIcon size={16} />
-          <span className="flex-1 truncate">{file.name}</span>
+          <span data-user-content="true" className="flex-1 truncate">{file.name}</span>
           <span className="preview-source-badge">{resolvedSource === 'remote' ? '计算资源' : '本地'}</span>
           {isEditing ? (
             <>
@@ -329,7 +331,7 @@ export default function FilePreview({
         </div>
 
         <div className="preview-meta">
-          <span title={file.path}>{file.path}</span>
+          <span data-user-content="true" title={file.path}>{file.path}</span>
           <span>{formatSize(file.size)}</span>
           <span>{new Date(file.modifiedAt).toLocaleString()}</span>
         </div>

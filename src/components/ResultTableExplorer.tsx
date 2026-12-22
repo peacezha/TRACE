@@ -1,3 +1,4 @@
+import { useWorkflowLocale, useWorkflowText } from '../i18n';
 import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowDown, ArrowUp, Download, ExternalLink, Search, X } from 'lucide-react';
 import {
@@ -51,7 +52,14 @@ export default function ResultTableExplorer({ table, showSummary, full, onExpand
   }, [table]);
 
   const { rows, columns, kind } = table;
+  const locale = useWorkflowLocale();
+  const english = locale === 'en-US';
+  const t = useWorkflowText();
+  const labelFor = (key: string) => fieldPath(key).split(' / ').map(t).join(' / ');
+  const displayValue = React.useCallback((value: unknown, column: string) =>
+    kind === 'fields' && column === 'valueType' ? t(String(value)) : cellText(value, t), [kind, t]);
   const unit = kind === 'fields' ? '个字段' : '条';
+  const countLabel = (count: number) => t(`${count} ${unit}`);
   const options = useMemo(() => showSummary ? summaryOptions(table) : [], [showSummary, table]);
   const option = options[summaryIndex] ?? options[0];
   const buckets = useMemo(() => option ? summarize(table, option) : [], [table, option]);
@@ -60,7 +68,7 @@ export default function ResultTableExplorer({ table, showSummary, full, onExpand
     const term = query.trim().toLowerCase();
     const matching = current ? new Set(current.rows) : null;
     const result = rows.filter(row => (!matching || matching.has(row)) && (!term ||
-      columns.some(col => hasValue(row[col]) && cellText(row[col]).toLowerCase().includes(term))));
+      columns.some(col => hasValue(row[col]) && displayValue(row[col], col).toLowerCase().includes(term))));
     if (sort) {
       result.sort((a, b) => {
         const left = a[sort.column];
@@ -68,12 +76,12 @@ export default function ResultTableExplorer({ table, showSummary, full, onExpand
         if (!hasValue(left) || !hasValue(right)) return Number(hasValue(right)) - Number(hasValue(left));
         const difference = Number.isFinite(Number(left)) && Number.isFinite(Number(right))
           ? Number(left) - Number(right)
-          : cellText(left).localeCompare(cellText(right), 'zh-CN', { numeric: true });
+          : displayValue(left, sort.column).localeCompare(displayValue(right, sort.column), locale, { numeric: true });
         return sort.ascending ? difference : -difference;
       });
     }
     return result;
-  }, [columns, rows, current, query, sort]);
+  }, [columns, rows, current, query, sort, displayValue, locale]);
 
   const ranking = option?.mode === 'rank';
   const index = option?.mode === 'index';
@@ -111,7 +119,7 @@ export default function ResultTableExplorer({ table, showSummary, full, onExpand
               </select>
             ) : <h4 className="font-semibold text-scholar-50">{option.title}</h4>}
             <span className="text-[11px] text-scholar-200">
-              {kind !== 'fields' && `${fieldPath(table.sourceKey)} · `}本次返回 {rows.length} {unit}
+              {kind !== 'fields' && `${labelFor(table.sourceKey)} · `}{english ? 'Returned ' : '本次返回 '}{countLabel(rows.length)}
               {kind === 'records' && ` · ${columns.length} 个字段`}
             </span>
           </div>
@@ -122,14 +130,15 @@ export default function ResultTableExplorer({ table, showSummary, full, onExpand
           >
             {buckets.map((bucket, i) => {
               const pressed = i === selected;
-              const count = ranking ? String(bucket.amount) : `${bucket.amount} ${unit}`;
+              const count = ranking ? String(bucket.amount) : countLabel(bucket.amount);
+              const label = option.mode === 'coverage' ? bucket.label.split(' / ').map(t).join(' / ') : t(bucket.label);
               const percentage = rows.length ? Math.round(bucket.amount * 1000 / rows.length) / 10 : 0;
               return (
                 <button
                   key={i}
                   type="button"
-                  title={bucket.label}
-                  aria-label={`筛选 ${bucket.label}${index ? '' : `，${count}`}`}
+                  title={label}
+                  aria-label={english ? `Filter by ${label}${index ? '' : `, ${count}`}` : `筛选 ${label}${index ? '' : `，${count}`}`}
                   aria-pressed={pressed}
                   onClick={() => {
                     setSelected(pressed ? null : i);
@@ -143,7 +152,7 @@ export default function ResultTableExplorer({ table, showSummary, full, onExpand
                     ? 'border-scholar-700 bg-scholar-950 hover:border-sky-600'
                     : 'border-transparent hover:bg-scholar-800/60'}`}
                 >
-                  <span className="truncate font-medium text-scholar-50">{bucket.label}</span>
+                  <span className="truncate font-medium text-scholar-50">{label}</span>
                   {!index && (
                     <>
                       <span className="relative block h-2 overflow-hidden rounded-sm bg-scholar-800" aria-hidden="true">
@@ -167,8 +176,8 @@ export default function ResultTableExplorer({ table, showSummary, full, onExpand
             })}
           </div>
           <div className="mt-2 text-[11px] text-scholar-200">
-            {index && rows.length > buckets.length && `展示前 ${buckets.length} 项 · `}
-            {ranking && `前 ${buckets.length} 条有效数值 · `}
+            {index && rows.length > buckets.length && (english ? `First ${buckets.length} items · ` : `展示前 ${buckets.length} 项 · `)}
+            {ranking && (english ? `Top ${buckets.length} valid values · ` : `前 ${buckets.length} 条有效数值 · `)}
             {option.mode === 'coverage' && '按有值的记录数升序，最多展示 8 个字段 · '}
             点击筛选下方记录，再次点击取消
           </div>
@@ -177,8 +186,8 @@ export default function ResultTableExplorer({ table, showSummary, full, onExpand
 
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span aria-live="polite" className="font-medium tabular-nums text-scholar-50">
-          {filteredActive ? `已筛选 ${filtered.length} / ${rows.length} ${unit}`
-            : `${kind === 'fields' ? '字段明细' : fieldPath(table.sourceKey)} · ${rows.length} ${unit}`}
+          {filteredActive ? `${english ? 'Filtered' : '已筛选'} ${filtered.length} / ${countLabel(rows.length)}`
+            : `${kind === 'fields' ? t('字段明细') : labelFor(table.sourceKey)} · ${countLabel(rows.length)}`}
         </span>
         {(full || rows.length > 8) && (
           <label className="relative w-36 min-w-0 flex-1 max-w-xs">
@@ -194,7 +203,7 @@ export default function ResultTableExplorer({ table, showSummary, full, onExpand
         )}
         {filteredActive && (
           <button type="button" onClick={clearFilters} className="inline-flex max-w-full items-center gap-1 rounded-full border px-2 py-0.5 bio-pill-sky">
-            <span className="truncate">{current?.label} 清除筛选</span><X className="h-3 w-3 shrink-0" />
+            <span className="truncate">{current?.label.split(' / ').map(t).join(' / ')} {t('清除筛选')}</span><X className="h-3 w-3 shrink-0" />
           </button>
         )}
         {!!rows.length && (
@@ -212,7 +221,7 @@ export default function ResultTableExplorer({ table, showSummary, full, onExpand
         <p className="rounded-lg bg-scholar-950 p-3 text-center">{rows.length ? '没有符合条件的记录' : '本次查询未返回记录'}</p>
       ) : (
         <div className="max-h-96 overflow-auto rounded-lg border border-scholar-700/70">
-          <table className="w-full border-collapse text-left text-[11px]" aria-label={fieldPath(table.sourceKey)}>
+          <table className="w-full border-collapse text-left text-[11px]" aria-label={labelFor(table.sourceKey)}>
             <thead className="sticky top-0 bg-scholar-800 text-scholar-50">
               <tr>
                 {visibleColumns.map(column => (
@@ -221,7 +230,7 @@ export default function ResultTableExplorer({ table, showSummary, full, onExpand
                       setSort({ column, ascending: sort?.column !== column || !sort.ascending });
                       setPage(0);
                     }}>
-                      {fieldPath(column)}
+                      {labelFor(column)}
                       {sort?.column === column && (sort.ascending ? <ArrowUp size={12} /> : <ArrowDown size={12} />)}
                     </button>
                   </th>
@@ -233,12 +242,12 @@ export default function ResultTableExplorer({ table, showSummary, full, onExpand
                 <tr key={i} className="border-t border-scholar-700/70 bg-scholar-950/60 hover:bg-scholar-800/50">
                   {visibleColumns.map(column => {
                     const value = row[column];
-                    const text = cellText(value);
+                    const text = displayValue(value, column);
                     const url = typeof value === 'string' && /^https?:\/\/\S+$/i.test(value);
                     return (
-                      <td key={column} className="max-w-[260px] truncate px-2.5 py-1.5 tabular-nums text-scholar-50" title={text}>
+                      <td key={column} data-user-content={url ? undefined : 'true'} className="max-w-[260px] truncate px-2.5 py-1.5 tabular-nums text-scholar-50" title={text}>
                         {url ? (
-                          <button type="button" onClick={() => onOpenLink(value, fieldPath(column))} className="inline-flex items-center gap-1 hover:underline">
+                          <button type="button" onClick={() => onOpenLink(value, labelFor(column))} className="inline-flex items-center gap-1 hover:underline">
                             <ExternalLink size={12} /> 打开
                           </button>
                         ) : text}
@@ -253,7 +262,7 @@ export default function ResultTableExplorer({ table, showSummary, full, onExpand
       )}
       {paginated && (
         <div className="flex flex-wrap items-center justify-end gap-3 text-[11px] tabular-nums">
-          {start + 1}–{start + visible.length} / {filtered.length} {unit}
+          {start + 1}–{start + visible.length} / {countLabel(filtered.length)}
           {full && (
             <>
               <button type="button" disabled={!start} onClick={() => setPage(page - 1)} className="disabled:opacity-50">上一页</button>

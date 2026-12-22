@@ -81,4 +81,12 @@ describe('turn capability routing', () => {
   it('honors explicit LangGraph before an environment preference for DSH', () => {
     expect(selectAgentEngine({ ...base, envEngine: 'dsh', requestedEngine: 'langgraph' }).engine).toBe('langgraph');
   });
+  it('keeps team DeepSeek on desktop transports even when DSH is forced', () => {
+    const team = { ...base, usesTeamDeepSeek: true };
+    expect(selectAgentEngine({ ...team, requestedEngine: 'dsh' }).engine).toBe('native');
+    expect(selectAgentEngine({ ...team, envEngine: 'dsh' }).engine).toBe('native');
+    expect(selectAgentEngine({ ...team, requestedEngine: 'native', envEngine: 'dsh' }).engine).toBe('native');
+    expect(selectAgentEngine({ ...team, requestedEngine: 'langgraph', envEngine: 'dsh' }).engine).toBe('langgraph');
+    expect(selectAgentEngine({ ...base, usesTeamDeepSeek: false, requestedEngine: 'dsh' }).engine).toBe('dsh');
+  });
 });

@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { useWorkflowLocale } from '../i18n';
 import { Activity, ArrowUpRight, Cpu, HardDrive, Loader2, LogOut, Plus, RefreshCw, Server, TerminalSquare, WifiOff } from 'lucide-react';
 import ClusterTabStrip, { type ClusterTabItem } from './ClusterTabStrip';
 import type { AllClusterJobsEntry } from '../hooks/useAllClusterJobs';
@@ -66,6 +67,7 @@ export default function ClusterConsole({
   onSelectTask,
   onOpenClusterJobs,
 }: ClusterConsoleProps) {
+  const english = useWorkflowLocale() === 'en-US';
   const clusterSummaries = Object.values(clusterJobsBySession || {});
   const totalRunningJobs = clusterSummaries.reduce((sum, item) => sum + item.running, 0);
   const totalPendingJobs = clusterSummaries.reduce((sum, item) => sum + item.pending, 0);
@@ -145,7 +147,7 @@ export default function ClusterConsole({
               type="button"
               onClick={() => {
                 const label = tabs.find(t => t.id === activeId)?.label || activeId;
-                if (safeConfirm(`确定退出并移除集群「${label}」连接吗？已提交的调度器作业不受影响。`)) {
+                if (safeConfirm(english ? `Disconnect and remove “${label}”? Submitted scheduler jobs will keep running.` : `确定退出并移除集群「${label}」连接吗？已提交的调度器作业不受影响。`)) {
                   onCloseTab(activeId);
                 }
               }}
@@ -173,10 +175,10 @@ export default function ClusterConsole({
                 type="button"
                 onClick={() => onSelectTask?.(task.id)}
                 className="inline-flex max-w-[200px] items-center gap-1.5 rounded-full border border-accent/35 bg-accent/10 px-2.5 py-0.5 text-[11px] text-scholar-100 hover:bg-accent/20"
-                title={`跳转到任务：${task.title}`}
+                title={english ? `Go to task: ${task.title}` : `跳转到任务：${task.title}`}
               >
                 <span className={`h-1.5 w-1.5 rounded-full ${task.status === 'running' ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`} />
-                <span className="truncate">{task.title || '未命名任务'}</span>
+                <span data-user-content={task.title ? "true" : undefined} className="truncate">{task.title || '未命名任务'}</span>
                 <ArrowUpRight className="h-3 w-3 shrink-0 opacity-75" />
               </button>
             ))
@@ -192,7 +194,7 @@ export default function ClusterConsole({
                   onClick={() => onOpenClusterJobs?.(cluster.sessionId)}
                   className="inline-flex items-center gap-1.5 rounded-md border border-scholar-700 bg-scholar-900 px-2 py-0.5 text-[10px] text-scholar-200 hover:border-accent/50"
                 >
-                  <span className="font-mono">{cluster.username}@{cluster.host}</span>
+                  <span data-user-content="true" className="font-mono">{cluster.username}@{cluster.host}</span>
                   <span className="text-emerald-400">运行 {cluster.running}</span>
                   <span className="text-amber-400">排队 {cluster.pending}</span>
                 </button>
@@ -232,7 +234,7 @@ export default function ClusterConsole({
                         onClick={() => onSelectTask?.(task.id)}
                         className="flex w-full items-center justify-between rounded-lg border border-scholar-700/60 bg-scholar-900/70 px-2.5 py-1.5 text-xs text-scholar-100 hover:border-accent/50"
                       >
-                        <span className="truncate">{task.title || '未命名任务'}</span>
+                        <span data-user-content={task.title ? "true" : undefined} className="truncate">{task.title || '未命名任务'}</span>
                         <span className="ml-2 shrink-0 text-[10px] text-accent">
                           {task.status === 'running' ? '进行中' : '等待输入'} →
                         </span>

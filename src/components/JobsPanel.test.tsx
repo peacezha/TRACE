@@ -2,6 +2,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, fireEvent, cleanup, within, waitFor, act } from '@testing-library/react';
 import JobsPanel from './JobsPanel';
+import { LanguageToggle, LocaleProvider } from '../i18n';
 
 interface MockData {
   jobs?: unknown[];
@@ -27,6 +28,7 @@ function mockFetch(data: MockData) {
 
 afterEach(() => {
   cleanup();
+  localStorage.removeItem('trace_lab_language');
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -44,6 +46,22 @@ function makeEvent(overrides: Record<string, unknown> = {}) {
 }
 
 describe('JobsPanel 完成事件输出摘要', () => {
+  it('keeps job names, queues and commands intact when switching to English', async () => {
+    mockFetch({
+      jobs: [{ jobId: '123', name: '保存', queue: '上传', status: 'RUN' }],
+      processes: [{ pid: '42', command: '下载', stat: 'R', etime: '12s', cpu: '1', mem: '2' }],
+    });
+    render(<LocaleProvider><LanguageToggle /><JobsPanel isOpen onClose={vi.fn()} sessionId={null} /></LocaleProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'Switch to English' }));
+    expect(await screen.findByText('保存')).toBeInTheDocument();
+    expect(screen.getByText('上传')).toBeInTheDocument();
+    expect(screen.getByPlaceholderText('Search by job name, ID or queue')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /my processes/i }));
+    expect(screen.getByText('下载')).toBeInTheDocument();
+    expect(await screen.findByPlaceholderText('Search by command or PID')).toBeInTheDocument();
+    expect(screen.getByText('Process / PID')).toBeInTheDocument();
+  });
+
   it('点击事件展开 excerpt（等宽 pre），再次点击收起', async () => {
     mockFetch({ events: [makeEvent({ excerpt: 'line1\nline2' })] });
     render(<JobsPanel isOpen onClose={() => undefined} sessionId={null} />);

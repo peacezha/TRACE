@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { isPublicWeb } from '../services/publicWeb';
 import { MessageSquare, Trash2, Search, Loader2, RefreshCw, X, HardDriveUpload, HardDriveDownload, Check, AlertCircle } from 'lucide-react';
-import { getStoredLocale } from '../i18n';
+import { useWorkflowLocale } from '../i18n';
 import { safeConfirm } from '../services/safeConfirm';
 
 interface ConvSummary {
@@ -79,6 +79,8 @@ function SyncButton({ convId, convTitle, sessionId }: { convId: string; convTitl
 export default function ConversationList({
   isOpen, onClose, onLoad, activeConversationId, loadingConversationId, onNewConversation, refreshTrigger, sessionId, embedded = false
 }: ConversationListProps) {
+  const dateLocale = useWorkflowLocale();
+  const english = dateLocale === 'en-US';
   const [conversations, setConversations] = useState<ConvSummary[]>([]);
   const [loading, setLoading] = useState(false);
   const [search, setSearch] = useState('');
@@ -137,7 +139,9 @@ export default function ConversationList({
   const handleDelete = async (id: string) => {
     try {
       const target = conversations.find(c => c.id === id);
-      if (!target || !safeConfirm(`确定删除对话“${target.title}”吗？此操作不可撤销。`)) return;
+      if (!target || !safeConfirm(english
+        ? `Delete the conversation “${target.title}”? This cannot be undone.`
+        : `确定删除对话“${target.title}”吗？此操作不可撤销。`)) return;
       setError(null);
       const targetSession = target?.originSessionId && target.originSessionId !== 'local-workbench' ? target.originSessionId : sessionId;
       const response = await fetch(`/api/conversations/${id}`, { method: 'DELETE', credentials: 'include' as RequestCredentials, headers: targetSession ? { 'X-SSH-Session-Id': targetSession } : sessionHeaders() });
@@ -179,8 +183,6 @@ export default function ConversationList({
   );
 
   if (!isOpen) return null;
-
-  const dateLocale = getStoredLocale();
 
   return (
     <div className={`h-full flex flex-col bg-scholar-900/80 ${embedded ? '' : 'border-l border-scholar-700'}`}>
@@ -247,7 +249,7 @@ export default function ConversationList({
                     <div className="flex items-center gap-1.5">
                       <p data-user-content="true" className="text-xs font-medium text-scholar-100 truncate">{conv.title}</p>
                       {conv.originSessionId && conv.originSessionId !== 'local-workbench' && conv.clusterLabel && (
-                        <span className="shrink-0 inline-flex items-center rounded border border-emerald-600/50 bg-emerald-500/10 px-1 text-[10px] leading-4 text-emerald-400" title={conv.clusterLabel}>{conv.clusterLabel.split('@')[0]}</span>
+                        <span className="shrink-0 inline-flex items-center rounded border border-emerald-600/50 bg-emerald-500/10 px-1 text-[10px] leading-4 text-emerald-400" data-user-content="true" title={conv.clusterLabel}>{conv.clusterLabel.split('@')[0]}</span>
                       )}
                       {conv.origin === 'local' && (
                         <span className="shrink-0 inline-flex items-center rounded border border-scholar-600 px-1 text-[10px] leading-4 text-scholar-400">本地</span>
@@ -258,7 +260,7 @@ export default function ConversationList({
                       {conv.id === importingId && <Loader2 className="w-3 h-3 shrink-0 animate-spin text-accent" />}
                     </div>
                     <p className="text-xs text-scholar-400 mt-0.5">
-                      {conv.messageCount} 条消息 · {new Date(conv.updatedAt).toLocaleDateString(dateLocale)}
+                      {english ? `${conv.messageCount} ${conv.messageCount === 1 ? 'message' : 'messages'}` : `${conv.messageCount} 条消息`} · {new Date(conv.updatedAt).toLocaleDateString(dateLocale)}
                     </p>
                   </div>
                   {remoteOnly && (

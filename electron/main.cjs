@@ -14,11 +14,13 @@ const { migrateDesktopProfile } = require('./app-identity.cjs');
 const migrateLegacyShortcuts = () => {}; // Independent installation never edits TRACE shortcuts.
 const { generateTotp } = require('./totp.cjs');
 const { createLocalFileService } = require('./local-files.cjs');
+const { registerLocalModels } = require('./local-models.cjs');
 const { createRemoteEditSessionManager } = require('./remote-edit-sessions.cjs');
 const { createWindowCloseGuard } = require('./window-close-guard.cjs');
 const { autoUpdater } = require('electron-updater');
 const { createUpdateManager } = require('./update-manager.cjs');
 const packageMetadata = require('../package.json');
+const teamDeepSeek = app.isPackaged && packageMetadata.traceTeamDeepSeek === true;
 
 const APP_EDITION = String(process.env.TRACE_EDITION || packageMetadata.traceEdition || 'full').toLowerCase() === 'competition'
   ? 'competition'
@@ -326,6 +328,7 @@ function startBackend(port, reusedDesktopToken) {
     TRACE_DATA_ROOT: dataRoot,
     TRACE_NODE_EXECUTABLE: process.execPath,
     TRACE_DESKTOP_TOKEN: desktopToken,
+    TRACE_TEAM_DEEPSEEK: teamDeepSeek ? '1' : '0',
     TRACE_PARENT_PID: String(process.pid),
     TRACE_EDITION: APP_EDITION,
     TRACE_AI_ENGINE: IS_COMPETITION_EDITION ? 'legacy' : (process.env.TRACE_AI_ENGINE || ''),
@@ -466,6 +469,7 @@ function createWindow(url, desktopToken) {
       nodeIntegration: false,
       contextIsolation: true,
       preload: path.join(__dirname, 'preload.cjs'),
+      additionalArguments: teamDeepSeek ? ['--trace-team-deepseek'] : [],
       // 侧边网页栏（WebPanelDrawer）使用 <webview> 内嵌外部网页
       webviewTag: true,
     },
@@ -704,6 +708,9 @@ async function promptBeforeClose(port, token) {
 }
 
 function registerIpcHandlers(port, desktopToken) {
+  if (!IS_COMPETITION_EDITION) {
+    registerLocalModels({ ipcMain, shell, port, app, dialog, getWindow: () => mainWindow, text: desktopText });
+  }
   ipcMain.handle('trace:locale:get', () => localeStore.get());
   ipcMain.handle('trace:locale:set', (_event, locale) => {
     const result = localeStore.set(locale);
@@ -1044,6 +1051,8 @@ async function boot() {
 
   updateManager = createUpdateManager({
     app,
+    teamDeepSeek,
+    text: desktopText,
     autoUpdater,
     dialog,
     shell,

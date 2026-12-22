@@ -1,3 +1,4 @@
+import { useWorkflowLocale, useWorkflowText } from '../../i18n';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { SvgPreview } from './SvgPreview';
 import {
@@ -546,11 +547,14 @@ export default function CompositeFigurePanel({
   onPromptAiComposite,
 }: CompositeFigurePanelProps) {
   // ── 左侧离线构图参考库状态 ──
+  const english = useWorkflowLocale() === 'en-US';
+  const t = useWorkflowText();
   const [searchQuery, setSearchQuery] = useState('');
   const [discipline, setDiscipline] = useState<CompositeDiscipline | 'all'>('all');
   const [panelFilter, setPanelFilter] = useState<'all' | '2-3' | '4' | '5+'>('all');
   const [retrievalMode, setRetrievalMode] = useState<'text' | 'similar' | 'image'>('text');
   const [similarTargetId, setSimilarTargetId] = useState<string | null>(null);
+  const similarTarget = COMPOSITE_BLUEPRINTS.find(blueprint => blueprint.id === similarTargetId);
   const [matchedImageRef, setMatchedImageRef] = useState<CustomReferenceFigure | null>(null);
   const [customRefs, setCustomRefs] = useState<CustomReferenceFigure[]>([]);
   const [pinnedBlueprintIds, setPinnedBlueprintIds] = useState<string[]>(['nature-deg-2x2']);
@@ -957,7 +961,7 @@ export default function CompositeFigurePanel({
             <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-200">
               <span className="truncate">
                 {retrievalMode === 'similar'
-                  ? `拓扑找相似：${COMPOSITE_BLUEPRINTS.find(b => b.id === similarTargetId)?.title || ''}`
+                  ? (english ? `Similar layouts: ${similarTarget?.titleEn ?? ''}` : `拓扑找相似：${similarTarget?.title ?? ''}`)
                   : `以图找构图：${matchedImageRef?.name || ''} (${matchedImageRef?.signature.estimatedCols}×${matchedImageRef?.signature.estimatedRows})`}
               </span>
               <button
@@ -999,7 +1003,7 @@ export default function CompositeFigurePanel({
                         : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300'
                     }`}
                   >
-                    {COMPOSITE_DISCIPLINE_LABELS[key].zh}
+                    {english ? COMPOSITE_DISCIPLINE_LABELS[key].en : COMPOSITE_DISCIPLINE_LABELS[key].zh}
                   </button>
                 ))}
               </div>
@@ -1060,8 +1064,8 @@ export default function CompositeFigurePanel({
 
                 <div className="mt-2 flex items-start justify-between gap-2">
                   <div className="min-w-0">
-                    <div className="truncate text-xs font-bold text-slate-900 dark:text-slate-100" title={bp.title}>
-                      {bp.title}
+                    <div className="truncate text-xs font-bold text-slate-900 dark:text-slate-100" title={english ? bp.titleEn : bp.title}>
+                      {english ? bp.titleEn : bp.title}
                     </div>
                     <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[10px] text-slate-500 dark:text-slate-400">
                       <span className="rounded bg-slate-100 px-1.5 py-0.5 font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-200">
@@ -1090,7 +1094,7 @@ export default function CompositeFigurePanel({
 
                 {reasons.length > 0 && (
                   <p className="mt-1 truncate text-[10px] text-slate-500 dark:text-slate-400">
-                    {reasons.join(' · ')}
+                    {reasons.map(t).join(' · ')}
                   </p>
                 )}
 
@@ -1169,7 +1173,7 @@ export default function CompositeFigurePanel({
                   key={bp.id}
                   className="inline-flex max-w-full items-center gap-1 rounded-md border border-indigo-200 bg-white px-2 py-0.5 text-[10px] text-slate-700 dark:border-indigo-800 dark:bg-slate-800 dark:text-slate-200"
                 >
-                  <span className="truncate max-w-[120px]">{bp.title}</span>
+                  <span className="truncate max-w-[120px]">{english ? bp.titleEn : bp.title}</span>
                   <button
                     type="button"
                     onClick={() => togglePinBlueprint(bp.id)}
@@ -1386,7 +1390,7 @@ export default function CompositeFigurePanel({
             data-testid="composite-slot-board"
           >
             {figureTitle.trim() && (
-              <div className="mb-2 truncate text-sm font-bold text-slate-900">{figureTitle}</div>
+              <div data-user-content="true" className="mb-2 truncate text-sm font-bold text-slate-900">{figureTitle}</div>
             )}
             <div className="relative h-full w-full" style={{ height: figureTitle.trim() ? 'calc(100% - 28px)' : '100%' }}>
               {slots.map((slot, idx) => {
@@ -1434,11 +1438,11 @@ export default function CompositeFigurePanel({
                             </span>
                           )}
                           <input
-                            value={slot.title}
+                            value={activeBlueprint.slots.some(template => template.title === slot.title) ? t(slot.title) : slot.title}
                             onChange={e =>
                               setSlots(prev => prev.map(s => (s.id === slot.id ? { ...s, title: e.target.value } : s)))
                             }
-                            aria-label={`槽位 ${slot.label} 标题`}
+                            aria-label={english ? `Slot ${slot.label} title` : `槽位 ${slot.label} 标题`}
                             className="min-w-0 flex-1 truncate bg-transparent text-[11px] font-semibold text-slate-800 outline-none focus:bg-sky-50/60"
                           />
                         </div>

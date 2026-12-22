@@ -1,3 +1,4 @@
+import { useWorkflowLocale, useWorkflowText } from '../i18n';
 import { useFederatedSearch } from '../features/databases/useFederatedSearch';
 import { countSearchSources, searchFigureInput } from '../../shared/searchResultTable';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
@@ -165,6 +166,8 @@ export default function BioFederatedHub({
     },
     [onSpeciesChange],
   );
+  const english = useWorkflowLocale() === 'en-US';
+  const t = useWorkflowText();
   const [query, setQuery] = useState('');
   const { searching, search, clear, result, error, isPending } = useFederatedSearch(activeSpecies);
   const [plotError, setPlotError] = useState('');
@@ -194,7 +197,8 @@ export default function BioFederatedHub({
   const activeSpeciesMeta = activeSpecies !== 'all' ? WEB_API_SPECIES_META[activeSpecies] : null;
   const quickExamples = activeSpeciesMeta ? activeSpeciesMeta.examples : currentToolMeta.examples;
   const activePlaceholder = activeSpeciesMeta
-    ? `在【${activeSpeciesMeta.zh}】数据库中检索基因、种质、通路或文献（如 ${activeSpeciesMeta.examples.slice(0, 3).join('、')}）`
+    ? english ? `Search ${activeSpeciesMeta.en} for genes, germplasm, pathways or papers (e.g. ${activeSpeciesMeta.examples.slice(0, 3).join(', ')})`
+      : `在【${activeSpeciesMeta.zh}】数据库中检索基因、种质、通路或文献（如 ${activeSpeciesMeta.examples.slice(0, 3).join('、')}）`
     : currentToolMeta.placeholder;
 
   const resetFilters = () => {
@@ -386,8 +390,8 @@ export default function BioFederatedHub({
           {isPending(query, activeTool)
             ? '跨库检索中…'
             : activeSpeciesMeta
-              ? `检索 · ${activeSpeciesMeta.shortZh}`
-              : `检索 · ${currentToolMeta.label}`}
+              ? `${t('检索')} · ${t(activeSpeciesMeta.shortZh)}`
+              : `${t('检索')} · ${t(currentToolMeta.label)}`}
         </button>
         {(result || searching || error) && (
           <button type="button" onClick={clear} className="btn-ghost !px-2.5 !py-2 text-xs">
@@ -513,7 +517,7 @@ export default function BioFederatedHub({
             <div className="flex flex-col justify-between gap-2.5 rounded-xl border border-scholar-700/70 bg-scholar-900/65 p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-xs text-scholar-200">
-                  关键词 <strong className="font-mono text-scholar-50">“{result.query}”</strong> 共命中{' '}
+                  关键词 <strong data-user-content="true" className="font-mono text-scholar-50">“{result.query}”</strong> 共命中{' '}
                   <strong className="text-accent">{result.totalHits}</strong> 条结构化记录
                   <span className="ml-2 text-[11px] text-scholar-400">
                     （显示 {filteredHits.length} 条 · {result.sources.filter(s => s.ok).length}/{result.sources.length} 库成功 · {result.durationMs}ms）
@@ -604,7 +608,7 @@ export default function BioFederatedHub({
               </div>
 
               {model.scope && <div className="flex flex-wrap items-center gap-2 text-xs text-scholar-100">
-                <span className="max-w-full break-all font-medium">{model.scope}</span>
+                <span className="max-w-full break-all font-medium">{model.displayScope}</span>
                 <button type="button" onClick={() => model.select()} className="inline-flex items-center gap-1 underline">
                   <X size={13} />返回总览
                 </button>
@@ -699,8 +703,8 @@ export default function BioFederatedHub({
           {/* Optional Batch DataResultVisualizer */}
           {showBatchVisualizer && (
             <DataResultVisualizer
-              title={`跨库数据聚合视图 · ${result.query}`}
-              subtitle={`${filteredHits.length} 条记录 · ${currentToolMeta.label}`}
+              title={english ? `Cross-database view · ${result.query}` : `跨库数据聚合视图 · ${result.query}`}
+              subtitle={`${filteredHits.length} ${t('条记录')} · ${t(currentToolMeta.label)}`}
               data={{
                 query: result.query,
                 total_hits: filteredHits.length,
@@ -838,7 +842,7 @@ export default function BioFederatedHub({
                         return (
                           <tr key={hit.id} className="border-b border-scholar-800/60 hover:bg-scholar-800/40">
                             <td className="max-w-[180px] px-3 py-2">
-                              <div className="truncate font-semibold text-scholar-50" title={hit.title}>{hit.title}</div>
+                              <div className="truncate font-semibold text-scholar-50" data-user-content="true" title={hit.title}>{hit.title}</div>
                               {hit.subtitle && <div className="truncate font-mono text-[10px] text-scholar-400">{hit.subtitle}</div>}
                             </td>
                             <td className="whitespace-nowrap px-3 py-2">
@@ -846,7 +850,7 @@ export default function BioFederatedHub({
                             </td>
                             <td className="whitespace-nowrap px-3 py-2 text-[11px] text-scholar-200">{hit.sourceName}</td>
                             <td className="max-w-[130px] truncate px-3 py-2 text-[11px] italic text-scholar-300">{hit.species || '—'}</td>
-                            <td className="max-w-[260px] truncate px-3 py-2 text-[11px] text-scholar-300" title={hit.description}>{hit.description}</td>
+                            <td className="max-w-[260px] truncate px-3 py-2 text-[11px] text-scholar-300" data-user-content="true" title={hit.description}>{hit.description}</td>
                             <td className="whitespace-nowrap px-3 py-2">
                               <div className="flex items-center gap-2">
                                 {hit.url && (
@@ -893,7 +897,7 @@ export default function BioFederatedHub({
                                   onClick={() => openUrl(hit.url!, hit.title)}
                                   className="inline-flex items-center gap-1 text-left text-xs font-semibold text-accent hover:underline"
                                 >
-                                  <span className="break-words">{highlightMatch(hit.title, result.query)}</span>
+                                  <span data-user-content="true" className="break-words">{highlightMatch(hit.title, result.query)}</span>
                                   <ExternalLink className="h-3 w-3 shrink-0" />
                                 </button>
                               ) : (
@@ -933,7 +937,7 @@ export default function BioFederatedHub({
                           </div>
 
                           <p className="mt-1.5 text-xs leading-5 text-scholar-300">
-                            {highlightMatch(hit.description, result.query)}
+                            <span data-user-content="true">{highlightMatch(hit.description, result.query)}</span>
                           </p>
                         </div>
 

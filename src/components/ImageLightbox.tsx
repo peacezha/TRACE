@@ -2,6 +2,7 @@
 // "适应视口 / 原始尺寸"间切换（原始尺寸超出视口时滚动查看）。
 // 点击背景、右上角关闭按钮或 Esc 退出。createPortal 挂到 body，
 // z-index 2100：高于文件预览/传输浮层（.file-transfer-dialog-overlay = 2000）。
+import { useWorkflowText } from '../i18n';
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
@@ -17,6 +18,7 @@ interface ImageLightboxProps {
 }
 
 export default function ImageLightbox({ src, title, dimensions, onClose }: ImageLightboxProps) {
+  const t = useWorkflowText();
   const [fitToViewport, setFitToViewport] = useState(true);
 
   useEffect(() => {
@@ -31,9 +33,9 @@ export default function ImageLightbox({ src, title, dimensions, onClose }: Image
     <div
       className="fixed inset-0 z-[2100] bg-black/85 overflow-auto"
       onClick={onClose}
-      data-testid="image-lightbox"
+      data-testid="image-lightbox" data-i18n-skip="true"
       role="dialog"
-      aria-label={title || '图片预览'}
+      aria-label={title || t('图片预览')}
     >
       <div className="fixed top-0 inset-x-0 z-10 flex items-center justify-between gap-3 px-4 py-3 bg-gradient-to-b from-black/70 to-transparent pointer-events-none">
         <div className="min-w-0 text-xs text-zinc-300 truncate">
@@ -50,7 +52,7 @@ export default function ImageLightbox({ src, title, dimensions, onClose }: Image
             event.stopPropagation();
             onClose();
           }}
-          aria-label="关闭图片预览"
+          aria-label={t('关闭图片预览')}
           className="pointer-events-auto shrink-0 p-1.5 rounded-full bg-zinc-800/90 text-zinc-300 hover:text-white hover:bg-zinc-700 transition-colors"
         >
           <X className="w-4 h-4" />
@@ -66,7 +68,7 @@ export default function ImageLightbox({ src, title, dimensions, onClose }: Image
             setFitToViewport(v => !v);
           }}
           className={`m-auto ${fitToViewport ? 'max-w-[92vw] max-h-[82vh] object-contain cursor-zoom-in' : 'max-w-none cursor-zoom-out'}`}
-          title={fitToViewport ? '点击查看原始尺寸' : '点击适应视口'}
+          title={t(fitToViewport ? '点击查看原始尺寸' : '点击适应视口')}
         />
       </div>
     </div>,

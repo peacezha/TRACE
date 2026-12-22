@@ -1,7 +1,7 @@
 {
   "name": "trace-lab",
   "private": true,
-  "version": "2.4.6",
+  "version": "2.4.14",
   "productName": "TRACE Lab",
   "type": "module",
   "main": "electron/main.cjs",
@@ -20,6 +20,7 @@
     "electron:mac": "npm run build && npm run build:electron-server && node scripts/build-macos-installer.mjs",
     "electron:dev": "electron .",
     "electron:dist": "npm run prepare:python && npm run prepare:r && npm run build && npm run build:electron-server && node scripts/build-lab-installer.mjs",
+    "electron:team": "node scripts/build-team-installer.mjs",
     "release:github": "node scripts/publish-github-release.mjs",
     "electron:competition": "node scripts/build-competition-installer.mjs",
     "electron:portable": "npm run build && npm run build:electron-server && electron-builder --win portable",
@@ -32,7 +33,7 @@
     "appId": "bio.trace.lab.desktop",
     "productName": "TRACE Lab",
     "directories": {
-      "output": "release-lab-2.4.6"
+      "output": "release-lab-2.4.14"
     },
     "publish": {
       "provider": "github",

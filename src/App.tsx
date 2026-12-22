@@ -106,6 +106,11 @@ export interface Message {
   thoughtSteps?: { step: number; content: string }[];
 }
 
+function shouldRestoreMessages(archived: Message[], current: Message[]): boolean {
+  if (archived.length !== current.length) return archived.length > current.length;
+  return archived.at(-1)?.content !== current.at(-1)?.content;
+}
+
 /** 一个集群标签页：独立的 SSH 会话、终端、AI 对话 */
 interface ClusterTab {
   kind: 'local' | 'cluster';
@@ -1824,9 +1829,7 @@ export default function App() {
           || (expectedContextId && t.conversationContextId === expectedContextId)),
       );
       if (matchingTab) {
-        const shouldReplace = serverMessages.length > matchingTab.messages.length
-          || (serverMessages.length === matchingTab.messages.length
-            && serverMessages.at(-1)?.content !== matchingTab.messages.at(-1)?.content);
+        const shouldReplace = shouldRestoreMessages(serverMessages, matchingTab.messages);
         if (shouldReplace || (loadedDshSessionId && loadedDshSessionId !== matchingTab.dshSessionId)) {
           const sk = conversationStorageKey(matchingTab);
           autoSaveConversationIdsRef.current.set(sk, conversationId);
@@ -1850,8 +1853,7 @@ export default function App() {
               || (expectedContextId && task.snapshot?.conversationContextId === expectedContextId));
           if (!isMatch) return task;
           const prevMsgs = task.snapshot?.messages ?? [];
-          const shouldUpdateMsgs = serverMessages.length > prevMsgs.length
-            || (serverMessages.length === prevMsgs.length && serverMessages.at(-1)?.content !== prevMsgs.at(-1)?.content);
+          const shouldUpdateMsgs = shouldRestoreMessages(serverMessages, prevMsgs);
           const needsId = task.snapshot?.activeConversationId !== conversationId;
           const needsDsh = Boolean(loadedDshSessionId && task.snapshot?.dshSessionId !== loadedDshSessionId);
           if (!shouldUpdateMsgs && !needsId && !needsDsh) return task;
@@ -2248,7 +2250,11 @@ export default function App() {
       setActiveTabId(targetId);
       updateTab(targetId, restored);
       setWorkspaceView('chat'); setWorkbenchSidebarTab('conversations');
-      if (matchedClusterTab && restored.activeConversationId && !liveRunningTaskIdsRef.current.has(task.id)) {
+      if (!taskBinding && saved?.sessionId === LOCAL_WORKBENCH_ID && restored.activeConversationId && !restored.messages.length) {
+        // A compacted local archive must reload from its own store before any cluster selection.
+        if (targetId === activeTabIdRef.current) void handleLoadConversation(restored.activeConversationId);
+        else pendingConversationLoadRef.current = restored.activeConversationId;
+      } else if (matchedClusterTab && restored.activeConversationId && !liveRunningTaskIdsRef.current.has(task.id)) {
         if (restored.messages.length === 0) {
           if (targetId === activeTabIdRef.current) void handleLoadConversation(restored.activeConversationId);
           else pendingConversationLoadRef.current = restored.activeConversationId;
@@ -2700,22 +2706,22 @@ export default function App() {
   const computeTargets = useMemo(() => tabs.map(t => {
     const connState = t.kind === 'cluster' ? (t.connectionState ?? 'connected') : 'connected';
     const stateLabel = connState === 'reconnecting'
-      ? `正在自动重连${t.reconnectAttempt && t.reconnectMaxAttempts ? ` (${t.reconnectAttempt}/${t.reconnectMaxAttempts})` : '…'}`
+      ? `${isEnglish ? 'Reconnecting' : '正在自动重连'}${t.reconnectAttempt && t.reconnectMaxAttempts ? ` (${t.reconnectAttempt}/${t.reconnectMaxAttempts})` : '…'}`
       : connState === 'disconnected'
-        ? 'SSH 连接已断开'
-        : 'SSH 已连接';
+        ? (isEnglish ? 'SSH disconnected' : 'SSH 连接已断开')
+        : (isEnglish ? 'SSH connected' : 'SSH 已连接');
     return {
       id: t.sessionId,
       label: t.kind === 'local' ? '本地 AI 工作台' : `${t.connInfo.username}@${t.connInfo.host}`,
       detail: t.kind === 'local'
         ? '无需服务器，可本地分析'
-        : `${t.connInfo.host}:${t.connInfo.port} · ${stateLabel}${t.schedulerLabel ? ` · ${t.schedulerLabel}` : ''}${t.jobConfig?.queue ? ` · 队列 ${t.jobConfig.queue}` : ''}`,
+        : `${t.connInfo.host}:${t.connInfo.port} · ${stateLabel}${t.schedulerLabel ? ` · ${t.schedulerLabel}` : ''}${t.jobConfig?.queue ? ` · ${isEnglish ? 'Queue' : '队列'} ${t.jobConfig.queue}` : ''}`,
       kind: t.kind,
       connectionState: connState,
       disconnectError: t.disconnectError,
       otpRequired: t.otpRequired,
     };
-  }), [tabs]);
+  }), [tabs, isEnglish]);
   const figureStudioClusters = useMemo(() => tabs
     .filter(tab => tab.kind === 'cluster')
     .map(tab => ({
@@ -3145,31 +3151,29 @@ export default function App() {
             </div>
           )}
 
-          {/* 流程管理页：新建/编辑/AI 生成/文献学习；运行入口回到流程主页面 */}
-          {workspaceView === 'workflowManage' && (
-            <div className="h-full flex flex-col bg-scholar-900">
-              <div className="h-14 px-5 border-b border-scholar-700 flex items-center gap-3 shrink-0">
-                <button type="button" onClick={() => setWorkspaceView('chat')} className="text-xs text-accent hover:underline shrink-0">返回对话</button>
-                <div className="min-w-0">
-                  <h1 className="text-sm font-semibold text-scholar-50">流程管理</h1>
-                  <p className="mt-0.5 text-[10px] text-scholar-500">新建、编辑、AI 生成与文献学习正式流程</p>
-                </div>
+          {/* 流程管理页：新建/编辑/AI 生成/文献学习；hidden 保活避免切页中断学习或丢弃未保存编辑 */}
+          <div className={workspaceView === 'workflowManage' ? 'h-full flex flex-col bg-scholar-900' : 'hidden'}>
+            <div className="h-14 px-5 border-b border-scholar-700 flex items-center gap-3 shrink-0">
+              <button type="button" onClick={() => setWorkspaceView('chat')} className="text-xs text-accent hover:underline shrink-0">返回对话</button>
+              <div className="min-w-0">
+                <h1 className="text-sm font-semibold text-scholar-50">流程管理</h1>
+                <p className="mt-0.5 text-[10px] text-scholar-500">新建、编辑、AI 生成与文献学习正式流程</p>
               </div>
-              <WorkflowPanel
-                onUseWorkflow={message => {
-                  setWorkspaceView('chat');
-                  handleRunWorkflow(message);
-                }}
-                onOpenRunner={workflow => {
-                  setSelectedWorkflow(workflow);
-                  setWorkspaceView('workflow');
-                }}
-                aiProfile={loadAIProfile()}
-                sessionId={activeClusterTab?.sessionId}
-                socket={activeClusterTab ? (sockets[activeClusterTab.sessionId] ?? null) : null}
-              />
             </div>
-          )}
+            <WorkflowPanel
+              onUseWorkflow={message => {
+                setWorkspaceView('chat');
+                handleRunWorkflow(message);
+              }}
+              onOpenRunner={workflow => {
+                setSelectedWorkflow(workflow);
+                setWorkspaceView('workflow');
+              }}
+              aiProfile={aiProfile}
+              sessionId={activeClusterTab?.sessionId}
+              socket={activeClusterTab ? (sockets[activeClusterTab.sessionId] ?? null) : null}
+            />
+          </div>
 
           {/* 集群控制台：整页终端视图。始终挂载（hidden 保活），
               终端会话与 AI 后台执行不随视图切换中断。 */}

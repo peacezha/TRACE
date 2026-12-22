@@ -244,6 +244,7 @@ function createUpdateManager(options = {}) {
     platform = process.platform,
     arch = process.arch,
     beforeInstall,
+    text = zh => zh,
     onLog,
     startupDelayMs = DEFAULT_STARTUP_CHECK_DELAY_MS,
     intervalMs = DEFAULT_CHECK_INTERVAL_MS,
@@ -863,10 +864,10 @@ function createUpdateManager(options = {}) {
     }
     const win = typeof getWindow === 'function' ? getWindow() : undefined;
     const filters = platform === 'darwin'
-      ? [{ name: 'TRACE Lab 安装包', extensions: ['dmg', 'pkg'] }]
-      : [{ name: 'TRACE Lab Windows 安装包', extensions: ['exe'] }];
+      ? [{ name: text('TRACE Lab 安装包', 'TRACE Lab installer'), extensions: ['dmg', 'pkg'] }]
+      : [{ name: text('TRACE Lab Windows 安装包', 'TRACE Lab Windows installer'), extensions: ['exe'] }];
     const picked = await dialog.showOpenDialog(win || undefined, {
-      title: '选择 TRACE Lab 安装包进行升级',
+      title: text('选择 TRACE Lab 安装包进行升级', 'Choose a TRACE Lab installer to upgrade'),
       properties: ['openFile'],
       filters,
     });
@@ -905,7 +906,7 @@ function createUpdateManager(options = {}) {
 
   const startAutoCheck = () => {
     stop();
-    if (disposed || !supported || !settings.autoCheck) return;
+    if (options.teamDeepSeek || disposed || !supported || !settings.autoCheck) return;
     log(`auto-check armed (startup=${startupDelayMs}ms, interval=${intervalMs}ms, feed=${describeFeed(settings)})`);
     startupTimer = setTimeout(() => {
       startupTimer = null;

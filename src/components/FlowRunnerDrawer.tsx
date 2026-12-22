@@ -109,6 +109,7 @@ export function isWorkflowParamRequired(p: Workflow['params'][number]): boolean 
 export default function FlowRunnerDrawer({ workflow, sessionId: requestedSessionId, socket, onClose, onRun, onPickFolder, onOpenRunFolder, embedded = false, onConnectCompute }: FlowRunnerDrawerProps) {
   const sessionId = requestedSessionId === 'local-workbench' ? null : requestedSessionId;
   const displayText = useWorkflowText();
+  const locale = useWorkflowLocale();
   const [initialHabit] = useState(() => getWorkflowHabitSuggestion(workflow.id));
   const [preflight, setPreflight] = useState<PreflightResult | null | undefined>(undefined);
   const [checkingAll, setCheckingAll] = useState(false);
@@ -319,13 +320,21 @@ export default function FlowRunnerDrawer({ workflow, sessionId: requestedSession
 
   // 缺失项一键补齐：组装消息发给 AI（直接修复，登录节点操作；只有真正需要抉择才询问）
   const handleProvision = useCallback((kind: 'software' | 'references', name: string, detail?: string) => {
+    if (locale === 'en-US') {
+      onRun([
+        `Workflow “${displayText(workflow.name)}” (ID: ${workflow.id}) is missing ${kind === 'software' ? 'software' : 'reference data'}: ${name}${detail ? ` (${displayText(detail)})` : ''}.`,
+        'Resolve this directly. Prefer module load or install under 02_reference/ in the workflow directory or another suitable location. Downloads and installations must run on the login node because compute nodes are offline.',
+        'Verify the item with one specific command, recheck requirements, and continue the workflow. Use ask_user only if I need to make a decision.',
+      ].join('\n'));
+      return;
+    }
     const kindLabel = kind === 'software' ? '软件' : '参考数据';
     onRun([
       `流程「${workflow.name}」（ID: ${workflow.id}）的${kindLabel}「${name}」未就绪${detail ? `（${detail}）` : ''}。`,
       '请直接修复，不用先报方案等我确认：优先 module load 或安装到流程家目录 02_reference/（或你判断的合适位置），下载和安装只能在登录节点进行（计算节点无网络）。',
       '修复后用一条精确命令验证该项，然后重新核查并继续流程；只有确实需要我抉择时才 ask_user。',
     ].join('\n'));
-  }, [onRun, workflow.id, workflow.name]);
+  }, [onRun, workflow.id, workflow.name, locale, displayText]);
 
   const addInput = useCallback((p: string) => {
     const v = p.trim();
@@ -487,7 +496,6 @@ export default function FlowRunnerDrawer({ workflow, sessionId: requestedSession
   const inputHintText = inputHint || '选择计算资源上要处理的数据目录';
   const dedicatedFlowDir = `~/trace_lab_flows/${workflowSlug(workflow.name)}/`;
   // 数据准备引导：从流程定义生成（格式要点 + 可复制模板）
-  const locale = useWorkflowLocale();
   const prepText = (zh: string, en: string) => locale === 'en-US' ? en : zh;
   const dataPrep = useMemo(() => buildDataPrepGuide(workflow, locale), [workflow, locale]);
 

@@ -1,3 +1,4 @@
+import { useWorkflowText } from '../../i18n';
 import { useState, useEffect, useMemo } from 'react';
 import { RendererRegistry } from './RendererRegistry';
 import { extractFilePaths } from './FilePathExtractor';
@@ -35,6 +36,7 @@ function resolveWithBase(path: string, pathBase?: string | null): string {
 const HTML_PATH_RE = /\.(html?|xhtml)$/i;
 
 export function RichContentMessage({ children: text, className = '', sessionId, workspace, pathBase, remoteBasePaths, onOpenWebPanel, onlyTypes }: RichContentMessageProps) {
+  const t = useWorkflowText();
   const [cards, setCards] = useState<CardContent[]>([]);
   const [loading, setLoading] = useState<Set<string>>(new Set());
   // 当前放大的图片卡片（ImageCard 的放大按钮/图片点击触发）
@@ -110,7 +112,7 @@ export function RichContentMessage({ children: text, className = '', sessionId, 
         />
       ))}
       {loading.size > 0 && (
-        <div className="text-[10px] text-zinc-500 animate-pulse">加载文件中...</div>
+        <div className="text-[10px] text-zinc-500 animate-pulse">{t('加载文件中...')}</div>
       )}
       {expanded && (
         <ImageLightbox

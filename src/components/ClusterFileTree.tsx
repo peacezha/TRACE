@@ -433,7 +433,7 @@ export default function ClusterFileTree({
       <div className="flex items-center justify-between gap-2 px-2 py-2 border-b border-scholar-700/60">
         <div className="min-w-0">
           <p className="text-xs font-medium text-scholar-100">计算资源文件</p>
-          <p className="text-[10px] text-scholar-400 truncate" title={rootPath}>{rootPath}</p>
+          <p className="text-[10px] text-scholar-400 truncate" data-user-content="true" title={rootPath}>{rootPath}</p>
         </div>
         <button
           type="button"
@@ -526,7 +526,7 @@ export default function ClusterFileTree({
                   data-testid="tree-rename-input"
                 />
               ) : (
-                <span className="truncate">{entry.name}</span>
+                <span data-user-content="true" className="truncate">{entry.name}</span>
               )}
             </button>
           );
@@ -535,7 +535,7 @@ export default function ClusterFileTree({
 
       {pickMode && (
         <div className="p-2 border-t border-scholar-700 bg-scholar-900 space-y-2">
-          <p className="text-[10px] text-scholar-400 truncate" title={pickedPath || pickHint}>
+          <p className="text-[10px] text-scholar-400 truncate" data-user-content={pickedPath ? "true" : undefined} title={pickedPath || pickHint}>
             {pickedPath || pickHint}
           </p>
           <div className="flex gap-1.5">
@@ -668,7 +668,7 @@ export default function ClusterFileTree({
           >
             <h3 className="dialog-title">确认删除</h3>
             <p className="dialog-body">
-              确定要删除 {deleteConfirm.total} 个项目吗？（包括子目录）
+              {`确定要删除 ${deleteConfirm.total} 个项目吗？（包括子目录）`}
             </p>
             <div className="file-transfer-dialog-actions">
               <button

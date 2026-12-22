@@ -54,6 +54,27 @@ function createManager(updateUrl = '') {
 }
 
 describe('update manager', () => {
+  it.each([
+    ['win32', 'TRACE Lab Windows installer', ['exe']],
+    ['darwin', 'TRACE Lab installer', ['dmg', 'pkg']],
+  ] as const)('uses the active language for the %s picker without changing file filters', async (platform, name, extensions) => {
+    const showOpenDialog = vi.fn(async () => ({ canceled: true }));
+    let english = true;
+    const manager = createUpdateManager({
+      platform, dialog: { showOpenDialog }, app: { getVersion: () => '1.0' },
+      text: (zh: string, en: string) => english ? en : zh,
+    });
+    await manager.pickAndInstall();
+    expect(showOpenDialog).toHaveBeenLastCalledWith(undefined, {
+      title: 'Choose a TRACE Lab installer to upgrade', properties: ['openFile'], filters: [{ name, extensions }],
+    });
+    english = false;
+    await manager.pickAndInstall();
+    expect(showOpenDialog).toHaveBeenLastCalledWith(undefined, expect.objectContaining({ title: '选择 TRACE Lab 安装包进行升级' }));
+    expect(manager.getState().phase).toBe('idle');
+    manager.dispose();
+  });
+
   it('normalizes an HTTP update feed and rejects unsafe schemes or credentials', () => {
     expect(normalizeUpdateUrl('https://updates.example.com/hpclaw')).toBe('https://updates.example.com/hpclaw/');
     expect(() => normalizeUpdateUrl('file:///tmp/updates')).toThrow('http://');

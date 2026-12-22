@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { act, render, screen, fireEvent, cleanup, within, waitFor } from '@testing-library/react';
+import { LanguageToggle, LocaleProvider } from '../i18n';
 import WebApisPanel from './WebApisPanel';
 
 function makeCatalog() {
@@ -163,6 +164,25 @@ function mockFetch() {
   vi.stubGlobal('fetch', impl);
   return impl;
 }
+
+it('localizes search controls while keeping query and request values unchanged', async () => {
+  const requests = mockFetch();
+  render(<LocaleProvider><LanguageToggle /><WebApisPanel /></LocaleProvider>);
+  await screen.findByText('NCBI E-utilities');
+  fireEvent.change(screen.getByLabelText('生信全库联邦检索'), { target: { value: '小麦' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Switch to English' }));
+  expect(screen.getByLabelText('Search all biological databases')).toHaveValue('小麦');
+  const residual = () => [...document.querySelectorAll('body *:not(script,style)')].flatMap(el =>
+    [...[...el.childNodes].filter(n => n.nodeType === Node.TEXT_NODE).map(n => n.textContent),
+      ...['aria-label','title','placeholder'].map(key => el.getAttribute(key))]
+      .filter(s => s && /[\u3400-\u9fff]/.test(s) && !s.includes('切换到中文') && s !== '中文'));
+  expect([...new Set(residual())]).toEqual([]);
+  fireEvent.click(screen.getByTestId('federated-search-submit'));
+  await waitFor(() => expect(requests.mock.calls.some(([path, options]) =>
+    path === '/api/webapis/federated' && JSON.parse(String(options?.body)).query === '小麦')).toBeTruthy());
+  fireEvent.click(screen.getByRole('button', { name: '切换到中文' }));
+  expect(screen.getByLabelText('生信全库联邦检索')).toHaveValue('小麦');
+});
 
 afterEach(() => {
   cleanup();

@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import type { FileEntry, FileSide, TransferTask, TransferDirection } from '@/shared/fileTransfer';
 import type { PaneState } from './controller';
+import { useWorkflowLocale } from '../../i18n';
 import { LOCAL_DRIVES_ROOT, isLocalDrivesRoot, isWindowsDriveRoot } from './localDrives';
 import { isPermissionDeniedError, toDisplayError } from '../../utils/displayError';
 import { useContextMenuPosition } from '../../components/useContextMenuPosition';
@@ -372,7 +373,7 @@ const FileRow = memo(function FileRow({
       onDoubleClick={() => onRowDoubleClick(entry)}
       onContextMenu={(e) => onRowContextMenu(e, entry)}
     >
-      <td className="file-transfer-name-cell" title={entry.name}>
+      <td data-user-content="true" className="file-transfer-name-cell" title={entry.name}>
         <div className="file-transfer-name-content">
           <FileEntryIcon kind={entry.kind} path={entry.path} />
           {isRenaming ? (
@@ -467,6 +468,7 @@ export default function FilePane({
   const [renaming, setRenaming] = useState<string | null>(null);
   // Xftp 风格：地址栏默认展开（可随时收起）
   const [showAddressBar, setShowAddressBar] = useState(true);
+  const english = useWorkflowLocale() === 'en-US';
   const [addressValue, setAddressValue] = useState(path);
   const addressInputRef = useRef<HTMLInputElement>(null);
   const [renameValue, setRenameValue] = useState('');
@@ -1281,7 +1283,7 @@ export default function FilePane({
         <input
           type="text"
           className="file-transfer-address-input flex-1"
-          value={addressValue}
+          value={english && adapter.side === 'local' && atDrivesRoot && addressValue === path ? 'This PC' : addressValue}
           onChange={(e) => setAddressValue(e.target.value)}
           onKeyDown={handleAddressKeyDown}
           placeholder="输入路径后按回车跳转..."
@@ -1724,8 +1726,7 @@ export default function FilePane({
           >
             <h3 className="dialog-title">确认删除</h3>
             <p className="dialog-body">
-              确定要删除 {deleteConfirm.total} 个项目吗？
-              {deleteConfirm.recursive ? '（包括子目录）' : ''}
+              {`确定要删除 ${deleteConfirm.total} 个项目吗？${deleteConfirm.recursive ? '（包括子目录）' : ''}`}
             </p>
             <div className="file-transfer-dialog-actions">
               <button

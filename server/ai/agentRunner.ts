@@ -1,3 +1,4 @@
+import { desktopModelFetch } from './desktopModelFetch';
 import { readPlanBrief, requestsLargeTask } from '../../shared/chatPlan';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
@@ -10,7 +11,7 @@ import { loadOrRefreshSkillIndex, parseSkillRequest, readSkillPage, searchSkillI
 import { requireKimiAccessToken } from './kimiOAuth';
 import { normalizeAIProfile } from './providerAdapters';
 import { createReasoningAwareFetch, needsReasoningContentPassback } from './thinkingCompat';
-import { KIMI_CODE_BASE_URL, KIMI_OAUTH_MARKER, PROVIDER_BASE_URLS } from '../../shared/aiProviderConfig';
+import { KIMI_CODE_BASE_URL, KIMI_OAUTH_MARKER, PROVIDER_BASE_URLS, TEAM_DEEPSEEK_MARKER } from '../../shared/aiProviderConfig';
 import { getCachedClusterSkills } from './clusterSkills';
 import { NCPGR_RULES_EN } from '../../shared/ncpgrRules';
 import { installSkillFromSource } from './skillInstaller';
@@ -115,14 +116,16 @@ export function buildModel(profile: AIProfile) {
     return model;
   }
   const alwaysEnsureAssistants = needsReasoningContentPassback(profile);
-  const providerKey = `compatible::${profile.provider}::${baseURL}::${keyId}::${alwaysEnsureAssistants ? 'think' : 'std'}`;
+  // desktopModelFetch validates each request against the model captured at creation.
+  const modelSuffix = profile.provider === 'step-plan' || profile.provider === 'ollama' || profile.apiKey === TEAM_DEEPSEEK_MARKER ? `::${profile.model}` : '';
+  const providerKey = `compatible::${profile.provider}::${baseURL}::${keyId}::${alwaysEnsureAssistants ? 'think' : 'std'}${modelSuffix}`;
   let provider = providerCache.get(providerKey);
   if (!provider) {
     provider = createOpenAICompatible({
       name: profile.provider,
       baseURL,
       apiKey: profile.apiKey,
-      fetch: createReasoningAwareFetch(globalThis.fetch, {
+      fetch: createReasoningAwareFetch(desktopModelFetch(profile), {
         alwaysEnsureAssistants,
         trackStreamReasoning: true,
       }),

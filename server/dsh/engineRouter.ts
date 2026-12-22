@@ -11,6 +11,8 @@ export interface SelectDshEngineOptions {
   hasWorkflowRunContext: boolean;
   needsStructuredPlan?: boolean;
   provider: string;
+  /** Team credentials are available only to the desktop HTTP transport. */
+  usesTeamDeepSeek?: boolean;
   /** 用户设置：auto / native / dsh。 */
   requestedEngine?: string;
 }
@@ -30,6 +32,7 @@ export function selectDshEngine(opts: SelectDshEngineOptions): EngineSelection {
   // 当前 dsh sidecar 只正确配置 DeepSeek 官方 provider。其他提供方必须走
   // 内置适配器；env=dsh 也不能绕过能力约束，否则会拿 DeepSeek 路由调用错误 Key。
   if (opts.provider !== 'deepseek') return { engine: 'legacy', reason: 'provider not supported by dsh' };
+  if (opts.usesTeamDeepSeek) return { engine: 'legacy', reason: 'dsh requires a personal DeepSeek key' };
   if (opts.mode !== 'agent') return { engine: 'legacy', reason: 'non-agent mode' };
   if (opts.requestedEngine === 'native') return { engine: 'legacy', reason: 'user selected native' };
   // 结构化计划需要原生引擎的审批与恢复协议。

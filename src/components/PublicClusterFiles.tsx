@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { useWorkflowLocale } from '../i18n';
 import RemoteFilePane from '../features/file-transfer/RemoteFilePane';
 import FilePreview from '../features/file-transfer/FilePreview';
 import type { PaneState } from '../features/file-transfer/controller';
@@ -10,6 +11,7 @@ export default function PublicClusterFiles({ sessionId, home, initialPath, onClo
   sessionId: string; home: string; initialPath?: string; onClose: () => void;
   pick?: { kind?: PickPathKind; onConfirm: (path: string) => void };
 }) {
+  const english = useWorkflowLocale() === 'en-US';
   const [pane, setPane] = useState<PaneState>({ path: initialPath || home, entries: [], selected: new Set(), loading: false });
   const [preview, setPreview] = useState<FileEntry | null>(null);
   const [refresh, setRefresh] = useState(0);
@@ -38,7 +40,7 @@ export default function PublicClusterFiles({ sessionId, home, initialPath, onClo
                   const destination = pane.path.replace(/\/$/, '') + '/' + file.name;
                   let replace = false;
                   if (pane.entries.some(entry => entry.name === file.name)) {
-                    replace = safeConfirm(`集群已存在 ${file.name}。是否替换该文件？`);
+                    replace = safeConfirm(english ? `The file “${file.name}” already exists on the cluster. Replace it?` : `集群已存在 ${file.name}。是否替换该文件？`);
                     if (!replace) continue;
                   }
                   const response = await fetch(`/api/public/upload?path=${encodeURIComponent(destination)}&replace=${replace ? '1' : '0'}`, {

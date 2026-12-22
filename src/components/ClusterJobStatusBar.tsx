@@ -1,3 +1,4 @@
+import { useWorkflowLocale } from '../i18n';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { Socket } from 'socket.io-client';
 import { Activity, ChevronRight, Loader2, Play, Radar, RefreshCw, Server, X } from 'lucide-react';
@@ -92,6 +93,7 @@ export default function ClusterJobStatusBar({
   onOpenConversation,
   pollIntervalMs = 30_000,
 }: ClusterJobStatusBarProps) {
+  const english = useWorkflowLocale() === 'en-US';
   const [jobs, setJobs] = useState<JobEntry[]>([]);
   const [bindings, setBindings] = useState<MonitoredJobBinding[]>([]);
   const [scheduler, setScheduler] = useState<SchedulerType>('lsf');
@@ -243,7 +245,7 @@ export default function ClusterJobStatusBar({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5" aria-label={`运行 ${running}，排队 ${pending}`}>
-          <span className="rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-500">运行 {running}</span>
+          <span className="rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-500">{english ? 'Running' : '运行'} {running}</span>
           <span className="rounded-full border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-500">排队 {pending}</span>
           {activeBindings.length > 0 && (
             <span
@@ -267,10 +269,10 @@ export default function ClusterJobStatusBar({
               <span
                 key={`${job.jobId}-${job.status}`}
                 className={`flex min-w-0 max-w-48 items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] ${STATUS_STYLES[job.status]}`}
-                title={`${job.name} · ${job.jobId}${job.queue ? ` · ${job.queue}` : ''}${boundJobIdSet.has(job.jobId) ? ' · 完成后自动续跑' : ''}`}
+                title={`${job.name} · ${job.jobId}${job.queue ? ` · ${job.queue}` : ''}${boundJobIdSet.has(job.jobId) ? (english ? ' · Resume automatically when finished' : ' · 完成后自动续跑') : ''}`}
               >
                 <span className="font-medium">{job.status}</span>
-                <span className="truncate text-scholar-300">{job.name}</span>
+                <span data-user-content="true" className="truncate text-scholar-300">{job.name}</span>
                 <span className="text-scholar-500">#{job.jobId}</span>
                 {boundJobIdSet.has(job.jobId) && <Radar className="h-2.5 w-2.5 shrink-0 text-accent" />}
               </span>

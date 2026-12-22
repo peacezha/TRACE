@@ -1,3 +1,4 @@
+import { useWorkflowLocale } from '../../i18n';
 import { useState, useMemo } from 'react';
 import { Table2, Download, ChevronDown } from 'lucide-react';
 import type { CardProps } from './RendererRegistry';
@@ -23,6 +24,7 @@ function parseCSV(text: string, delimiter: ',' | '\t'): string[][] {
 }
 
 export default function TableCard({ content }: CardProps) {
+  const english = useWorkflowLocale() === 'en-US';
   const [expanded, setExpanded] = useState(false);
 
   const delimiter = content.fileName.endsWith('.tsv') || content.fileName.endsWith('.tab') ? '\t' : ',';
@@ -52,7 +54,9 @@ export default function TableCard({ content }: CardProps) {
           {content.fileName}
         </span>
         <div className="flex items-center gap-2">
-          <span className="text-[10px] text-scholar-50">{totalRows} 行 × {headers.length} 列</span>
+          <span className="text-[10px] text-scholar-50">{english
+            ? `${totalRows} ${totalRows === 1 ? 'row' : 'rows'} × ${headers.length} ${headers.length === 1 ? 'column' : 'columns'}`
+            : `${totalRows} 行 × ${headers.length} 列`}</span>
           <button
             onClick={() => {
               const a = document.createElement('a');
@@ -64,7 +68,7 @@ export default function TableCard({ content }: CardProps) {
               a.click();
             }}
             className="p-1 text-scholar-50 hover:text-accent"
-            aria-label="下载表格"
+            aria-label={english ? 'Download table' : '下载表格'}
           >
             <Download className="w-3 h-3" />
           </button>
@@ -102,7 +106,7 @@ export default function TableCard({ content }: CardProps) {
           className="w-full py-2 text-center text-xs text-scholar-50 bg-scholar-800 hover:bg-scholar-700 flex items-center justify-center gap-1"
         >
           <ChevronDown className="w-3 h-3" />
-          显示全部 {totalRows} 行
+          {english ? `Show all ${totalRows} rows` : `显示全部 ${totalRows} 行`}
         </button>
       )}
     </div>

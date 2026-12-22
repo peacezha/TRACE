@@ -80,16 +80,16 @@ export default function QuestionForm({ fields, prompt, english, open, busy, erro
     <header><ListChecks size={18} /><h2>{english ? 'A few details to confirm' : '请确认以下问题'}</h2>
       <span>{completed} / {fields.length}</span>
     </header>
-    {context && <p className="lab-question-context">{context}</p>}
+    {context && <p data-user-content="true" className="lab-question-context">{context}</p>}
     {fields.map((field, index) => {
       const value = drafts[field.id] ?? emptyDraft;
       const group = prefix + '-' + field.id;
       const options = field.options.filter(option => !isManualInputChoice(option.label) && !/^(?:其他|其它|other)$/i.test(option.label));
       const showText = !options.length || value.other;
       return <fieldset key={field.id} disabled={disabled}>
-        <legend>{index + 1}. {field.header || field.question}</legend>
-        {field.header && <p className="lab-question-prompt">{field.question}</p>}
-        {field.detail && <p className="lab-question-context">{field.detail}</p>}
+        <legend data-user-content="true">{index + 1}. {field.header || field.question}</legend>
+        {field.header && <p data-user-content="true" className="lab-question-prompt">{field.question}</p>}
+        {field.detail && <p data-user-content="true" className="lab-question-context">{field.detail}</p>}
         {field.multiSelect && <small>{english ? 'Select all that apply' : '可选择多项'}</small>}
         {options.map(option => {
           const chosen = !value.other && value.selected.includes(option.label);
@@ -102,9 +102,9 @@ export default function QuestionForm({ fields, prompt, english, open, busy, erro
                   ? value.selected.filter(label => label !== option.label) : [...value.selected, option.label];
                 update(field.id, { selected, other: false });
               }} />
-            <span><b>{option.label}</b>{option.recommended && !/推荐|recommended/i.test(option.label) && !picker &&
+            <span><b data-user-content="true">{option.label}</b>{option.recommended && !/推荐|recommended/i.test(option.label) && !picker &&
               <em>{english ? 'Recommended' : '推荐'}</em>}
-              {option.description && <small>{option.description}</small>}
+              {option.description && <small data-user-content="true">{option.description}</small>}
             </span>
           </label>;
         })}

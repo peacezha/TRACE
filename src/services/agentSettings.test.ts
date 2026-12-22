@@ -16,7 +16,7 @@ describe('agent settings', () => {
       planReview: 'auto',
       answerPolish: 'auto',
       dshReasoningEffort: 'high',
-      dshTodoReminder: false,
+      dshTodoReminder: true,
     });
     expect(normalizeAgentSettings({ pathPolicy: 'full_access' }).pathPolicy).toBe('full_access');
   });
@@ -82,7 +82,7 @@ describe('agent settings', () => {
     expect(loadAgentSettings()).toEqual({
       engine: 'native', planningPolicy: 'always', confirmationPolicy: 'state_changes',
       pathPolicy: 'scoped', maxCommands: 20, maxSteps: 30, planReview: 'auto',
-      answerPolish: 'auto', dshReasoningEffort: 'high', dshTodoReminder: false,
+      answerPolish: 'auto', dshReasoningEffort: 'high', dshTodoReminder: true,
     });
     // v6 存储保留用户主动选择的 always
     saveAgentSettings({ planReview: 'always' });
@@ -96,8 +96,10 @@ describe('agent settings', () => {
     });
     expect(normalizeAgentSettings({ dshReasoningEffort: 'invalid' })).toMatchObject({
       dshReasoningEffort: 'high',
-      dshTodoReminder: false,
+      dshTodoReminder: true,
     });
+    saveAgentSettings({ dshTodoReminder: false });
+    expect(loadAgentSettings().dshTodoReminder).toBe(false);
     saveAgentSettings({ engine: 'dsh', dshReasoningEffort: 'low', dshTodoReminder: true });
     expect(loadAgentSettings()).toMatchObject({
       engine: 'dsh',

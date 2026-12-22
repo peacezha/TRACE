@@ -11,6 +11,7 @@ vi.mock('../components/JobsPanel', () => ({ default: () => null }));
 vi.mock('../components/DetectedFilesStrip', () => ({ default: () => null }));
 vi.mock('../i18n', () => ({
   LanguageToggle: () => <button>切换语言</button>,
+  useWorkflowLocale: () => 'zh-CN',
   useI18n: () => ({ isEnglish: false, locale: 'zh-CN', t: (s: string) => s }),
 }));
 

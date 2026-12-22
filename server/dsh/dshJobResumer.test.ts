@@ -7,6 +7,7 @@ import {
 import type { JobAgentBinding } from './jobAgentBindings';
 import type { EnsureSidecarResult } from './dshSidecar';
 import { loadServerAiProfile } from '../ai/serverAiProfile';
+import { TEAM_DEEPSEEK_MARKER } from '../../shared/aiProviderConfig';
 
 // A persisted binding deliberately omits the API key. Never consult the desktop profile in tests.
 vi.mock('../ai/serverAiProfile', () => ({ loadServerAiProfile: vi.fn() }));
@@ -234,6 +235,18 @@ describe('maybeResumeAgent (sdk channel)', () => {
     expect(deps.markResumed).not.toHaveBeenCalled();
     expect(deps.notify).toHaveBeenCalledWith(expect.stringContaining('暂停'), expect.stringContaining('424242'));
     expect(JSON.stringify(vi.mocked(deps.notify!).mock.calls)).not.toContain('wrong-saved-key');
+  });
+
+  it('pauses an existing DSH job when the saved profile now selects team DeepSeek', async () => {
+    const profile = { provider: 'deepseek', model: 'deepseek-v4-pro' } as const;
+    vi.mocked(loadServerAiProfile).mockReturnValue({ ...profile, apiKey: TEAM_DEEPSEEK_MARKER });
+    const deps = makeDeps({ getBinding: () => makeBinding({ profile }) });
+    await maybeResumeAgent({ sessionId: 'ssh-1', jobId: '424242', status: 'DONE' }, deps);
+    expect(loadServerAiProfile).toHaveBeenCalled();
+    expect(deps.ensureSidecar).not.toHaveBeenCalled();
+    expect(deps.createClient).not.toHaveBeenCalled();
+    expect(deps.markResumed).not.toHaveBeenCalled();
+    expect(deps.notify).toHaveBeenCalledWith('DSH 自动续跑已暂停', expect.stringContaining('424242'));
   });
 
   it('does not pass a custom gateway key to an official DeepSeek binding', async () => {

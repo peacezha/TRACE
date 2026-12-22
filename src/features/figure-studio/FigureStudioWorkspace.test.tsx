@@ -3,6 +3,7 @@ import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { ARTBOARD_PRESETS, type FigureProject, type FigureSkillMeta } from '@/shared/figureStudio';
+import { LanguageToggle, LocaleProvider } from '../../i18n';
 import FigureStudioWorkspace from './FigureStudioWorkspace';
 
 vi.mock('../../hooks/useAiProfile', () => ({
@@ -22,7 +23,7 @@ const board: FigureProject = {
   }],
 };
 
-async function setup() {
+async function setup(localized = false) {
   const chats: Array<{ signal: AbortSignal; body: any; finish: (body: string) => void }> = [];
   vi.stubGlobal('PointerEvent', MouseEvent);
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
@@ -40,7 +41,8 @@ async function setup() {
     }
     throw new Error(`Unexpected request: ${url}`);
   }));
-  render(<FigureStudioWorkspace clusters={[]} onOpenAiSettings={vi.fn()} />);
+  const workspace = <FigureStudioWorkspace clusters={[]} onOpenAiSettings={vi.fn()} />;
+  render(localized ? <LocaleProvider><LanguageToggle />{workspace}</LocaleProvider> : workspace);
   await screen.findByLabelText('切换科研画板项目');
   return chats;
 }
@@ -58,6 +60,39 @@ afterEach(() => {
 });
 
 describe('FigureStudioWorkspace', () => {
+  it('changes the generated copy suffix when switching languages with a layer selected', async () => {
+    await setup(true);
+    const item = screen.getByTitle('Test box');
+    fireEvent.pointerDown(item, { clientX: 32, clientY: 75 });
+    fireEvent.pointerUp(window, { clientX: 32, clientY: 75 });
+    fireEvent.keyDown(window, { key: 'd', ctrlKey: true });
+    expect(screen.getAllByTitle('Test box 副本').length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Switch to English' }));
+    expect(screen.getAllByTitle('Test box (copy)').length).toBeGreaterThan(0);
+    expect(screen.queryByTitle('Test box 副本')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '切换到中文' }));
+    expect(screen.getAllByTitle('Test box 副本').length).toBeGreaterThan(0);
+  });
+
+  it('localizes both canvases without changing a draft or the selected skill', async () => {
+    await setup(true);
+    fireEvent.change(input(), { target: { value: '火山图' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Switch to English' }));
+    await screen.findByLabelText('Switch canvas project');
+    const residual = () => [...document.querySelectorAll('body *:not(script,style,textarea)')].flatMap(el =>
+      [...[...el.childNodes].filter(n => n.nodeType === Node.TEXT_NODE).map(n => n.textContent),
+        ...['aria-label','title','placeholder'].map(key => el.getAttribute(key))]
+        .filter(s => s && /[\u3400-\u9fff]/.test(s) && !s.includes('切换到中文') && s !== '中文'));
+    expect([...new Set(residual())]).toEqual([]);
+    fireEvent.click(screen.getByText(/Skills \(1\)/i));
+    expect(screen.getByLabelText('Prefer Layout')).toBeTruthy();
+    fireEvent.click(screen.getByText('Multi-panel figures'));
+    expect(screen.getByDisplayValue('Differential expression volcano plot')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '切换到中文' }));
+    expect(screen.getByDisplayValue('差异表达火山图')).toBeTruthy();
+    expect(input()).toHaveValue('火山图');
+  });
+
   it('undoes a full gesture and keeps the final location available for redo', async () => {
     await setup();
     const item = screen.getByTitle('Test box');

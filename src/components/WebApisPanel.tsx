@@ -24,6 +24,7 @@ import {
   WEB_API_SPECIES_ORDER,
   type WebApiSpeciesId,
 } from '../../shared/webApiSpecies';
+import { useWorkflowLocale, useWorkflowText } from '../i18n';
 import McpExplorer from './McpExplorer';
 import DataResultVisualizer from './DataResultVisualizer';
 import BioFederatedHub from './BioFederatedHub';
@@ -150,6 +151,8 @@ export default function WebApisPanel({
   onOpenFigure?: (id: string) => void;
   onOpenWebPanel?: (url: string, title?: string) => void;
 }) {
+  const english = useWorkflowLocale() === 'en-US';
+  const t = useWorkflowText();
   const [activeTab, setActiveTab] = useState<'apis' | 'mcp'>('apis');
   const [mcpPresetId, setMcpPresetId] = useState<string | undefined>(undefined);
   const [catalog, setCatalog] = useState<CatalogResponse | null>(null);
@@ -237,8 +240,8 @@ export default function WebApisPanel({
 
   const categoryChips = useMemo(() => {
     if (!catalog) return [];
-    return Object.entries(catalog.categories).map(([id, info]) => ({ id, count: info.count, label: info.label.zh }));
-  }, [catalog]);
+    return Object.entries(catalog.categories).map(([id, info]) => ({ id, count: info.count, label: english ? info.label.en : info.label.zh }));
+  }, [catalog, english]);
 
   const speciesChips = useMemo(() => {
     if (!catalog) return [];
@@ -266,11 +269,11 @@ export default function WebApisPanel({
         const m = WEB_API_SPECIES_META[sp];
         return m ? `${m.zh} ${m.shortZh} ${m.en} ${m.latinHint}` : sp;
       }).join(' ');
-      return `${service.id} ${service.name} ${service.description} ${service.authNote || ''} ${spText}`
+      return `${service.id} ${service.name} ${service.description} ${t(service.name)} ${t(service.description)} ${service.authNote || ''} ${spText}`
         .toLowerCase()
         .includes(query);
     });
-  }, [catalog, search, activeSpecies, activeCategory]);
+  }, [catalog, search, activeSpecies, activeCategory, t]);
 
   const groupedBySpeciesSections = useMemo(() => {
     if (!groupBySpecies || activeSpecies !== 'all') return null;
@@ -451,7 +454,7 @@ export default function WebApisPanel({
                     data-testid={`species-chip-${sp.id}`}
                     aria-pressed={active}
                     onClick={() => setActiveSpecies(sp.id)}
-                    title={`${sp.meta.zh} (${sp.meta.latinHint}) — ${sp.meta.description}`}
+                    title={`${english ? sp.meta.en : sp.meta.zh} (${sp.meta.latinHint}) — ${t(sp.meta.description)}`}
                     className={`rounded-lg border px-2.5 py-1.5 text-[11px] transition-colors ${
                       active
                         ? `${accent} font-medium shadow-xs`
@@ -522,7 +525,7 @@ export default function WebApisPanel({
               <div key={section.id} className="flex flex-col gap-2.5">
                 <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-scholar-700/70 pb-1.5">
                   <div className="flex items-center gap-2">
-                    <h2 className="text-sm font-semibold text-scholar-50">{section.meta.zh}</h2>
+                    <h2 className="text-sm font-semibold text-scholar-50">{english ? section.meta.en : section.meta.zh}</h2>
                     <span className="font-mono text-[11px] text-scholar-400">{section.meta.latinHint}</span>
                   </div>
                   <span className="text-[11px] text-scholar-400">{section.services.length} 个数据库</span>
@@ -618,6 +621,8 @@ function WebApiServiceCard({
   onAskAi?: (text: string) => void;
   onOpenWebPanel?: (url: string, title?: string) => void;
 }) {
+  const english = useWorkflowLocale() === 'en-US';
+  const t = useWorkflowText();
   const [expanded, setExpanded] = useState(false);
   const [detail, setDetail] = useState<ServiceDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -715,9 +720,9 @@ function WebApiServiceCard({
   const statusLabel = status === 'ok' ? '可用' : status === 'fail' ? '不可用' : '未测试';
   const statusTitle =
     status === 'ok'
-      ? `可用${probe?.durationMs !== undefined ? ` · ${probe.durationMs}ms` : ''}`
+      ? `${t('可用')}${probe?.durationMs !== undefined ? ` · ${probe.durationMs}ms` : ''}`
       : status === 'fail'
-        ? `不可用${probe?.error ? ` · ${probe.error}` : ''}`
+        ? `${t('不可用')}${probe?.error ? ` · ${t(probe.error)}` : ''}`
         : '未测试或结果已过期';
 
   return (
@@ -742,7 +747,7 @@ function WebApiServiceCard({
         </div>
         <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap">
           <span className="rounded-md bg-scholar-800 px-1.5 py-0.5 text-[11px] leading-tight text-scholar-300">
-            {service.categoryLabel.zh}
+            {english ? service.categoryLabel.en : service.categoryLabel.zh}
           </span>
           <span className="text-[11px] text-scholar-400">{statusLabel}</span>
           {status === 'ok' && probe?.durationMs !== undefined && (
@@ -798,7 +803,7 @@ function WebApiServiceCard({
           onClick={e => {
             if (onOpenWebPanel) {
               e.preventDefault();
-              onOpenWebPanel(service.docsUrl, `${service.name} 文档`);
+              onOpenWebPanel(service.docsUrl, english ? `${t(service.name)} documentation` : `${service.name} 文档`);
             }
           }}
           className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-accent hover:underline"
@@ -863,15 +868,15 @@ function WebApiServiceCard({
                   </div>
                   <p className="mt-1 text-[10px] leading-4 text-scholar-500">
                     {endpoint.name}
-                    {endpoint.description ? ` · ${endpoint.description}` : ''}
+                    {endpoint.description ? ` · ${t(endpoint.description)}` : ''}
                   </p>
                   {endpoint.params && endpoint.params.length > 0 && (
                     <>
                       <p className="mt-0.5 text-[10px] leading-4 text-scholar-500">
                         参数：
                         {endpoint.params
-                          .map(param => `${param.name}${param.required ? '（必填）' : ''}`)
-                          .join('、')}
+                          .map(param => `${param.name}${param.required ? (english ? ' (required)' : '（必填）') : ''}`)
+                          .join(english ? ', ' : '、')}
                       </p>
                       <div className="mt-1.5 grid grid-cols-2 gap-1.5">
                         {endpoint.params.map(param => (
@@ -892,7 +897,7 @@ function WebApiServiceCard({
                             onKeyDown={e => {
                               if (e.key === 'Enter') void tryEndpoint(endpoint.id);
                             }}
-                            placeholder={`${param.name}${param.required ? '*' : ''}: ${param.description.slice(0, 26)}`}
+                            placeholder={`${param.name}${param.required ? '*' : ''}: ${t(param.description).slice(0, 26)}`}
                             title={param.description}
                             className="rounded border border-scholar-700/80 bg-scholar-950 px-1.5 py-0.5 font-mono text-[10px] text-scholar-100 focus:border-accent focus:outline-none"
                           />
@@ -907,8 +912,8 @@ function WebApiServiceCard({
                     >
                       <TryResultView
                         result={result}
-                        serviceName={service.name}
-                        endpointName={endpoint.name}
+                        serviceName={t(service.name)}
+                        endpointName={t(endpoint.name)}
                         onAskAi={onAskAi}
                         onOpenWebPanel={onOpenWebPanel}
                       />

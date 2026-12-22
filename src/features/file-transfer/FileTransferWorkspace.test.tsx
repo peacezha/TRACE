@@ -202,7 +202,9 @@ describe('FileTransferWorkspace UX', () => {
       await act(async () => { await Promise.resolve(); });
       expect(screen.getByTestId('workspace-task-state')).toHaveTextContent('running');
 
-      await act(async () => { await vi.advanceTimersByTimeAsync(950); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(1499); });
+      expect(screen.getByTestId('workspace-task-state')).toHaveTextContent('running');
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
       expect(screen.getByTestId('workspace-task-state')).toHaveTextContent('completed');
     } finally {
       vi.useRealTimers();

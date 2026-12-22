@@ -50,7 +50,7 @@ export default function PickConfirmBar({
   return (
     <div className="px-4 py-2.5 border-t border-scholar-700/50 flex items-center gap-3 shrink-0 bg-scholar-900/60">
       <span className="text-[11px] text-scholar-400 shrink-0">{label}</span>
-      <span className="flex-1 text-xs text-scholar-100 truncate font-mono" title={selectedEntry?.path || currentPath}>
+      <span className="flex-1 text-xs text-scholar-100 truncate font-mono" data-user-content="true" title={selectedEntry?.path || currentPath}>
         {selectedEntry?.path || currentPath || '…'}
       </span>
       {kind === 'file' ? (

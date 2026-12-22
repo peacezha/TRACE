@@ -1,3 +1,4 @@
+import { useWorkflowLocale, useWorkflowText } from '../i18n';
 import React, { useState } from 'react';
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -226,6 +227,7 @@ function ChatImage({ src, alt, sessionId, workspace, onOpenWebPanel, onExpandIma
   onOpenWebPanel?: (request: WebPanelRequest) => void;
   onExpandImage?: (src: string, title?: string) => void;
 }) {
+  const t = useWorkflowText();
   const [attempt, setAttempt] = useState(0);
   const candidates = resolveChatImageCandidates(src, { sessionId, workspace });
 
@@ -253,7 +255,7 @@ function ChatImage({ src, alt, sessionId, workspace, onOpenWebPanel, onExpandIma
       alt={alt}
       loading="lazy"
       className={`max-w-full max-h-96 object-contain rounded-lg border border-scholar-700/60 bg-scholar-950/40 ${clickable ? 'cursor-pointer' : ''} ${openSidePanel ? 'hover:border-accent/50' : ''}`}
-      title={openSidePanel ? '点击在侧边打开' : expand ? '点击放大' : undefined}
+      title={openSidePanel ? t('点击在侧边打开') : expand ? t('点击放大') : undefined}
       onError={() => setAttempt(a => a + 1)}
       onClick={openSidePanel ?? expand}
     />
@@ -284,8 +286,9 @@ function extractCodeMeta(preNode: unknown): { lang: string; text: string; fullPa
 }
 
 function HtmlFenceLauncher({ html }: { html: string }) {
+  const t = useWorkflowText();
   const [rendered, setRendered] = useState(false);
-  if (rendered) return <HtmlArtifactCard title="交互页面" html={html} />;
+  if (rendered) return <HtmlArtifactCard html={html} />;
   return (
     <button
       type="button"
@@ -293,13 +296,14 @@ function HtmlFenceLauncher({ html }: { html: string }) {
       className="mt-1 mb-2 inline-flex items-center gap-1 px-2 py-1 rounded-md border border-accent/40 bg-accent/10 text-[11px] text-accent hover:bg-accent/20 transition-colors"
     >
       <Play className="w-3 h-3" />
-      渲染为交互页面
+      {t('渲染为交互页面')}
     </button>
   );
 }
 
 /** 代码块渲染：主题自适应配色 + 轻量语法高亮 + 语言标签与一键复制栏，```html 完整页面围栏追加交互渲染入口 */
 function ChatPre({ node, children }: { node?: unknown; children?: React.ReactNode }) {
+  const t = useWorkflowText();
   const { lang, text, fullPageHtml } = extractCodeMeta(node);
   const [copied, setCopied] = useState(false);
 
@@ -324,11 +328,11 @@ function ChatPre({ node, children }: { node?: unknown; children?: React.ReactNod
               onClick={handleCopy}
               className="trace-code-copy"
               data-copied={copied ? 'true' : undefined}
-              title="复制代码"
-              aria-label="复制代码"
+              title={t('复制代码')}
+              aria-label={t('复制代码')}
             >
               {copied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-              <span>{copied ? '已复制' : '复制'}</span>
+              <span>{t(copied ? '已复制' : '复制')}</span>
             </button>
           )}
         </div>
@@ -400,6 +404,7 @@ function stripCalloutMarkerFromChildren(children: React.ReactNode): React.ReactN
 }
 
 function ChatBlockquote({ node, children }: { node?: unknown; children?: React.ReactNode }) {
+  const t = useWorkflowText();
   const callout = detectCalloutFromNode(node);
   if (!callout) {
     return <blockquote>{children}</blockquote>;
@@ -411,7 +416,7 @@ function ChatBlockquote({ node, children }: { node?: unknown; children?: React.R
     <blockquote className={`trace-callout trace-callout-${callout.kind}`} data-callout={callout.kind}>
       <div className="trace-callout-title">
         <Icon className="w-3.5 h-3.5 shrink-0" />
-        <span>{meta.label}</span>
+        <span>{t(meta.label)}</span>
       </div>
       <div className="trace-callout-body">{body}</div>
     </blockquote>
@@ -441,6 +446,8 @@ const MarkdownTable = ({ children }: { children?: React.ReactNode }) => (
 
 const MarkdownMessage = React.memo(function MarkdownMessage({ content, onOpenWebPanel, onOpenFileLink, sessionId, workspace }: MarkdownMessageProps) {
   const [lightbox, setLightbox] = useState<{ src: string; title?: string } | null>(null);
+  const t = useWorkflowText();
+  const english = useWorkflowLocale() === 'en-US';
   const normalizedContent = React.useMemo(
     () => protectWindowsImagePaths(normalizeAgentMarkup(content)),
     [content],
@@ -461,7 +468,9 @@ const MarkdownMessage = React.memo(function MarkdownMessage({ content, onOpenWeb
             data-link-kind={isRemoteFile ? 'cluster-file' : 'local-file'}
             data-file-path={filePath}
             className="trace-link trace-link-code"
-            title={isRemoteFile ? `点击在软件内预览集群文件：${filePath}` : `点击在软件内预览本地文件：${filePath}`}
+            title={english
+              ? `Preview ${isRemoteFile ? 'cluster' : 'local'} file in the app: ${filePath}`
+              : isRemoteFile ? `点击在软件内预览集群文件：${filePath}` : `点击在软件内预览本地文件：${filePath}`}
             onClick={(event) => {
               if (onOpenFileLink) {
                 event.preventDefault();
@@ -499,8 +508,8 @@ const MarkdownMessage = React.memo(function MarkdownMessage({ content, onOpenWeb
             <button
               type="button"
               className="inline-flex items-center align-middle ml-0.5 p-0.5 rounded text-accent/70 hover:text-accent hover:bg-accent/10"
-              title="在侧边打开"
-              aria-label="在侧边打开"
+              title={t('在侧边打开')}
+              aria-label={t('在侧边打开')}
               onClick={(event) => {
                 event.preventDefault();
                 onOpenWebPanel({ url: href, title: typeof children === 'string' ? children : undefined });
@@ -523,7 +532,7 @@ const MarkdownMessage = React.memo(function MarkdownMessage({ content, onOpenWeb
         onExpandImage={(resolved, title) => setLightbox({ src: resolved, title })}
       />
     ),
-  }), [onOpenWebPanel, onOpenFileLink, sessionId, workspace]);
+  }), [onOpenWebPanel, onOpenFileLink, sessionId, workspace, english, t]);
 
   return (
     <div className="trace-markdown text-sm leading-6 break-words">

@@ -189,7 +189,7 @@ export default function SearchPanel({
             <>
               {truncated && (
                 <div className="search-panel-truncated" data-testid="search-truncated">
-                  结果超过 {MAX_VISIBLE_RESULTS} 条，仅显示前 {MAX_VISIBLE_RESULTS} 条
+                  {`结果超过 ${MAX_VISIBLE_RESULTS} 条，仅显示前 ${MAX_VISIBLE_RESULTS} 条`}
                 </div>
               )}
               <div className="search-results-table">
@@ -205,8 +205,8 @@ export default function SearchPanel({
                     ) : (
                       <FileIcon size={14} className="text-blue-400" />
                     )}
-                    <span className="search-result-name">{entry.name}</span>
-                    <span className="search-result-path">{entry.path}</span>
+                    <span data-user-content="true" className="search-result-name">{entry.name}</span>
+                    <span data-user-content="true" className="search-result-path">{entry.path}</span>
                     <ArrowRight size={12} className="search-result-arrow" />
                   </button>
                 ))}

@@ -17,7 +17,7 @@ const UNSUPPORTED_TOOL_CHOICE_ERR_RE = /thinking mode does not support.*tool_cho
 export function needsReasoningContentPassback(
   profile: Pick<AIProfile, 'provider' | 'model' | 'baseUrl'>,
 ): boolean {
-  if (profile.provider === 'deepseek' || profile.provider === 'moonshot') return true;
+  if (profile.provider === 'deepseek' || profile.provider === 'moonshot' || profile.provider === 'step-plan') return true;
   if (profile.provider === 'gemini' || profile.provider === 'kimi-oauth') return false;
   if (profile.baseUrl && THINKING_HOST_RE.test(profile.baseUrl)) return true;
   if (profile.model && THINKING_MODEL_RE.test(profile.model)) return true;

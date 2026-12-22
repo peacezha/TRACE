@@ -1,4 +1,7 @@
 import PlanDocumentCard from './PlanDocumentCard';
+import LocalModelsPanel from './LocalModelsPanel';
+import { installAndUseLocalModel, localModelInstall } from '../services/localModelInstall';
+import StepPlanSettings, { type StepPlanControl } from './StepPlanSettings';
 import { PLAN_DOCUMENT_PREFIX, readPlanDocument } from '../../shared/chatPlan';
 import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
 import { isPublicWeb, readPublicPreference, savePublicPreference } from '../services/publicWeb';
@@ -35,8 +38,11 @@ import type { WebPanelRequest } from './WebPanelDrawer';
 import { motion, AnimatePresence } from 'motion/react';
 import { Socket } from 'socket.io-client';
 import { useObservationLogger } from '../hooks/useObservationLogger';
-import { PROVIDER_LABELS, PROVIDER_MODELS, type AIProfile, type AIProvider, loadAIProfile, normalizeAIProfile, saveAIProfile } from '../services/aiProfile';
-import { PROVIDER_BASE_URLS } from '../../shared/aiProviderConfig';
+import {
+  PROVIDER_LABELS, PROVIDER_MODELS, type AIProfile, type AIProvider, defaultAIProfile, hasTeamDeepSeek,
+  isAIProfileConfigured, loadAIProfile, normalizeAIProfile, personalProfileFor, removeStepPlanProfile, saveAIProfile,
+} from '../services/aiProfile';
+import { PROVIDER_BASE_URLS, STEP_PLAN_MARKER, TEAM_DEEPSEEK_MARKER } from '../../shared/aiProviderConfig';
 import { shouldSubmitOnKey } from '../services/chatInputKeys';
 import {
   buildOutgoingMessages,
@@ -205,8 +211,19 @@ function ResponseActions({ content, onFork, busy }: { content: string; onFork: (
 
 const PROVIDERS: Record<string, string[]> = {
   ...PROVIDER_MODELS,
+  'team-deepseek': PROVIDER_MODELS.deepseek,
   kimi: PROVIDER_MODELS.moonshot,
 };
+
+type ProviderChoice = AIProvider | 'team-deepseek';
+
+function providerChoice(profile: AIProfile): ProviderChoice {
+  return profile.apiKey === TEAM_DEEPSEEK_MARKER && isAIProfileConfigured(profile) ? 'team-deepseek' : profile.provider;
+}
+
+function editableKey(profile: AIProfile): string {
+  return profile.apiKey === TEAM_DEEPSEEK_MARKER ? '' : profile.apiKey;
+}
 
 //  Text similarity for dedup detection 
 function textSimilarity(a: string, b: string): number {
@@ -329,7 +346,7 @@ function buildFollowUpSuggestions(content: string, isEnglish: boolean, contextTe
 // memo 后历史气泡跳过渲染体内的 thought 正则、extractOutputFiles 与逐行 split 等重计算
 const MessageBubble = React.memo(function MessageBubble({ msg, index, sessionId: currentSessionId, workspace, workflowRunDir, remoteBasePaths, onOpenWebPanel, onOpenFileLink, expandDetails = false }: { msg: Message; index: number; sessionId?: string | null; workspace?: string; workflowRunDir?: string | null; remoteBasePaths?: string[]; onOpenWebPanel?: (request: WebPanelRequest) => void; onOpenFileLink?: (request: ChatFileLinkRequest, extraBases?: string[]) => void; expandDetails?: boolean }) {
   const sessionId = msg.resourceSessionId || currentSessionId;
-  const { isEnglish } = useI18n();
+  const { isEnglish, t } = useI18n();
   const [thoughtExpanded, setThoughtExpanded] = useState(false);
   const handleBubbleFileLink = useCallback(
     (request: ChatFileLinkRequest) => onOpenFileLink?.(request, remoteBasePaths),
@@ -363,16 +380,17 @@ const MessageBubble = React.memo(function MessageBubble({ msg, index, sessionId:
       return null; // Don't render noisy progress messages
     }
     if (/^\[❌ Error\]/.test(text.trim())) {
+      const error = text.replace(/^\[❌ Error\]\s*/, '');
       return (
         <div role="alert" data-user-content="true" className="mx-1 mb-3 max-w-[95%] rounded-lg border border-red-500/30 bg-red-500/5 px-3 py-2 text-sm leading-6 text-red-400 whitespace-pre-wrap break-words">
-          {text.replace(/^\[❌ Error\]\s*/, '')}
+          {isEnglish ? t(error) : error}
         </div>
       );
     }
     return (
       <div className="flex items-start mb-1.5">
         <div data-user-content="true" className="text-scholar-400 text-xs px-2 py-0.5 max-w-[95%]">
-          {text}
+          {isEnglish && /^(?:⚠️ |\[Agent 已停止\])/.test(text) ? t(text) : text}
           {/* system 通知里的图片路径同样内联出图（其余类型保持路径 + 下载） */}
           <DetectedFilesStrip files={outputFiles} role="system" sessionId={sessionId} workspace={workspace} />
         </div>
@@ -467,14 +485,16 @@ function AIProfileFields({
   datalistId, aiProvider, aiApiKey, aiModel, aiBaseUrl,
   onProviderChange, onApiKeyChange, onModelChange, onBaseUrlChange,
   kimiOAuth, onStartKimiOAuth, onLogoutKimiOAuth,
-  apiKeyRequired = false,
+  apiKeyRequired = false, desktopPanel, disabled,
 }: {
+  desktopPanel?: React.ReactNode;
+  disabled?: boolean;
   datalistId: string;
-  aiProvider: AIProvider;
+  aiProvider: ProviderChoice;
   aiApiKey: string;
   aiModel: string;
   aiBaseUrl: string;
-  onProviderChange: (p: AIProvider) => void;
+  onProviderChange: (p: ProviderChoice) => void;
   onApiKeyChange: (v: string) => void;
   onModelChange: (v: string) => void;
   onBaseUrlChange: (v: string) => void;
@@ -483,6 +503,7 @@ function AIProfileFields({
   onLogoutKimiOAuth?: () => void;
   apiKeyRequired?: boolean;
 }) {
+  const { isEnglish } = useI18n();
   const fieldClass = "w-full bg-scholar-950 border border-scholar-600 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-accent/50 focus:border-accent";
   return (
     <>
@@ -490,11 +511,19 @@ function AIProfileFields({
         <label htmlFor={datalistId + '-provider'} className="block text-xs text-scholar-300 mb-1">AI 服务商</label>
         <select
           id={datalistId + '-provider'}
+          disabled={disabled}
           value={aiProvider}
-          onChange={e => onProviderChange(e.target.value as AIProvider)}
+          onChange={e => onProviderChange(e.target.value as ProviderChoice)}
           className={fieldClass}
         >
-          <option value="deepseek">DeepSeek</option>
+          {hasTeamDeepSeek() ? <>
+            <option value="team-deepseek">{isEnglish ? 'DeepSeek · Team default' : 'DeepSeek · 团队默认'}</option>
+            <option value="deepseek">{isEnglish ? 'DeepSeek · Personal API key' : 'DeepSeek · 个人 API Key'}</option>
+          </> : <option value="deepseek">DeepSeek</option>}
+          {!!window.traceDesktop && !isPublicWeb() && !IS_COMPETITION_EDITION && <>
+            <option value="step-plan">{PROVIDER_LABELS['step-plan']}</option>
+            {window.traceDesktop.localModels && <option value="ollama">{PROVIDER_LABELS.ollama}</option>}
+          </>}
           <option value="openai">ChatGPT (OpenAI)</option>
           <option value="gemini">Gemini (Google)</option>
           <option value="grok">Grok (xAI)</option>
@@ -503,6 +532,22 @@ function AIProfileFields({
           <option value="custom-openai">Custom OpenAI-compatible</option>
         </select>
       </div>
+      {aiProvider === 'team-deepseek' ? (
+        <div className="space-y-3" data-i18n-skip="true">
+          <p className="text-xs leading-relaxed text-scholar-300">
+            {isEnglish
+              ? 'No API key is needed. Requests use the team account at DeepSeek’s official endpoint. Choose Personal API key to use your own account or endpoint.'
+              : '团队默认使用 DeepSeek 官方接口，无需填写 API Key。如需使用自己的账号或自定义地址，请选择“DeepSeek · 个人 API Key”。'}
+          </p>
+          <div>
+            <label htmlFor={datalistId + '-model'} className="block text-xs text-scholar-300 mb-1">{isEnglish ? 'Model' : '模型'}</label>
+            <select id={datalistId + '-model'} disabled={disabled} className={fieldClass}
+              value={aiModel} onChange={e => onModelChange(e.target.value)}>
+              {PROVIDER_MODELS.deepseek.map(model => <option key={model} value={model}>{model}</option>)}
+            </select>
+          </div>
+        </div>
+      ) : aiProvider === 'step-plan' || aiProvider === 'ollama' ? desktopPanel : <>
       {aiProvider === 'kimi-oauth' ? (
         <div className="rounded-lg border border-accent/25 bg-accent/5 p-3 space-y-2">
           {kimiOAuth?.status === 'authorized' ? (
@@ -534,7 +579,7 @@ function AIProfileFields({
         <label htmlFor={datalistId + '-key'} className="block text-xs text-scholar-300 mb-1">API Key</label>
         <input
           id={datalistId + '-key'} type="password" autoComplete="off" required={apiKeyRequired} value={aiApiKey}
-          onChange={e => onApiKeyChange(e.target.value)}
+          onChange={e => onApiKeyChange(e.target.value.trim() === TEAM_DEEPSEEK_MARKER ? '' : e.target.value)}
           className={fieldClass}
         />
       </div>
@@ -557,7 +602,7 @@ function AIProfileFields({
       {aiProvider !== 'gemini' && aiProvider !== 'kimi-oauth' && (
         <div>
           <label htmlFor={datalistId + '-url'} className="block text-xs text-scholar-300 mb-1">
-            API 地址{aiProvider !== 'custom-openai' && '（选填）'}
+            {aiProvider !== 'custom-openai' ? 'API 地址（选填）' : 'API 地址'}
           </label>
           <input
             id={datalistId + '-url'}
@@ -568,6 +613,7 @@ function AIProfileFields({
           />
         </div>
       )}
+      </>}
     </>
   );
 }
@@ -617,6 +663,7 @@ function AgentSettingsFields({
   onDshReasoningEffortChange: (value: DshReasoningEffort) => void;
   onDshTodoReminderChange: (value: boolean) => void;
 }) {
+  const { t } = useI18n();
   const fieldClass = 'w-full bg-scholar-950 border border-scholar-600 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-accent/50 focus:border-accent';
   return (
     <div className="space-y-3 border-t border-scholar-700 pt-3">
@@ -624,7 +671,7 @@ function AgentSettingsFields({
       <div>
         <label className="block text-xs text-scholar-300 mb-1">智能体引擎</label>
         {IS_COMPETITION_EDITION || isPublicWeb() ? (
-          <div className={`${fieldClass} text-scholar-300`}>原生智能体{isPublicWeb() ? '（集群执行）' : '（竞赛版固定）'}</div>
+          <div className={`${fieldClass} text-scholar-300`}>{isPublicWeb() ? '原生智能体（集群执行）' : '原生智能体（竞赛版固定）'}</div>
         ) : (
           <select value={engine} onChange={e => onEngineChange(e.target.value as AgentEnginePreference)} className={fieldClass}>
             <option value="auto">智能选择（推荐）</option>
@@ -723,11 +770,11 @@ function AgentSettingsFields({
         </select>
       </div>
       <div>
-        <label className="block text-xs text-scholar-300 mb-1">单次最多命令数（{MIN_AGENT_COMMANDS}–{MAX_AGENT_COMMANDS}）</label>
+        <label className="block text-xs text-scholar-300 mb-1">{t(`单次最多命令数（${MIN_AGENT_COMMANDS}–${MAX_AGENT_COMMANDS}）`)}</label>
         <input type="number" min={MIN_AGENT_COMMANDS} max={MAX_AGENT_COMMANDS} value={maxCommands} onChange={e => onMaxCommandsChange(Number(e.target.value))} className={fieldClass} />
       </div>
       <div>
-        <label className="block text-xs text-scholar-300 mb-1">单次最多 Agent 步骤（{MIN_AGENT_STEPS}–{MAX_AGENT_STEPS}）</label>
+        <label className="block text-xs text-scholar-300 mb-1">{t(`单次最多 Agent 步骤（${MIN_AGENT_STEPS}–${MAX_AGENT_STEPS}）`)}</label>
         <input type="number" min={MIN_AGENT_STEPS} max={MAX_AGENT_STEPS} value={maxSteps} onChange={e => onMaxStepsChange(Number(e.target.value))} className={fieldClass} />
         <p className="mt-1 text-[10px] text-scholar-500">达到上限时会暂停当前任务，不会删除对话；已保存流程会自动使用 200 步执行档，通常可一轮跑完整个流程。</p>
       </div>
@@ -746,17 +793,26 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
   // 惰性初始化：localStorage 同步读取 + JSON.parse 仅在挂载时执行一次；
   // 此前每次渲染（含流式每个 token）都重复解析，且 isOpen=false 提前返回在 hooks 之后，所有标签页实例都承担这份开销
   const [initialProfile] = useState(() => loadAIProfile(sessionId));
-  const [aiProvider, setAiProvider] = useState(initialProfile.provider);
-  const [aiApiKey, setAiApiKey] = useState(initialProfile.apiKey);
+  const [aiProvider, setAiProvider] = useState(() => providerChoice(initialProfile));
+  const [aiApiKey, setAiApiKey] = useState(() => editableKey(initialProfile));
   const [aiModel, setAiModel] = useState(initialProfile.model);
   const [aiBaseUrl, setAiBaseUrl] = useState(initialProfile.baseUrl || '');
   const [savedAiProfile, setSavedAiProfile] = useState(initialProfile);
-  const providerDrafts = useRef(new Map<AIProvider, { model: string; apiKey: string; baseUrl: string }>());
+  const modelInstall = React.useSyncExternalStore(localModelInstall.subscribe, localModelInstall.get);
+  const providerDrafts = useRef(new Map<ProviderChoice, { model: string; apiKey: string; baseUrl: string }>());
   const [aiSettingsError, setAiSettingsError] = useState('');
   const [savingAiSettings, setSavingAiSettings] = useState(false);
-  const changeAiProvider = (provider: AIProvider) => {
+  const stepPlanRef = useRef<StepPlanControl>(null);
+  const resetProfileFields = useCallback((profile: AIProfile) => {
+    if (hasTeamDeepSeek()) providerDrafts.current.clear();
+    setAiProvider(providerChoice(profile));
+    setAiModel(profile.model);
+    setAiApiKey(editableKey(profile));
+    setAiBaseUrl(profile.baseUrl || '');
+  }, []);
+  const changeAiProvider = (provider: ProviderChoice) => {
     providerDrafts.current.set(aiProvider, { model: aiModel, apiKey: aiApiKey, baseUrl: aiBaseUrl });
-    const draft = providerDrafts.current.get(provider);
+    const draft = providerDrafts.current.get(provider) ?? (provider === 'team-deepseek' ? undefined : personalProfileFor(provider));
     setAiProvider(provider);
     setAiModel(draft?.model ?? (PROVIDERS[provider][0] || ''));
     setAiApiKey(draft?.apiKey ?? '');
@@ -856,7 +912,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
   const [dshReasoningEffort, setDshReasoningEffort] = useState<DshReasoningEffort>(initialAgentSettings.dshReasoningEffort);
   const [dshTodoReminder, setDshTodoReminder] = useState<boolean>(initialAgentSettings.dshTodoReminder);
   const [dshRuntimeVersion, setDshRuntimeVersion] = useState<string | null>(null);
-  const [isAiSetup, setIsAiSetup] = useState(!!initialProfile.apiKey);
+  const [isAiSetup, setIsAiSetup] = useState(isAIProfileConfigured(initialProfile));
   const [showSettings, setShowSettings] = useState(false);
 
   useEffect(() => {
@@ -904,15 +960,11 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
   }, []);
 
   const closeSettingsDrawer = useCallback(() => {
-    const persistedProfile = loadAIProfile(sessionId);
-    setAiProvider(persistedProfile.provider);
-    setAiModel(persistedProfile.model);
-    setAiApiKey(persistedProfile.apiKey);
-    setAiBaseUrl(persistedProfile.baseUrl || '');
+    resetProfileFields(loadAIProfile(sessionId));
     syncAgentSettingsFromStore();
     setAiSettingsError('');
     setShowSettings(false);
-  }, [sessionId, syncAgentSettingsFromStore]);
+  }, [sessionId, resetProfileFields, syncAgentSettingsFromStore]);
 
   useEffect(() => {
     const onSettingsChange = (event: Event) => {
@@ -922,12 +974,14 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
     const onProfileChange = () => {
       const p = loadAIProfile(sessionId);
       setSavedAiProfile(p);
-      setIsAiSetup(!!p.apiKey);
-      if (!showSettings) {
-        setAiProvider(p.provider);
-        setAiModel(p.model);
-        setAiApiKey(p.apiKey);
-        setAiBaseUrl(p.baseUrl || '');
+      setIsAiSetup(isAIProfileConfigured(p));
+      const activated = aiProvider === 'ollama' && p.provider === 'ollama' && localModelInstall.get()?.phase === 'installing';
+      if (!showSettings || activated) {
+        resetProfileFields(p);
+        if (activated) {
+          setShowSettings(false);
+          setAiSettingsError('');
+        }
       }
     };
     window.addEventListener('trace_lab-agent-settings-change', onSettingsChange);
@@ -936,7 +990,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
       window.removeEventListener('trace_lab-agent-settings-change', onSettingsChange);
       window.removeEventListener('trace_lab-ai-profile-change', onProfileChange);
     };
-  }, [sessionId, showSettings, syncAgentSettingsFromStore]);
+  }, [sessionId, showSettings, resetProfileFields, syncAgentSettingsFromStore, aiProvider]);
 
   const [inputValue, setInputValue] = useState('');
 
@@ -1087,11 +1141,11 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
         }
       }
     } catch (error: any) {
-      setAttachmentError(`${t('附件添加失败')}：${error?.message || String(error)}`);
+      setAttachmentError(`${t('附件添加失败')}${isEnglish ? ': ' : '：'}${t(error?.message || String(error))}`);
     } finally {
       setAttachmentBusy(false);
     }
-  }, [t, isClusterChat, sessionId, agentWorkspace]);
+  }, [t, isEnglish, isClusterChat, sessionId, agentWorkspace]);
 
   const removeAttachment = useCallback((id: string) => {
     setAttachments(prev => prev.filter(item => item.id !== id));
@@ -1112,11 +1166,21 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
 
   const persistAiProfile = useCallback(async () => {
     setAiSettingsError('');
+    const team = aiProvider === 'team-deepseek';
+    const managed = team || aiProvider === 'step-plan' || aiProvider === 'ollama';
+    if (team && (!hasTeamDeepSeek() || aiBaseUrl.trim() || !PROVIDER_MODELS.deepseek.includes(aiModel))) {
+      setAiSettingsError(isEnglish ? 'Select an available team DeepSeek model.' : '请选择可用的团队 DeepSeek 模型。');
+      return;
+    }
+    if (managed && (!window.traceDesktop || isPublicWeb() || IS_COMPETITION_EDITION)) {
+      setAiSettingsError('请在 TRACE 桌面端配置此服务。');
+      return;
+    }
     if (aiProvider === 'kimi-oauth' && (kimiOAuth?.status === 'starting' || kimiOAuth?.status === 'pending')) {
       setAiSettingsError('正在等待 Kimi 账号授权完成，请先在浏览器中完成登录后再保存。');
       return;
     }
-    if (aiProvider !== 'kimi-oauth' && !aiApiKey.trim()) {
+    if (!managed && aiProvider !== 'kimi-oauth' && !aiApiKey.trim()) {
       setAiSettingsError('请填写当前服务商的 API Key。');
       return;
     }
@@ -1124,7 +1188,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
       setAiSettingsError('请填写兼容接口所使用的模型名称。');
       return;
     }
-    const usesBaseUrl = aiProvider !== 'gemini' && aiProvider !== 'kimi-oauth';
+    const usesBaseUrl = !managed && aiProvider !== 'gemini' && aiProvider !== 'kimi-oauth';
     if (usesBaseUrl && (aiBaseUrl.trim() || aiProvider === 'custom-openai')) {
       try {
         const url = new URL(aiBaseUrl.trim());
@@ -1140,7 +1204,18 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
     setSavingAiSettings(true);
     let saved: AIProfile;
     try {
-      const profile = normalizeAIProfile({ provider: aiProvider, model: aiModel, apiKey: aiApiKey, baseUrl: aiBaseUrl });
+      const profile = team ? defaultAIProfile(aiModel) : normalizeAIProfile({
+        provider: aiProvider, model: aiModel,
+        apiKey: aiProvider === 'step-plan' ? STEP_PLAN_MARKER : aiApiKey, baseUrl: aiBaseUrl,
+      });
+      if (aiProvider === 'step-plan') {
+        if (!stepPlanRef.current || !profile.model) throw new Error('请选择 Step Plan 模型。');
+        await stepPlanRef.current.save();
+      }
+      if (aiProvider === 'ollama') {
+        if (!profile.model || !window.traceDesktop?.localModels) throw new Error('请先在本地模型面板安装并选择模型。');
+        await window.traceDesktop.localModels.check(profile.model);
+      }
       await pushAiProfileToServer(profile);
       saved = saveAIProfile(profile, sessionId);
     } catch (error) {
@@ -1150,10 +1225,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
       setSavingAiSettings(false);
     }
     setSavedAiProfile(saved);
-    setAiProvider(saved.provider);
-    setAiModel(saved.model);
-    setAiApiKey(saved.apiKey);
-    setAiBaseUrl(saved.baseUrl || '');
+    resetProfileFields(saved);
     setIsAiSetup(true);
     const agentSettings = saveAgentSettings({
       engine: IS_COMPETITION_EDITION || isPublicWeb() ? 'native' : agentEngine,
@@ -1169,12 +1241,14 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
     });
     syncAgentSettingsFromStore(agentSettings);
     setShowSettings(false);
-  }, [aiProvider, aiModel, aiApiKey, aiBaseUrl, kimiOAuth?.status, agentEngine, agentPlanningPolicy, agentConfirmationPolicy, agentPathPolicy, agentMaxCommands, agentMaxSteps, agentPlanReview, agentAnswerPolish, dshReasoningEffort, dshTodoReminder, pushAiProfileToServer, sessionId, syncAgentSettingsFromStore]);
+  }, [aiProvider, aiModel, aiApiKey, aiBaseUrl, kimiOAuth?.status, agentEngine, agentPlanningPolicy, agentConfirmationPolicy, agentPathPolicy, agentMaxCommands, agentMaxSteps, agentPlanReview, agentAnswerPolish, dshReasoningEffort, dshTodoReminder, pushAiProfileToServer, sessionId, resetProfileFields, syncAgentSettingsFromStore, isEnglish]);
 
   // 启动时同步一次已有配置，保证服务端（QQ 机器人）开箱即用
   useEffect(() => {
     const p = loadAIProfile(sessionId);
-    if (p.apiKey && !isPublicWeb()) void pushAiProfileToServer(p, true).catch(() => {});
+    if (isAIProfileConfigured(p) && !isPublicWeb()) {
+      void pushAiProfileToServer(p, true).catch(() => {});
+    }
   }, [pushAiProfileToServer, sessionId]);
 
   // Streaming state
@@ -1455,6 +1529,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
     signal: AbortSignal,
     dshImages?: InlineImageAttachment[],
   ) => {
+    const profile = loadAIProfile(sessionId);
     const ensuredConversationId = activeConversationId
       || (onEnsureConversation ? await onEnsureConversation(requestMessages).catch(() => null) : null)
       || undefined;
@@ -1466,7 +1541,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
       try { return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined; } catch { return undefined; }
     })();
     const reqPayload = {
-      profile: loadAIProfile(sessionId),
+      profile,
       messages: prepareMessagesForAiTransport(requestMessages).map(m => ({ role: m.role, content: m.content })),
       mode: 'agent' as const,
       showInTerminal: !!aiClusterControl,
@@ -2154,9 +2229,11 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
 
   const chatInputRef = useRef<HTMLTextAreaElement>(null);
   React.useImperativeHandle(workspaceActionsRef, () => ({
-    openSettings: () => setShowSettings(true),
+    openSettings: () => {
+      setShowSettings(true);
+    },
     useSkill: reference => {
-      const line = `参考技能「${reference}」`;
+      const line = isEnglish ? `Use skill “${reference}”` : `参考技能「${reference}」`;
       setInputValue(previous => previous.split('\n').includes(line) ? previous : `${line}\n${previous}`);
       requestAnimationFrame(() => {
         const input = chatInputRef.current;
@@ -2164,7 +2241,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
         if (input) input.setSelectionRange(input.value.length, input.value.length);
       });
     },
-  }), []);
+  }), [isEnglish]);
 
   /**
    * dsh 的 ask_user_question 不是新一轮对话：必须保持当前 SSE，只把答案
@@ -2666,6 +2743,31 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
     ? buildFollowUpSuggestions(lastConversationalMessage.content, isEnglish, suggestionContextText)
     : [];
 
+  const desktopProviders = !!window.traceDesktop && !isPublicWeb() && !IS_COMPETITION_EDITION;
+  const modelLabel = savedAiProfile.provider === 'ollama' ? (isEnglish ? 'Local' : '本机')
+    : savedAiProfile.provider === 'step-plan' ? 'Step Plan'
+    : savedAiProfile.provider === 'deepseek' && hasTeamDeepSeek()
+      ? providerChoice(savedAiProfile) === 'team-deepseek' ? (isEnglish ? 'Team default' : '团队默认') : (isEnglish ? 'Personal' : '个人')
+      : null;
+  const modelBusy = !!(isAiLoading || isStreaming || savingAiSettings || pendingAsk || pendingPlanReview);
+  const desktopPanel = !desktopProviders ? null : aiProvider === 'ollama' ? (
+    <LocalModelsPanel english={isEnglish} installState={modelInstall} disabled={modelBusy || modelInstall?.phase === 'installing'}
+      activeModel={savedAiProfile.provider === 'ollama' ? savedAiProfile.model : ''}
+      onUse={model => { setAiSettingsError(''); return installAndUseLocalModel(model, isEnglish); }} />
+  ) : aiProvider === 'step-plan' ? (
+    <StepPlanSettings ref={stepPlanRef} english={isEnglish} model={aiModel}
+      onModelChange={setAiModel} disabled={modelBusy}
+      onRemoved={() => {
+        providerDrafts.current.delete('step-plan');
+        setAiApiKey('');
+        removeStepPlanProfile(sessionId);
+      }} />
+  ) : null;
+  const openProvider = (provider: 'step-plan' | 'ollama') => {
+    if (provider !== aiProvider) changeAiProvider(provider);
+    setShowSettings(true);
+  };
+
   //  Render 
   if (!isOpen) return null;
 
@@ -2700,7 +2802,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
               activeTab === 'skills' ? 'bg-scholar-900 text-scholar-50 shadow-sm' : 'text-scholar-400 hover:text-scholar-200'
             }`}
           >
-            <Brain className="w-3.5 h-3.5 shrink-0" /> 技能库 ({skills.length})
+            <Brain className="w-3.5 h-3.5 shrink-0" /> {t(`技能库 (${skills.length})`)}
           </button>
           {!workspaceLayout && (
             <button
@@ -2730,7 +2832,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
           )}
           {workspaceLayout && activeTab === 'chat' && (
             <button onClick={() => { setActiveTab('skills'); loadSkills(); }} className="btn-ghost !px-2 !py-1.5 text-xs" aria-label="技能库" title="技能库">
-              <Brain className="w-4 h-4" /> <span className="max-md:hidden">技能库 ({skills.length})</span>
+              <Brain className="w-4 h-4" /> <span className="max-md:hidden">{t(`技能库 (${skills.length})`)}</span>
             </button>
           )}
           {isAiSetup && activeTab === 'chat' && (
@@ -2803,6 +2905,8 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
               <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
                 <AIProfileFields
                   datalistId="ai-model-options-settings"
+                  desktopPanel={desktopPanel}
+                  disabled={savingAiSettings}
                   aiProvider={aiProvider}
                   aiApiKey={aiApiKey}
                   aiModel={aiModel}
@@ -2864,8 +2968,8 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
                 {aiSettingsError && <p role="alert" className="mb-2 text-sm text-[var(--color-danger)]">{aiSettingsError}</p>}
                 <button
                   type="button"
-                  disabled={savingAiSettings}
-                  onClick={persistAiProfile}
+                  disabled={savingAiSettings || (!!desktopPanel && (modelBusy || (aiProvider === 'ollama' && (!aiModel || modelInstall?.phase === 'installing'))))}
+                  onClick={() => void persistAiProfile()}
                   className="btn-primary w-full justify-center"
                 >
                   {savingAiSettings ? '正在保存…' : '保存设置'}
@@ -2913,6 +3017,8 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
           >
             <AIProfileFields
               datalistId="ai-model-options-setup"
+              desktopPanel={desktopPanel}
+              disabled={savingAiSettings}
               aiProvider={aiProvider}
               aiApiKey={aiApiKey}
               aiModel={aiModel}
@@ -3317,8 +3423,27 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
 
           {/* Input */}
           <div data-chat-composer className="px-3 pt-2 pb-4 shrink-0 bg-gradient-to-t from-scholar-900 via-scholar-900 to-scholar-900/80">
-            {workspaceLayout && !isAiSetup && <div className="lab-chat-setup-note">
-              <span>{isEnglish ? 'Connect an AI service to send messages.' : '连接 AI 服务后即可发送消息。'}</span>
+            {desktopProviders && workspaceLayout && modelInstall && !showSettings && (
+              <div className="lab-chat-setup-note" role="status" data-i18n-skip="true">
+                <span className="min-w-0 break-words text-scholar-100">
+                  <strong>{modelInstall.model}</strong> · {t(modelInstall.message)}
+                </span>
+                {modelInstall.phase !== 'active' && (
+                  <button type="button" onClick={() => openProvider('ollama')}>
+                    {modelInstall.phase === 'installing' ? (isEnglish ? 'View progress' : '查看进度') : (isEnglish ? 'Manage models' : '管理模型')}
+                  </button>
+                )}
+                {modelInstall.phase !== 'installing' && <button type="button" aria-label={isEnglish ? 'Dismiss' : '关闭提示'}
+                  onClick={localModelInstall.dismiss}><X size={14}/></button>}
+              </div>
+            )}
+            {workspaceLayout && !isAiSetup && modelInstall?.phase !== 'installing' && <div className="lab-chat-setup-note">
+              {desktopProviders ? <div className="flex flex-wrap items-center gap-3">
+                {window.traceDesktop?.localModels && <button type="button" onClick={() => openProvider('ollama')}>
+                  <Cpu size={14}/>{isEnglish ? 'Install local model' : '安装本地模型'}
+                </button>}
+                <button type="button" onClick={() => openProvider('step-plan')}>Step Plan</button>
+              </div> : <span>{isEnglish ? 'Connect an AI service to send messages.' : '连接 AI 服务后即可发送消息。'}</span>}
               <button type="button" onClick={() => setShowSettings(true)}>{isEnglish ? 'Set up AI' : '配置 AI'} <ArrowUpRight size={13} /></button>
             </div>}
             {/* 关键词匹配到的流程 */}
@@ -3336,14 +3461,14 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
                       addMessage({
                         role: 'assistant',
                         content: isEnglish
-                          ? `Matched workflow "${w.name}"${w.description ? `: ${w.description}` : ''}. Confirm parameters and inputs in the card below, then click "Confirm and run".\n${directive}`
+                          ? `Matched workflow "${t(w.name)}"${w.description ? `: ${t(w.description)}` : ''}. Confirm parameters and inputs in the card below, then click "Confirm and run".\n${directive}`
                           : `匹配到流程「${w.name}」${w.description ? `：${w.description}` : ''}。请在下方卡片中确认参数与输入，点"确认运行"即可开始。\n${directive}`,
                       });
                     }}
                     className="inline-flex items-center gap-1 text-[11px] px-2 py-1 rounded-full bg-accent/10 text-accent border border-accent/25 hover:bg-accent/20 transition-colors"
-                    title={w.description}
+                    title={w.description ? t(w.description) : undefined}
                   >
-                    <GitBranch className="w-3 h-3" /> {w.name}
+                    <GitBranch className="w-3 h-3" /> {t(w.name)}
                   </button>
                 ))}
               </div>
@@ -3351,7 +3476,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
             {/* 智能体引擎快捷切换栏：即时生效并持久化，无需进深层抽屉也不被 API Key 校验阻塞 */}
             {(!workspaceLayout || isAiSetup) && !IS_COMPETITION_EDITION && !isPublicWeb() && (
               <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]" data-testid="quick-agent-engine-bar">
-                <div className="inline-flex items-center gap-1.5">
+                <div className="inline-flex min-w-0 flex-wrap items-center gap-1.5">
                   <span className="text-scholar-400">智能体引擎</span>
                   <select
                     aria-label="快捷切换智能体引擎"
@@ -3366,6 +3491,12 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
                     <option value="dsh">{dshRuntimeVersion ? `DSH 智能体 (v${dshRuntimeVersion})` : 'DSH 智能体'}</option>
                     <option value="langgraph">LangGraph 智能体</option>
                   </select>
+                  {desktopProviders && modelLabel && (
+                    <button type="button" className="rounded-md border border-scholar-700 px-2 py-0.5 font-medium text-accent"
+                      onClick={() => setShowSettings(true)}>
+                      {modelLabel} · {savedAiProfile.model}
+                    </button>
+                  )}
                   {agentEngine === 'dsh' && clusterSessionId && savedAiProfile.provider === 'deepseek' && (
                     <div className="inline-flex flex-wrap items-center gap-1" data-testid="dsh-030-quick-tools">
                       <select
@@ -3470,7 +3601,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
                     </button>
                     <div className="flex min-w-0 flex-1 flex-wrap gap-1">
                       {agentWorkspaces.length > 0 ? agentWorkspaces.map(workspace => (
-                        <span key={workspace} className="inline-flex max-w-[240px] items-center gap-1 rounded bg-scholar-800 px-1.5 py-0.5 text-[10px] text-scholar-300" title={workspace}>
+                        <span key={workspace} data-user-content="true" className="inline-flex max-w-[240px] items-center gap-1 rounded bg-scholar-800 px-1.5 py-0.5 text-[10px] text-scholar-300" title={workspace}>
                           <span className="truncate">{workspace.length > 34 ? `…${workspace.slice(-33)}` : workspace}</span>
                           <button type="button" onClick={() => handleRemoveAgentWorkspace(workspace)} className="text-scholar-500 hover:text-scholar-100" aria-label={t('清除')}>
                             <X className="h-2.5 w-2.5" />
@@ -3516,7 +3647,7 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
                   <span
                     key={item.id}
                     className="group inline-flex items-center gap-1 text-[11px] px-2 py-1 rounded-full border border-scholar-700/60 bg-scholar-800/45 text-scholar-300"
-                    title={item.refPath}
+                    title={item.refPath} data-user-content="true"
                   >
                     <Paperclip className="w-3 h-3 text-accent shrink-0" />
                     <span className="max-w-[180px] truncate">{item.name}</span>
@@ -3679,6 +3810,7 @@ function SkillsPanelInline({
   onSaveSkill: (filename: string, content: string) => Promise<boolean>;
   sessionId?: string | null;
 }) {
+  const { t, isEnglish } = useI18n();
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<string[]>([]);
   const [isAddingSkill, setIsAddingSkill] = useState(false);
@@ -3751,10 +3883,10 @@ function SkillsPanelInline({
       const data = await res.json();
       setSkillContents(prev => ({
         ...prev,
-        [skill.filename]: data.success ? String(data.content || '') : `读取失败：${data.error || `HTTP ${res.status}`}`,
+        [skill.filename]: data.success ? String(data.content || '') : `${isEnglish ? 'Read failed: ' : '读取失败：'}${t(data.error || `HTTP ${res.status}`)}`,
       }));
     } catch (error: any) {
-      setSkillContents(prev => ({ ...prev, [skill.filename]: `读取失败：${error?.message || String(error)}` }));
+      setSkillContents(prev => ({ ...prev, [skill.filename]: `${isEnglish ? 'Read failed: ' : '读取失败：'}${t(error?.message || String(error))}` }));
     } finally {
       setLoadingSkill(current => current === skill.filename ? null : current);
     }
@@ -3852,16 +3984,16 @@ function SkillsPanelInline({
                                 <FileText className="w-3 h-3 text-scholar-400 shrink-0 mt-0.5" />
                                 <div className="flex-1 min-w-0">
                                   <div className="flex items-center gap-1.5">
-                                    <span className="text-[11px] text-scholar-300 truncate group-hover:text-scholar-100">{name}</span>
+                                    <span data-user-content="true" className="text-[11px] text-scholar-300 truncate group-hover:text-scholar-100">{name}</span>
                                     {(s as any).source === 'cluster' && <span className="text-[8px] px-1 rounded bg-accent/10 text-accent shrink-0">remote</span>}
                                   </div>
-                                  {(s as any).description && <p className="text-[10px] text-scholar-500 truncate mt-0.5">{(s as any).description}</p>}
+                                  {(s as any).description && <p data-user-content="true" className="text-[10px] text-scholar-500 truncate mt-0.5">{(s as any).description}</p>}
                                 </div>
                               </button>
                                {isExpanded && (
                                  <pre className="mx-2 mb-1 mt-0.5 text-[10px] text-scholar-300 whitespace-pre-wrap max-h-60 overflow-y-auto bg-scholar-950/80 p-2.5 rounded border border-scholar-800/50 leading-relaxed">
                                    {loadingSkill === s.filename
-                                     ? '正在读取技能正文…'
+                                     ? t('正在读取技能正文…')
                                      : (skillContents[s.filename] ?? s.content ?? s.filename).slice(0, 3000)}
                                    {(skillContents[s.filename] ?? s.content ?? '').length > 3000 && '\n\n... (truncated)'}
                                  </pre>

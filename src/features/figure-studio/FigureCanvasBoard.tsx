@@ -1,3 +1,4 @@
+import { useWorkflowLocale, useWorkflowText } from '../../i18n';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlignCenterHorizontal,
@@ -184,6 +185,14 @@ export default function FigureCanvasBoard({
   const viewportRef = useRef<HTMLDivElement>(null);
   const artboardRef = useRef<HTMLDivElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
+  const t = useWorkflowText();
+  const english = useWorkflowLocale() === 'en-US';
+  // Translate the generated suffix on screen, leaving layer names in the document unchanged.
+  const layerName = (name: string) => {
+    if (!english) return name;
+    const base = name.replace(/(?: 副本)+$/, '');
+    return t(base) + name.slice(base.length).replaceAll(' 副本', ' (copy)');
+  };
   const [zoom, setZoom] = useState(0.75);
   const [showGrid, setShowGrid] = useState(true);
   const [openMenu, setOpenMenu] = useState<'none' | 'shapes' | 'arrows' | 'icons'>('none');
@@ -663,7 +672,7 @@ export default function FigureCanvasBoard({
       rotation: 0,
       opacity: 1,
       zIndex: nextZ(),
-      text: isPanelBadge ? letter : '双击编辑科研标注',
+      text: isPanelBadge ? letter : t('双击编辑科研标注'),
       fontSize: isPanelBadge ? 24 : 16,
       fontWeight: isPanelBadge ? 'bold' : 'normal',
       fontFamily: JOURNAL_STYLES[journalStyle]?.font || 'Arial, Helvetica, sans-serif',
@@ -695,7 +704,7 @@ export default function FigureCanvasBoard({
       stroke: isMembrane ? '#D97706' : accent,
       strokeWidth: isDashed ? 1.8 : 2,
       strokeDasharray: isDashed ? '7 5' : undefined,
-      label: isMembrane ? '' : isDashed ? '细胞分区 / 模块组' : '蛋白 / 过程节点',
+      label: isMembrane ? '' : t(isDashed ? '细胞分区 / 模块组' : '蛋白 / 过程节点'),
       labelColor: '#0F172A',
       fontSize: 14,
     };
@@ -752,7 +761,7 @@ export default function FigureCanvasBoard({
       iconId: def.id,
       color: def.defaultColor,
       secondaryColor: def.defaultSecondary,
-      label: def.label,
+      label: t(def.label),
     };
     onChangeItems([...items, item], true);
     onSelectIds([item.id]);
@@ -1485,7 +1494,7 @@ export default function FigureCanvasBoard({
                   <div
                     key={item.id}
                     data-canvas-item={item.id}
-                    title={item.name}
+                    title={layerName(item.name)}
                     onPointerDown={e => startMove(e, item)}
                     onDoubleClick={e => {
                       e.stopPropagation();
@@ -1516,11 +1525,11 @@ export default function FigureCanvasBoard({
                     {/* Content by kind */}
                     {(item.kind === 'svg' || item.kind === 'image') && (
                       item.svgMarkup ? (
-                        <SvgPreview markup={item.svgMarkup} label={item.name} />
+                        <SvgPreview markup={item.svgMarkup} label={layerName(item.name)} />
                       ) : item.kind === 'image' && (
                         <img
                           src={item.src}
-                          alt={item.name}
+                          alt={layerName(item.name)}
                           draggable={false}
                           className="h-full w-full select-none"
                           style={{ objectFit: item.preserveAspectRatio === false ? 'fill' : 'contain' }}
@@ -1566,7 +1575,7 @@ export default function FigureCanvasBoard({
                       return (
                         <div className="relative flex h-full w-full flex-col items-center justify-between">
                           <div className="min-h-0 w-full flex-1">
-                            <SvgPreview label={item.name} markup={`<svg xmlns="http://www.w3.org/2000/svg" viewBox="${def.viewBox}">${inner}</svg>`} />
+                            <SvgPreview label={layerName(item.name)} markup={`<svg xmlns="http://www.w3.org/2000/svg" viewBox="${def.viewBox}">${inner}</svg>`} />
                           </div>
                           {editingLabelId === item.id ? (
                             <input
@@ -1594,7 +1603,7 @@ export default function FigureCanvasBoard({
                               className="w-full rounded border border-sky-500 bg-white px-1 py-0.5 text-center text-[11px] font-semibold text-slate-900 outline-none"
                             />
                           ) : item.label ? (
-                            <div className="w-full truncate text-center text-[12px] font-semibold leading-tight text-slate-800">
+                            <div data-user-content="true" className="w-full truncate text-center text-[12px] font-semibold leading-tight text-slate-800">
                               {item.label}
                             </div>
                           ) : null}
@@ -1637,6 +1646,7 @@ export default function FigureCanvasBoard({
                         />
                       ) : (
                         <div
+                          data-user-content="true"
                           className="h-full w-full whitespace-pre-wrap break-words leading-snug"
                           style={{
                             fontSize: item.fontSize,
@@ -1777,7 +1787,7 @@ export default function FigureCanvasBoard({
               .filter(item => {
                 const q = layerQuery.trim().toLowerCase();
                 if (!q) return true;
-                const hay = `${item.name} ${item.kind} ${item.kind === 'text' ? item.text : ''}`.toLowerCase();
+                const hay = `${item.name} ${layerName(item.name)} ${item.kind} ${item.kind === 'text' ? item.text : ''}`.toLowerCase();
                 return hay.includes(q);
               })
               .map(item => {
@@ -1802,8 +1812,8 @@ export default function FigureCanvasBoard({
                     <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded bg-slate-100 font-mono text-[10px] font-bold text-slate-500 dark:bg-slate-800 dark:text-slate-400">
                       {badge}
                     </span>
-                    <span className="min-w-0 flex-1 truncate text-[11px]" title={item.kind === 'text' ? item.text : item.name}>
-                      {item.name}
+                    <span className="min-w-0 flex-1 truncate text-[11px]" title={item.kind === 'text' ? item.text : layerName(item.name)}>
+                      {layerName(item.name)}
                     </span>
                     <button
                       type="button"
@@ -1873,8 +1883,8 @@ export default function FigureCanvasBoard({
         ) : singleSelected ? (
           <>
             <div className="flex flex-wrap items-center gap-2">
-              <span className="max-w-[140px] truncate font-semibold text-slate-800 dark:text-slate-100" title={singleSelected.name}>
-                {singleSelected.name}
+              <span className="max-w-[140px] truncate font-semibold text-slate-800 dark:text-slate-100" title={layerName(singleSelected.name)}>
+                {layerName(singleSelected.name)}
               </span>
 
               {/* Coordinates */}

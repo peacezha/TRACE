@@ -97,6 +97,7 @@ import {
 import { createAiCompactionSummarizer } from './server/ai/compactionSummarizer';
 import { registerGatewayRoutes } from './server/ai/gatewayRoutes';
 import { saveServerAiProfile, loadServerAiProfile } from './server/ai/serverAiProfile';
+import { registerStepCredentialRoutes } from './server/ai/stepCredential';
 import {
   loadOrRefreshSkillIndex,
   searchSkillIndex,
@@ -146,6 +147,7 @@ import { SftpFileService } from './server/files/sftpFileService';
 import { QQBot, type QQBotConfig } from './server/bots/qqBot';
 import { getTransferCredentials, setTransferCredentials, totpNow } from './server/transfers/transferCredentials';
 import { decryptSecret, encryptSecret } from './server/secretBox';
+import { TEAM_DEEPSEEK_MARKER } from './shared/aiProviderConfig';
 import { selectAgentEngine } from './server/dsh/engineRouter';
 import { cancelDshConversationSession, isDshNativeSlashCommand, runDshAgent } from './server/dsh/dshAgentRunner';
 import { runLangGraphAgent } from './server/ai/langgraphRunner';
@@ -2511,6 +2513,8 @@ function getClusterSnapshotForAi(sessionId: string) {
   return cached;
 }
 
+registerStepCredentialRoutes(app);
+
 // 前端保存 AI 设置时同步到服务端共享配置（QQ 机器人等复用）
 app.post('/api/ai-profile', (req, res) => {
   try {
@@ -2741,7 +2745,8 @@ app.post('/api/ai/stream', async (req, res) => {
     deliver(event);
   };
   // 桌面/本地模式下同步当前有效 AI 配置到服务端加密存储，保证后台作业完成后自动续跑总有可用 API Key
-  if (!PUBLIC_WORKER && profile.apiKey) {
+  // Only explicit settings saves may select Step Plan for shared integrations.
+  if (!PUBLIC_WORKER && profile.apiKey && profile.provider !== 'step-plan') {
     try {
       const existing = loadServerAiProfile();
       if (!existing?.apiKey || existing.provider !== profile.provider || existing.model !== profile.model
@@ -2915,14 +2920,17 @@ app.post('/api/ai/stream', async (req, res) => {
     const resumePlan = (rawResumePlan as { source?: string } | undefined)?.source === 'dsh' ? undefined : rawResumePlan;
     const activePlanHints = nextPlanHints(resumePlan);
     const requestedEngine = String(req.body?.agentConfig?.engine || 'auto');
-    const isDshSlash = requestedEngine === 'dsh' && isDshNativeSlashCommand(query);
-    const keepMultiStepOnDsh = requestedEngine === 'dsh'
+    const usesTeamDeepSeek = profile.provider === 'deepseek' && profile.apiKey === TEAM_DEEPSEEK_MARKER;
+    const requestDsh = requestedEngine === 'dsh' && !usesTeamDeepSeek;
+    const isDshSlash = requestDsh && isDshNativeSlashCommand(query);
+    const keepMultiStepOnDsh = requestDsh
       && !resumePlan
       && req.body?.agentConfig?.planReview !== 'always'
       && req.body?.agentConfig?.planningPolicy !== 'always';
     const route = selectAgentEngine({
       mode,
       requestedEngine,
+      usesTeamDeepSeek,
       envEngine: process.env.TRACE_AI_ENGINE,
       nativeOnly: IS_COMPETITION_EDITION || PUBLIC_WORKER,
       connected: Boolean(s),
@@ -2969,7 +2977,11 @@ app.post('/api/ai/stream', async (req, res) => {
     };
     if (route.engine === 'native') {
       let message = requestLocale === 'en-US' ? 'Connecting to TRACE Native Agent…' : '正在接入 TRACE 原生智能体…';
-      if (workflowRunContext) {
+      if (usesTeamDeepSeek && requestedEngine === 'dsh') {
+        message = requestLocale === 'en-US'
+          ? 'DSH requires a personal DeepSeek API key. TRACE Native Agent is handling this request.'
+          : '使用 DSH 需要配置个人 DeepSeek API Key。本轮已由 TRACE 原生智能体接管。';
+      } else if (workflowRunContext) {
         message = requestLocale === 'en-US' ? 'Using TRACE Native Agent for the saved workflow…' : '结构化流程使用 TRACE 原生智能体…';
       } else if (requestedEngine === 'dsh' || requestedEngine === 'langgraph') {
         const name = requestedEngine === 'dsh' ? 'DSH' : 'LangGraph';

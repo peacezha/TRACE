@@ -52,7 +52,7 @@ export default function HostManager({
                 onClick={() => onConnect(profile.id)}
                 className="w-full text-left px-3 py-2 rounded bg-scholar-800 border border-scholar-700 hover:border-accent/40 text-scholar-200 text-sm transition-colors"
               >
-                <span className="font-medium">{profile.name}</span>
+                <span data-user-content="true" className="font-medium">{profile.name}</span>
                 <span className="block text-xs text-scholar-400 mt-0.5">
                   {profile.username}@{profile.host}:{profile.port}
                 </span>

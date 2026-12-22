@@ -3,7 +3,7 @@ import {
   RefreshCw, Loader2, X, CheckCircle2, XCircle,
   ChevronDown, ChevronRight, Send, Settings, Radar, Play, Save, Sparkles,
 } from 'lucide-react';
-import { getStoredLocale } from '../i18n';
+import { useWorkflowLocale } from '../i18n';
 import {
   createDefaultClusterJobConfig,
   type ClusterJobConfig,
@@ -294,9 +294,8 @@ export default function JobsPanel({ isOpen, onClose, sessionId, embedded = false
     setNotice(ok ? '测试消息已发送，请查收' : (data?.error || '发送失败'));
   };
 
+  const dateLocale = useWorkflowLocale();
   if (!isOpen) return null;
-
-  const dateLocale = getStoredLocale();
   const activeJobs = jobs.filter(job => job.status === 'RUN' || job.status === 'PEND');
   const term = filter.trim().toLowerCase();
   const matches = (...fields: string[]) => fields.some(field => String(field ?? '').toLowerCase().includes(term));
@@ -474,7 +473,7 @@ export default function JobsPanel({ isOpen, onClose, sessionId, embedded = false
               <div className="mx-3 mt-2 mb-2 rounded-lg border border-accent/30 bg-accent/10 p-2.5 text-xs">
                 <div className="mb-1.5 flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1.5 font-semibold text-accent">
-                    <Radar size={14} /> 自动续跑监控中（{bindings.filter(b => b.state !== 'resumed').length}）
+                    <Radar size={14} /> {`自动续跑监控中（${bindings.filter(b => b.state !== 'resumed').length}）`}
                   </span>
                   <button
                     type="button"
@@ -543,11 +542,11 @@ export default function JobsPanel({ isOpen, onClose, sessionId, embedded = false
                 return (
                   <tr key={job.jobId}>
                     <td>
-                      <strong>{job.name || job.jobId}</strong>
+                      <strong data-user-content="true">{job.name || job.jobId}</strong>
                       <small>{job.jobId}{bound ? ' · 自动续跑监控中' : ''}</small>
                     </td>
                     <td><span className="job-state" data-status={job.status}>{job.status === 'RUN' ? '运行中' : '排队中'}</span></td>
-                    <td>{job.queue || '—'}</td>
+                    <td data-user-content="true">{job.queue || '—'}</td>
                   </tr>
                 );
               })}</tbody>
@@ -558,7 +557,7 @@ export default function JobsPanel({ isOpen, onClose, sessionId, embedded = false
           visibleProcesses.length ? <table className="jobs-table">
             <thead><tr><th>进程 / PID</th><th>状态</th><th>用时</th><th>CPU / 内存</th></tr></thead>
             <tbody>{visibleProcesses.map(process => <tr key={process.pid}>
-              <td><strong>{process.command}</strong><small>{process.pid}</small></td>
+              <td><strong data-user-content="true">{process.command}</strong><small>{process.pid}</small></td>
               <td>{process.stat}</td><td>{process.etime}</td><td>{process.cpu}% / {process.mem}%</td>
             </tr>)}</tbody>
           </table> : <p className="jobs-empty">{loading ? '正在读取进程…' : error ? '进程数据暂不可用' : term ? '没有匹配的进程' : '没有正在运行的进程'}</p>
@@ -599,7 +598,7 @@ export default function JobsPanel({ isOpen, onClose, sessionId, embedded = false
                       )}
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center gap-2">
-                          <span className="truncate text-scholar-100" title={e.name}>{e.name}</span>
+                          <span className="truncate text-scholar-100" data-user-content="true" title={e.name}>{e.name}</span>
                           <span className="text-scholar-500 shrink-0">{e.jobId}</span>
                         </div>
                         <div className="flex items-center gap-2 mt-0.5 text-[10px] text-scholar-500">

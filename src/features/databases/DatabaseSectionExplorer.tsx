@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useWorkflowLocale, useWorkflowText } from '../../i18n';
 import { Activity, ArrowUpRight, BookOpen, Check, ChevronDown, Dna, FlaskConical, GitBranch, LayoutGrid, Leaf, Microscope, X } from 'lucide-react';
 import type { DossierHitLike } from '../../../shared/bioDossier';
 import { buildDatabaseSections, type DatabaseSectionId, type SectionChart } from '../../../shared/databaseSections';
@@ -24,6 +25,8 @@ type Selection = {
 // A bucket is only meaningful inside the set of records from which it was built.
 // Never reuse a label or an index to select records after a new search or facet change.
 export function useDatabaseSections(hits: DossierHitLike[]) {
+  const english = useWorkflowLocale() === 'en-US';
+  const t = useWorkflowText();
   const sections = useMemo(() => buildDatabaseSections(hits).filter(s => s.hits.length), [hits]);
   const [saved, set] = useState<Selection>();
   if (saved && saved.source !== hits) set(undefined);
@@ -38,6 +41,11 @@ export function useDatabaseSections(hits: DossierHitLike[]) {
   ].join(' / ');
   return {
     sections, current, bucket, scope, chartFor,
+    displayScope: english && current ? [
+      t(topics[current.id].title),
+      ...(bucket ? [t(current.charts[chartFor(current.id)].title),
+        `${bucket.label} (${bucket.start != null ? `${bucket.start}–` : ''}${bucket.value} ${t(current.charts[chartFor(current.id)].unit)})`] : []),
+    ].join(' / ') : scope,
     hits: bucket?.hits ?? current?.hits ?? hits,
     select: (focus?: DatabaseSectionId, next?: Selection['bucket']) =>
       set({ ...view, focus: sections.length === 1 && (!next || next === bucket) ? undefined : focus,
@@ -56,6 +64,8 @@ function Plot({ chart, compact, model, id, onSelect }: {
   id: DatabaseSectionId;
   onSelect: (bucket: Selection['bucket']) => void;
 }) {
+  const english = useWorkflowLocale() === 'en-US';
+  const t = useWorkflowText();
   const { buckets, kind, unit } = chart;
   const range = kind === 'range';
   const time = kind === 'timeline';
@@ -73,10 +83,10 @@ function Plot({ chart, compact, model, id, onSelect }: {
         <span>单位 {unit} · 覆盖 {count}/{total} 条记录</span>
         {clipped && <span>{time ? '最近' : '前'} {rows.length} / {buckets.length} 项</span>}
       </div>
-      <div className={time ? 'db-years' : 'db-bars'} role="group" aria-label={chart.title + '图表'}>
+      <div className={time ? 'db-years' : 'db-bars'} role="group" aria-label={english ? `${t(chart.title)} chart` : chart.title + '图表'}>
         {rows.map((b, i) => {
           const value = range ? `${fmt.format(b.start!)}–${fmt.format(b.value)}` : fmt.format(b.value);
-          const description = `${b.label}，${value} ${unit}，查看 ${b.hits.length} 条记录`;
+          const description = english ? `${b.label}, ${value} ${t(unit)}, view ${b.hits.length} records` : `${b.label}，${value} ${unit}，查看 ${b.hits.length} 条记录`;
           return (
             <button type="button" key={i} className={range ? 'db-range' : undefined}
               aria-label={description} title={description} aria-pressed={model.bucket === b} onClick={() => onSelect(b)}>
@@ -98,6 +108,8 @@ function Plot({ chart, compact, model, id, onSelect }: {
 }
 
 export default function DatabaseSectionExplorer({ model }: { model: SectionExplorerModel }) {
+  const english = useWorkflowLocale() === 'en-US';
+  const t = useWorkflowText();
   const { sections, current, select, bucket } = model;
   const root = useRef<HTMLDivElement>(null);
   const compact = !current && sections.length > 1;
@@ -126,13 +138,13 @@ export default function DatabaseSectionExplorer({ model }: { model: SectionExplo
               <header>
                 <h3><Icon size={17} />{title}</h3>
                 <span>{s.hits.length} 条 · {new Set(s.hits.map(h => h.sourceId)).size} 个来源</span>
-                {compact && <button type="button" onClick={() => focus(s.id)} aria-label={`查看${title}全部记录`}>
+                {compact && <button type="button" onClick={() => focus(s.id)} aria-label={english ? `View all ${t(title)} records` : `查看${title}全部记录`}>
                   详情 <ArrowUpRight size={14} />
                 </button>}
               </header>
               {s.charts.length > 1 ? (
                 <div className="db-select">
-                  <select value={index} aria-label={`${title}图表指标`} title={chart.title}
+                  <select value={index} aria-label={english ? `${t(title)} chart metric` : `${title}图表指标`} title={chart.title}
                     onChange={event => model.switchChart(s.id, Number(event.target.value))}>
                     {s.charts.map((c, i) => <option key={i} value={i}>{c.title}</option>)}
                   </select>
@@ -140,7 +152,7 @@ export default function DatabaseSectionExplorer({ model }: { model: SectionExplo
                 </div>
               ) : <h4>{chart?.title || '记录摘要'}</h4>}
               {chart && <Plot chart={chart} compact={compact} model={model} id={s.id} onSelect={b => focus(s.id, b)} />}
-              {compact && <button className="db-preview" type="button" onClick={() => focus(s.id)}>
+              {compact && <button data-user-content="true" className="db-preview" type="button" onClick={() => focus(s.id)}>
                 <strong>{first.title}</strong>
                 <span>{first.sourceName}{first.description ? ` · ${first.description}` : ''}</span>
               </button>}

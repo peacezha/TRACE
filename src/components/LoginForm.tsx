@@ -56,7 +56,7 @@ interface LoginFormProps {
 }
 
 export default function LoginForm({ onLogin, isLoggingIn, loginError, embedded = false, storageOnly = false, initialProfile = null, onCancel }: LoginFormProps) {
- const { t } = useI18n();
+ const { t, locale } = useI18n();
  const [host, setHost] = useState(initialProfile?.host || (isPublicWeb() ? '' : localStorage.getItem("ssh_host") || ""));
  const [port, setPort] = useState(initialProfile?.port ? String(initialProfile.port) : (isPublicWeb() ? '22' : localStorage.getItem("ssh_port") || "22"));
  const [username, setUsername] = useState(initialProfile?.username || (isPublicWeb() ? '' : localStorage.getItem("ssh_username") || ""));
@@ -441,9 +441,9 @@ export default function LoginForm({ onLogin, isLoggingIn, loginError, embedded =
  onClick={() => setProfileOpen(o => !o)}
  className="w-full bg-scholar-950 border border-scholar-600 rounded-lg px-3 py-2 text-sm text-left focus:outline-none focus:ring-2 focus:ring-accent/50 focus:border-accent flex items-center justify-between gap-2"
  >
- <span className={`truncate ${selectedProfileId ? 'text-scholar-50' : 'text-scholar-500'}`}>
+ <span data-user-content={selectedProfileId ? "true" : undefined} className={`truncate ${selectedProfileId ? 'text-scholar-50' : 'text-scholar-500'}`}>
  {selectedProfileId
- ? `${profiles.find(p => p.id === selectedProfileId)?.name || '选择账号'}:${profiles.find(p => p.id === selectedProfileId)?.port || ''}`
+ ? `${profiles.find(p => p.id === selectedProfileId)?.name || t('选择账号')}:${profiles.find(p => p.id === selectedProfileId)?.port || ''}`
  : '选择账号快速登录…'}
  </span>
  <ChevronDown className={`w-3.5 h-3.5 text-scholar-400 shrink-0 transition-transform ${profileOpen ? 'rotate-180' : ''}`} />
@@ -468,7 +468,7 @@ export default function LoginForm({ onLogin, isLoggingIn, loginError, embedded =
  p.id === selectedProfileId ? 'text-accent bg-accent/10' : 'text-scholar-100'
  }`}
  >
- <span className="truncate">{p.name}:{p.port}</span>
+ <span data-user-content="true" className="truncate">{p.name}:{p.port}</span>
  {p.id === selectedProfileId && <Check className="w-3.5 h-3.5 shrink-0" />}
  </button>
  ))}
@@ -634,7 +634,7 @@ export default function LoginForm({ onLogin, isLoggingIn, loginError, embedded =
       : 'bg-scholar-800 text-scholar-400'
     }`}
    >
-    {formatClusterJobConfigSummary(jobConfig)}
+    <span data-i18n-skip="true">{formatClusterJobConfigSummary(jobConfig, undefined, locale)}</span>
    </span>
   </div>
   <ChevronDown className={`w-3.5 h-3.5 text-scholar-400 shrink-0 transition-transform ${showJobConfig ? 'rotate-180' : ''}`} />

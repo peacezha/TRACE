@@ -28,7 +28,33 @@ interface UpdateSettings {
   autoCheck: boolean;
 }
 
+export interface LocalModelStatus {
+  autoInstall?: boolean;
+  managed?: boolean;
+  canChooseFolder?: boolean;
+  runtimeBytes?: number;
+  online: boolean;
+  installed: boolean;
+  version?: string;
+  models: Array<{ name: string; size: number }>;
+  memoryBytes: number;
+  freeBytes?: number;
+  modelsDir: string;
+  progress?: { model: string; status: string; completed?: number; total?: number };
+}
+
 interface TraceDesktop {
+  readonly teamDeepSeek?: boolean;
+  localModels?: {
+    status(): Promise<LocalModelStatus>;
+    install(model: string): Promise<{tools: boolean}>;
+    chooseFolder(): Promise<void>;
+    openInstaller(): Promise<void>;
+    start(): Promise<void>;
+    pull(model: string): Promise<void>;
+    cancel(): Promise<void>;
+    check(model: string): Promise<{ tools: boolean }>;
+  };
   editing?: { setFocusScope(scope: 'text' | 'terminal' | 'files'): void };
   locale?: {
     get(): Promise<'zh-CN' | 'en-US'>;

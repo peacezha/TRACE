@@ -37,7 +37,8 @@ import {
 } from 'lucide-react';
 import WorkbenchSidebar from '../components/WorkbenchSidebar';
 import type { AllClusterJobsEntry } from '../hooks/useAllClusterJobs';
-import { LanguageToggle } from '../i18n';
+import { LanguageToggle, useWorkflowLocale } from '../i18n';
+import { projectDisplayName, taskDisplayName } from './displayNames';
 import { createTask, exportTask, openTask, useLab, type LabLayoutMode } from './store';
 import { resolveTaskClusterBinding } from './taskClusterSync';
 import { LAB_VERSION } from './version';
@@ -86,14 +87,17 @@ export default function LabSidebar(props: Props) {
   const saving = useRef(false);
 
   const activeResource = props.computeTargets.find(t => t.id === props.activeComputeTargetId);
+  const locale = useWorkflowLocale();
+  const english = locale === 'en-US';
+  const taskName = (title: string) => taskDisplayName(title || '未命名任务', english);
   const projectTasks = state.tasks.filter(item => item.projectId === state.projectId);
   const project = state.projects.find(item => item.id === state.projectId);
   const overviewTasks = projectTasks
     .filter(item => (overviewStatus === 'all' || item.status === overviewStatus)
-      && item.title.toLowerCase().includes(overviewQuery.trim().toLowerCase()))
+      && taskName(item.title).toLowerCase().includes(overviewQuery.trim().toLowerCase()))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   const visibleTasks = projectTasks
-    .filter(item => item.title.toLowerCase().includes(search.trim().toLowerCase()))
+    .filter(item => taskName(item.title).toLowerCase().includes(search.trim().toLowerCase()))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   const storageCount = props.computeTargets.filter(target => target.kind === 'cluster').length;
 
@@ -207,7 +211,8 @@ export default function LabSidebar(props: Props) {
     if (projectDialog === 'rename') {
       setState(s => ({
         ...s,
-        projects: s.projects.map(item => item.id === project?.id ? { ...item, name: name.trim() } : item),
+        projects: s.projects.map(item => item.id === project?.id && name.trim() !== projectDisplayName(item, english)
+          ? { ...item, name: name.trim() } : item),
       }));
       setProjectDialog(false);
       setName('');
@@ -354,7 +359,7 @@ export default function LabSidebar(props: Props) {
                     onChange={event => switchProject(event.target.value)}
                   >
                     {state.projects.map(proj => (
-                      <option key={proj.id} value={proj.id}>{proj.name}</option>
+                      <option key={proj.id} value={proj.id} data-user-content="true">{projectDisplayName(proj, english)}</option>
                     ))}
                   </select>
                 </div>
@@ -364,7 +369,7 @@ export default function LabSidebar(props: Props) {
                   title="重命名项目"
                   aria-label="重命名项目"
                   onClick={() => {
-                    setName(project?.name ?? '');
+                    setName(projectDisplayName(project, english));
                     setProjectDialog('rename');
                   }}
                 >
@@ -467,7 +472,7 @@ export default function LabSidebar(props: Props) {
                           const isDeleting = confirmDeleteTaskId === item.id;
                           const boundCluster = resolveTaskClusterBinding(item, state.storageIdentities);
                           const clusterHint = boundCluster
-                            ? `${boundCluster.label || `${boundCluster.username}@${boundCluster.host}`}${item.clusterSyncedAt ? ' · 已同步集群' : ''}`
+                            ? `${boundCluster.label || `${boundCluster.username}@${boundCluster.host}`}${item.clusterSyncedAt ? (english ? ' · Synced to cluster' : ' · 已同步集群') : ''}`
                             : '';
                           return (
                             <div key={item.id} className="lab-task-row" data-current={item.id === state.taskId ? 'true' : undefined}>
@@ -475,7 +480,8 @@ export default function LabSidebar(props: Props) {
                                 type="button"
                                 className="lab-task"
                                 aria-current={item.id === state.taskId ? 'true' : undefined}
-                                title={clusterHint ? `${item.title || '未命名任务'}（${clusterHint}）` : (item.title || '未命名任务')}
+                                data-user-content="true"
+                                title={taskName(item.title) + (clusterHint ? (english ? ` (${clusterHint})` : `（${clusterHint}）`) : '')}
                                 onClick={() => selectTask(item.id)}
                               >
                                 {status === 'done'
@@ -486,7 +492,7 @@ export default function LabSidebar(props: Props) {
                                       ? <Clock3 size={14} />
                                       : <Circle size={11} />}
                                 <span className="lab-task-name min-w-0 flex flex-col items-start">
-                                  <span className="truncate w-full text-left">{item.title || '未命名任务'}</span>
+                                  <span className="truncate w-full text-left">{taskName(item.title)}</span>
                                   {boundCluster && (
                                     <span className="truncate w-full text-left text-[10px] opacity-65">
                                       {boundCluster.label || `${boundCluster.username}@${boundCluster.host}`}
@@ -494,7 +500,7 @@ export default function LabSidebar(props: Props) {
                                   )}
                                 </span>
                                 <time dateTime={item.updatedAt}>
-                                  {new Date(item.updatedAt).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' })}
+                                  {new Date(item.updatedAt).toLocaleDateString(locale, { month: 'numeric', day: 'numeric' })}
                                 </time>
                               </button>
                               {isDeleting ? (
@@ -502,7 +508,7 @@ export default function LabSidebar(props: Props) {
                                   <button
                                     type="button"
                                     className="lab-task-confirm-yes"
-                                    aria-label={`确认删除 ${item.title || '未命名任务'}`}
+                                    aria-label={`确认删除 ${taskName(item.title)}`}
                                     onClick={() => removeTask(item.id)}
                                   >
                                     删
@@ -521,7 +527,7 @@ export default function LabSidebar(props: Props) {
                                   type="button"
                                   className="lab-task-delete"
                                   title="删除任务"
-                                  aria-label={`删除任务 ${item.title || '未命名任务'}`}
+                                  aria-label={`删除任务 ${taskName(item.title)}`}
                                   onClick={event => {
                                     event.stopPropagation();
                                     setConfirmDeleteTaskId(item.id);
@@ -698,7 +704,9 @@ export default function LabSidebar(props: Props) {
                   <div className="lab-sidebar-running">
                     <div className="lab-sidebar-running-head">
                       <span>当前运行中的任务</span>
-                      <small>{runningTasks.length} 任务{clusterEntries.length > 0 ? ` · ${totalRun} 作业` : ''}</small>
+                      <small>{english
+                        ? `${runningTasks.length} task${runningTasks.length === 1 ? '' : 's'}` + (clusterEntries.length ? ` · ${totalRun} job${totalRun === 1 ? '' : 's'}` : '')
+                        : <>{runningTasks.length} 任务{clusterEntries.length > 0 ? ` · ${totalRun} 作业` : ''}</>}</small>
                     </div>
                     {runningTasks.length > 0 ? (
                       <ul className="lab-sidebar-running-list">
@@ -706,7 +714,7 @@ export default function LabSidebar(props: Props) {
                           <li key={item.id}>
                             <button type="button" onClick={() => selectTask(item.id)}>
                               <span className={`lab-running-item-dot is-${item.status}`} />
-                              <span className="truncate">{item.title || '未命名任务'}</span>
+                              <span className="truncate" data-user-content="true">{taskName(item.title)}</span>
                               <small>{item.status === 'running' ? '运行' : '等待'}</small>
                             </button>
                           </li>
@@ -721,7 +729,7 @@ export default function LabSidebar(props: Props) {
                         className="lab-sidebar-running-jobs-btn"
                         onClick={() => props.onOpenClusterJobs?.(clusterEntries[0].sessionId)}
                       >
-                        <span>集群队列：{totalRun} 运行 / {totalPend} 排队</span>
+                        <span>{english ? `Cluster queue: ${totalRun} running / ${totalPend} pending` : `集群队列：${totalRun} 运行 / ${totalPend} 排队`}</span>
                         <ArrowUpRight size={13} />
                       </button>
                     )}
@@ -833,7 +841,7 @@ export default function LabSidebar(props: Props) {
             onClick={event => event.stopPropagation()}
           >
             <header>
-              <h2><List size={18} />{project?.name} · 任务总览</h2>
+              <h2><List size={18} /><span data-user-content="true">{projectDisplayName(project, english)}</span> · 任务总览</h2>
               <button type="button" className="lab-icon-button" onClick={() => setOverview(false)} aria-label="关闭任务总览">
                 <X size={18} />
               </button>
@@ -863,9 +871,9 @@ export default function LabSidebar(props: Props) {
             <div className="lab-overview-list">
               {overviewTasks.map(item => (
                 <button type="button" key={item.id} className="lab-overview-task" onClick={() => selectTask(item.id)}>
-                  <b title={item.title}>{item.title || '未命名任务'}</b>
+                  <b data-user-content="true" title={taskName(item.title)}>{taskName(item.title)}</b>
                   <span>{statusLabels[item.status]}</span>
-                  <time dateTime={item.updatedAt}>{new Date(item.updatedAt).toLocaleDateString('zh-CN')}</time>
+                  <time dateTime={item.updatedAt}>{new Date(item.updatedAt).toLocaleDateString(locale)}</time>
                 </button>
               ))}
               {overviewTasks.length === 0 && <p>没有符合条件的任务。</p>}
@@ -904,7 +912,9 @@ export default function LabSidebar(props: Props) {
                   : '删除项目'}
             </h2>
             {projectDialog === 'delete' ? (
-              <p>确定删除项目「{project?.name}」及其下的 {projectTasks.length} 个本地任务记录吗？此操作无法撤销。</p>
+              <p data-user-content="true">{english
+                ? `Delete “${projectDisplayName(project, english)}” and ${projectTasks.length} local task record${projectTasks.length === 1 ? '' : 's'}? This cannot be undone.`
+                : `确定删除项目「${project?.name}」及其下的 ${projectTasks.length} 个本地任务记录吗？此操作无法撤销。`}</p>
             ) : (
               <input
                 autoFocus

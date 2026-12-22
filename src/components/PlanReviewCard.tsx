@@ -82,7 +82,7 @@ export default function PlanReviewCard({ review, english, busy, error, onDecide 
   </>;
   if (brief) return <article className="lab-plan-document" role="dialog"
     aria-label={english ? 'Plan approval' : '计划审批'} data-testid="plan-review-card">
-    <header><ListChecks size={17}/><h2>{review.goal}</h2><span>{english ? 'Awaiting approval' : '待批准'}</span></header>
+    <header><ListChecks size={17}/><h2 data-user-content="true">{review.goal}</h2><span>{english ? 'Awaiting approval' : '待批准'}</span></header>
     <button type="button" className="lab-plan-edit" disabled={busy} onClick={() => setEditing(value => !value)}>
       {editing ? (english ? 'Preview plan' : '预览计划') : (english ? 'Edit plan' : '修改计划')}
     </button>

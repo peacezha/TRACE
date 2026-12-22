@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 // 桌面端加密存储通道：aiProfile/totpStorage 的水合、迁移与 write-through 行为
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TEAM_DEEPSEEK_MARKER } from '../../shared/aiProviderConfig';
 
 function createDesktopSecrets(initial: Record<string, string> = {}) {
   const map = new Map(Object.entries(initial));
@@ -29,6 +30,106 @@ describe('桌面端加密存储：水合与迁移', () => {
     vi.restoreAllMocks();
     localStorage.clear();
     delete (window as any).traceDesktop;
+    delete (window as any).tracePublicWeb;
+  });
+
+  it('only enables the team default on an opted-in desktop with no personal settings', async () => {
+    const secrets = createDesktopSecrets();
+    (window as any).traceDesktop = { secrets, teamDeepSeek: true };
+    const { aiProfile } = await loadModules();
+    await aiProfile.hydrateAIProfile();
+    const team = aiProfile.loadAIProfile();
+    expect(team).toMatchObject({ provider: 'deepseek', model: 'deepseek-flash', apiKey: TEAM_DEEPSEEK_MARKER });
+    expect(team.baseUrl).toBeUndefined();
+    expect(aiProfile.isAIProfileConfigured(team)).toBe(true);
+    expect(secrets.set).not.toHaveBeenCalled();
+    expect(localStorage.length).toBe(0);
+    aiProfile.saveAIProfile({ ...team, model: 'deepseek-v4-pro' });
+    expect(JSON.parse(secrets.value('aiProfile')!)).toEqual({ teamDeepSeekModel: 'deepseek-v4-pro' });
+    await aiProfile.hydrateAIProfile();
+    expect(aiProfile.loadAIProfile()).toMatchObject({ apiKey: TEAM_DEEPSEEK_MARKER, model: 'deepseek-v4-pro' });
+    (window as any).traceDesktop.teamDeepSeek = false;
+    await aiProfile.hydrateAIProfile();
+    expect(aiProfile.loadAIProfile().apiKey).toBe('');
+    expect(aiProfile.isAIProfileConfigured(team)).toBe(false);
+  });
+
+  it.each(['desktop', 'legacy'])('preserves personal credentials from %s storage when using the team default', async source => {
+    const personal = { provider: 'openai', model: 'gpt-4o-mini', apiKey: 'personal-fixture', baseUrl: 'https://example.test/v1' };
+    const stored = JSON.stringify(personal);
+    const secrets = createDesktopSecrets(source === 'desktop' ? { aiProfile: stored } : {});
+    if (source === 'legacy') localStorage.setItem('trace_lab_ai_profile', stored);
+    (window as any).traceDesktop = { secrets, teamDeepSeek: true };
+    const { aiProfile } = await loadModules();
+    await aiProfile.hydrateAIProfile();
+    expect(aiProfile.loadAIProfile()).toMatchObject(personal);
+    expect(secrets.set).toHaveBeenCalledTimes(source === 'desktop' ? 0 : 1);
+    aiProfile.saveAIProfile(aiProfile.defaultAIProfile());
+    const { aiProfile: restarted } = await loadModules();
+    await restarted.hydrateAIProfile();
+    expect(restarted.loadAIProfile().apiKey).toBe(TEAM_DEEPSEEK_MARKER);
+    expect(JSON.stringify(restarted.loadAIProfile())).not.toContain(personal.apiKey);
+    expect(restarted.loadAIProfile().baseUrl).toBeUndefined();
+    expect(restarted.personalProfileFor('openai')).toMatchObject(personal);
+    expect(restarted.personalProfileFor('deepseek')).toBeUndefined();
+    expect(localStorage.length).toBe(0);
+    (window as any).traceDesktop.teamDeepSeek = false;
+    await restarted.hydrateAIProfile();
+    expect(restarted.loadAIProfile()).toMatchObject(personal);
+  });
+
+  it('rejects copied markers on public web, ordinary desktops, unrelated providers, models and endpoints', async () => {
+    const team = { provider: 'deepseek', model: 'deepseek-flash', apiKey: TEAM_DEEPSEEK_MARKER };
+    const secrets = createDesktopSecrets({ aiProfile: JSON.stringify(team) });
+    const { aiProfile } = await loadModules();
+    expect(aiProfile.normalizeAIProfile(team).apiKey).toBe('');
+    (window as any).traceDesktop = { secrets };
+    await aiProfile.hydrateAIProfile();
+    expect(aiProfile.loadAIProfile().apiKey).toBe('');
+    (window as any).traceDesktop.teamDeepSeek = true;
+    for (const change of [{ provider: 'openai' }, { provider: 'custom-openai' }, { provider: 'unknown' },
+      { model: 'custom' }, { model: 'gpt-4o-mini' }, { baseUrl: 'https://example.test/v1' }]) {
+      expect(aiProfile.normalizeAIProfile({ ...team, ...change }).apiKey).toBe('');
+    }
+    (window as any).tracePublicWeb = true;
+    await aiProfile.hydrateAIProfile();
+    expect(aiProfile.saveAIProfile(team, 'session').apiKey).toBe('');
+    expect(aiProfile.loadAIProfile('session').apiKey).toBe('');
+    expect(secrets.set).not.toHaveBeenCalled();
+  });
+
+  it('does not automatically reroute or overwrite unreadable personal settings', async () => {
+    const secrets = createDesktopSecrets();
+    secrets.get.mockRejectedValueOnce(new Error('unreadable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    (window as any).traceDesktop = { secrets, teamDeepSeek: true };
+    const { aiProfile } = await loadModules();
+    await aiProfile.hydrateAIProfile();
+    expect(aiProfile.loadAIProfile().apiKey).toBe('');
+    aiProfile.saveAIProfile(aiProfile.defaultAIProfile());
+    expect(aiProfile.loadAIProfile().apiKey).toBe(TEAM_DEEPSEEK_MARKER);
+    expect(secrets.set).not.toHaveBeenCalled();
+  });
+
+  it.each(['desktop', 'legacy'])('uses DeepSeek for an empty Step selection left in %s storage', async source => {
+    const inactive = JSON.stringify({ provider: 'step-plan', model: 'step-5', apiKey: '' });
+    if (source === 'legacy') localStorage.setItem('trace_lab_ai_profile', inactive);
+    const secrets = createDesktopSecrets(source === 'desktop' ? { aiProfile: inactive } : {});
+    (window as any).traceDesktop = { secrets };
+    const { aiProfile } = await loadModules();
+    await aiProfile.hydrateAIProfile();
+    expect(aiProfile.loadAIProfile()).toMatchObject({ provider: 'deepseek', model: 'deepseek-flash', apiKey: '' });
+    expect(secrets.set).not.toHaveBeenCalled();
+  });
+
+  it('keeps an explicitly saved Step selection on restart', async () => {
+    const selection = { provider: 'step-plan', model: 'step-5', apiKey: 'step-plan-managed' };
+    const secrets = createDesktopSecrets({ aiProfile: JSON.stringify(selection) });
+    (window as any).traceDesktop = { secrets };
+    const { aiProfile } = await loadModules();
+    await aiProfile.hydrateAIProfile();
+    expect(aiProfile.loadAIProfile()).toMatchObject(selection);
+    expect(secrets.set).not.toHaveBeenCalled();
   });
 
   it('only reads and migrates Lab credentials, preserving unrelated browser keys', async () => {

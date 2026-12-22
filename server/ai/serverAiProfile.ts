@@ -6,6 +6,9 @@ import path from 'node:path';
 import { dataPath } from '../paths';
 import { decryptSecret, encryptSecret } from '../secretBox';
 import type { AIProfile } from './types';
+import { readStepCredential } from './stepCredential';
+import { STEP_PLAN_MARKER, TEAM_DEEPSEEK_MARKER } from '../../shared/aiProviderConfig';
+import { isTeamDesktop } from './teamDeepSeek';
 
 const PROFILE_PATH = dataPath('ai-profile.json');
 
@@ -30,6 +33,8 @@ export function loadServerAiProfile(): AIProfile | undefined {
     const parsed = JSON.parse(fs.readFileSync(PROFILE_PATH, 'utf8'));
     if (parsed?.apiKey) {
       parsed.apiKey = decryptSecret(parsed.apiKey);
+      if (parsed.apiKey === TEAM_DEEPSEEK_MARKER && (!isTeamDesktop() || parsed.provider !== 'deepseek' || parsed.baseUrl)) return;
+      if (parsed.provider === 'step-plan' && (parsed.apiKey !== STEP_PLAN_MARKER || !readStepCredential())) return;
       if (parsed.apiKey) return parsed as AIProfile;
     }
   } catch { /* 未配置 */ }

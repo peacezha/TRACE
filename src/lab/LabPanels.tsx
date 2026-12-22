@@ -41,7 +41,8 @@ import { loadAgentWorkspaces } from '../services/agentWorkspace';
 import { listRemoteFiles, searchRemote, statRemote } from '../features/file-transfer/api';
 import FilePreview from '../features/file-transfer/FilePreview';
 import type { EndpointOption } from '../features/file-transfer/FileTransferWorkspace';
-import { useI18n } from '../i18n';
+import { useI18n, useWorkflowLocale } from '../i18n';
+import { projectDisplayName, taskDisplayName } from './displayNames';
 import { toDisplayError } from '../utils/displayError';
 import type { AllClusterJobsEntry } from '../hooks/useAllClusterJobs';
 import { openTask, type LabTask, useLab } from './store';
@@ -103,13 +104,14 @@ function RunningOverviewPill({
   const pendingJobs = clusters.reduce((sum, c) => sum + c.pending, 0);
   const hasActivity = activeTasks.length > 0 || runningJobs > 0 || pendingJobs > 0;
 
-  const projectNameOf = (id: string) => projects.find(p => p.id === id)?.name || '';
+  const isEnglish = useWorkflowLocale() === 'en-US';
+  const projectNameOf = (id: string) => projectDisplayName(projects.find(p => p.id === id), isEnglish);
 
   const label = hasActivity
     ? [
-        activeTasks.length > 0 ? `${activeTasks.length} 任务` : '',
-        runningJobs > 0 ? `${runningJobs} 运行` : '',
-        pendingJobs > 0 ? `${pendingJobs} 排队` : '',
+        activeTasks.length > 0 ? (isEnglish ? `${activeTasks.length} task${activeTasks.length === 1 ? '' : 's'}` : `${activeTasks.length} 任务`) : '',
+        runningJobs > 0 ? `${runningJobs} ${isEnglish ? 'running' : '运行'}` : '',
+        pendingJobs > 0 ? `${pendingJobs} ${isEnglish ? 'pending' : '排队'}` : '',
       ].filter(Boolean).join(' · ')
     : '运行概览';
 
@@ -157,7 +159,7 @@ function RunningOverviewPill({
                     >
                       <span className={`lab-running-item-dot is-${item.status}`} />
                       <span className="lab-running-item-main">
-                        <b>{item.title || '未命名任务'}</b>
+                        <b data-user-content="true">{taskDisplayName(item.title || '未命名任务', isEnglish)}</b>
                         <small>
                           {item.status === 'running' ? '进行中' : '等待输入'}
                           {projectNameOf(item.projectId) ? ` · ${projectNameOf(item.projectId)}` : ''}
@@ -193,7 +195,8 @@ function RunningOverviewPill({
                         <small>
                           {cluster.error
                             ? `状态获取失败`
-                            : `运行 ${cluster.running} · 排队 ${cluster.pending}${cluster.scheduler ? ` · ${cluster.scheduler}` : ''}`}
+                            : (isEnglish ? `Running: ${cluster.running} · Pending: ${cluster.pending}` : `运行 ${cluster.running} · 排队 ${cluster.pending}`)
+                              + (cluster.scheduler ? ` · ${cluster.scheduler}` : '')}
                         </small>
                       </span>
                       <ArrowUpRight size={13} />
@@ -247,6 +250,8 @@ export function LabHeader({
   const { state, setState, layout, panelsOpen, togglePanels } = useLab();
   const task = state.tasks.find(item => item.id === state.taskId) ?? state.tasks[0];
   const project = state.projects.find(item => item.id === task?.projectId);
+  const isEnglish = useWorkflowLocale() === 'en-US';
+  const projectName = projectDisplayName(project, isEnglish);
   const update = (patch: Partial<LabTask>) => setState(current => ({
     ...current,
     tasks: current.tasks.map(item => item.id === task.id
@@ -273,7 +278,7 @@ export function LabHeader({
           {onBackToChat && (
             <button type="button" className="lab-header-back" onClick={onBackToChat}>
               <ArrowLeft size={13} />
-              <span>返回任务：{task?.title || '未命名任务'}</span>
+              <span data-user-content="true">{isEnglish ? 'Back to task: ' : '返回任务：'}{taskDisplayName(task?.title || '未命名任务', isEnglish)}</span>
             </button>
           )}
         </div>
@@ -354,12 +359,12 @@ export function LabHeader({
     <header className="lab-header">
       <div className="lab-breadcrumb">
         <Folder size={15} />
-        <span className="lab-breadcrumb-project" title={project?.name}>{project?.name}</span>
+        <span className="lab-breadcrumb-project" data-user-content="true" title={projectName}>{projectName}</span>
         <ChevronRight size={13} />
         <input
           aria-label="任务名称"
           placeholder="未命名任务"
-          value={task?.title ?? ''}
+          value={taskDisplayName(task?.title, isEnglish)}
           onChange={event => update({ title: event.target.value })}
         />
       </div>
@@ -1051,7 +1056,7 @@ const LabPanels = memo(function LabPanels({
                           }));
                         }}
                       />
-                      <span>{item.text}</span>
+                      <span data-user-content="true">{item.text}</span>
                     </label>
                     <button
                       type="button"
@@ -1269,7 +1274,7 @@ const LabPanels = memo(function LabPanels({
                               }
                             }}
                           >
-                            <b>{entry.name}</b>
+                            <b data-user-content="true">{entry.name}</b>
                             <small>
                               {isDir ? '文件夹 · 点击进入' : (formatCompactSize(entry.size) || '文件')}
                             </small>
@@ -1348,10 +1353,10 @@ const LabPanels = memo(function LabPanels({
                             }
                           }}
                         >
-                          <b>{file.name}</b>
+                          <b data-user-content="true">{file.name}</b>
                           <small>
                             {file.local ? '本地' : file.endpoint?.label || '来源集群未连接'}
-                            {scope === 'project' && ` · ${file.taskTitle}`}
+                            {scope === 'project' && ` · ${taskDisplayName(file.taskTitle, isEnglish)}`}
                           </small>
                         </button>
                         {available && (
@@ -1400,7 +1405,7 @@ const LabPanels = memo(function LabPanels({
               )}
               {(resultTab === 'workdir' ? filteredWorkDirEntries.length : results.length) > resultLimit && (
                 <button type="button" className="lab-text-button" onClick={() => setResultLimit(limit => limit + 40)}>
-                  显示更多（剩余 {(resultTab === 'workdir' ? filteredWorkDirEntries.length : results.length) - resultLimit}）
+                  {isEnglish ? 'Show more (' : '显示更多（剩余 '}{(resultTab === 'workdir' ? filteredWorkDirEntries.length : results.length) - resultLimit}{isEnglish ? ' remaining)' : '）'}
                 </button>
               )}
               {previewBusy && <p className="lab-empty" role="status">正在读取文件信息…</p>}
@@ -1469,7 +1474,7 @@ const LabPanels = memo(function LabPanels({
                             onClick={() => (onSelectRunningTask ? onSelectRunningTask(item.id) : openTask(item.id))}
                           >
                             <span className={`lab-running-item-dot is-${item.status}`} />
-                            <span className="truncate">{item.title || '未命名任务'}</span>
+                            <span data-user-content="true" className="truncate">{taskDisplayName(item.title || '未命名任务', isEnglish)}</span>
                           </button>
                         </li>
                       ))}
@@ -1493,7 +1498,7 @@ const LabPanels = memo(function LabPanels({
                 <button type="button" aria-pressed={notesPreview} onClick={() => setNotesPreview(true)}>预览</button>
               </div>
               {notesPreview ? (
-                task.notes.trim() ? <MarkdownPreview text={task.notes} /> : <p className="lab-panel-empty">还没有笔记。</p>
+                task.notes.trim() ? <div data-user-content="true"><MarkdownPreview text={task.notes} /></div> : <p className="lab-panel-empty">还没有笔记。</p>
               ) : (
                 <textarea
                   aria-label="任务笔记"
@@ -1622,7 +1627,7 @@ const LabPanels = memo(function LabPanels({
                   className="lab-text-button"
                   onClick={() => setSkillLimit(limit => limit + 80)}
                 >
-                  显示更多技能（剩余 {filteredSkills.length - skillLimit}）
+                  {isEnglish ? `Show more skills (${filteredSkills.length - skillLimit} remaining)` : `显示更多技能（剩余 ${filteredSkills.length - skillLimit}）`}
                 </button>
               )}
             </div>

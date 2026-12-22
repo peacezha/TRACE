@@ -456,8 +456,10 @@ export function searchSkillIndex(
 // native runner and both routing paths. Ordinary text quoting a skill stays intact.
 export function parseSkillRequest(query: string) {
   const selected = new Map<string, { source: string; filename: string }>();
-  const referenceLine = /^参考技能「(system|user|imported|cluster|lsf|donau):([^」\r\n]{1,1000})」[ \t]*\r?$/gm;
-  const text = query.replace(referenceLine, (_, source, filename) => {
+  const referenceLine = /^(?:参考技能「(system|user|imported|cluster|lsf|donau):([^」\r\n]{1,1000})」|Use skill “(system|user|imported|cluster|lsf|donau):([^”\r\n]{1,1000})”)[ \t]*\r?$/gm;
+  const text = query.replace(referenceLine, (_, zhSource, zhFile, enSource, enFile) => {
+    const source = zhSource ?? enSource;
+    const filename = zhFile ?? enFile;
     if (selected.size < 3) selected.set(`${source}:${filename}`, { source, filename });
     return '';
   }).trim();

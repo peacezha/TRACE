@@ -1,9 +1,11 @@
+import { useWorkflowText } from '../../i18n';
 import { useState, useRef } from 'react';
 import { Maximize2, Download, Loader2 } from 'lucide-react';
 import type { CardProps } from './RendererRegistry';
 import { INLINE_SIZE_THRESHOLD, buildFileViewUrl } from './ContentFetcher';
 
 export default function ImageCard({ content, onExpand }: CardProps) {
+  const t = useWorkflowText();
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState(false);
   const imgRef = useRef<HTMLImageElement>(null);
@@ -28,7 +30,7 @@ export default function ImageCard({ content, onExpand }: CardProps) {
           <span className="text-[10px] text-scholar-400">{(content.metadata.size / 1024).toFixed(0)}KB</span>
         </div>
         <div className="text-xs text-scholar-400 text-center py-4">
-          图片加载失败
+          {t('图片加载失败')}
         </div>
       </div>
     );
@@ -49,7 +51,7 @@ export default function ImageCard({ content, onExpand }: CardProps) {
             type="button"
             onClick={onExpand}
             className="p-1 text-scholar-400 hover:text-scholar-100 hover:bg-scholar-800 rounded"
-            aria-label="放大图片"
+            aria-label={t('放大图片')}
           >
             <Maximize2 className="w-3.5 h-3.5" />
           </button>
@@ -62,7 +64,7 @@ export default function ImageCard({ content, onExpand }: CardProps) {
               a.click();
             }}
             className="p-1 text-scholar-400 hover:text-scholar-100 hover:bg-scholar-800 rounded"
-            aria-label="下载图片"
+            aria-label={t('下载图片')}
           >
             <Download className="w-3.5 h-3.5" />
           </button>
@@ -74,7 +76,7 @@ export default function ImageCard({ content, onExpand }: CardProps) {
           onClick={() => setLoaded(true)}
           className="w-full py-8 text-center text-xs text-scholar-400 bg-scholar-950 rounded hover:bg-scholar-800 transition-colors"
         >
-          点击加载图片 ({(content.metadata.size / 1024).toFixed(0)}KB)
+          {t('点击加载图片')} ({(content.metadata.size / 1024).toFixed(0)}KB)
         </button>
       ) : (
         <div className="relative bg-scholar-950 border border-scholar-700/60 rounded overflow-hidden">

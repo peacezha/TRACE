@@ -1,3 +1,4 @@
+import { useWorkflowLocale } from '../../i18n';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { renderAsync } from 'docx-preview';
@@ -60,6 +61,7 @@ export function buildSafeHtmlPreviewDocument(
   return injectHtmlReportHead(html, htmlReportHead(allowScripts, resolved));
 }
 export function HtmlPreview({ html, name }: { html: string; name: string }) {
+  const english = useWorkflowLocale() === 'en-US';
   const [allowScripts, setAllowScripts] = useState(false);
   const document = useMemo(
     () => buildSafeHtmlPreviewDocument(html, allowScripts),
@@ -74,7 +76,7 @@ export function HtmlPreview({ html, name }: { html: string; name: string }) {
         </button>
       </div>
       <iframe
-        title={`HTML 预览 ${name}`}
+        title={english ? `HTML preview of ${name}` : `HTML 预览 ${name}`}
         srcDoc={document}
         sandbox={allowScripts ? 'allow-scripts' : ''}
         referrerPolicy="no-referrer"
@@ -94,7 +96,7 @@ export function MediaPreview({ base64, mime, kind, name }: {
   return (
     <div className={`preview-media-reader preview-media-${kind}`}>
       {error && (
-        <div className="preview-error">当前系统缺少播放“{name}”所需的解码器，可使用右上角的本机软件打开</div>
+        <div className="preview-error">当前系统缺少播放“<span data-user-content="true">{name}</span>”所需的解码器，可使用右上角的本机软件打开</div>
       )}
       {kind === 'audio' ? (
         <audio controls preload="metadata" src={source} onError={() => setError(true)} data-testid="audio-preview" />
@@ -106,7 +108,7 @@ export function MediaPreview({ base64, mime, kind, name }: {
 }
 
 export function MarkdownPreview({ text }: { text: string }) {
-  return <article className="preview-markdown"><ReactMarkdown>{text}</ReactMarkdown></article>;
+  return <article data-user-content="true" className="preview-markdown"><ReactMarkdown>{text}</ReactMarkdown></article>;
 }
 
 export function TextPreview({ text, truncated, lineLimit }: {
@@ -168,7 +170,7 @@ export function SheetPreview({ bytes, text }: { bytes?: Uint8Array; text?: strin
       <div className="preview-sheet-tabs" role="tablist" aria-label="工作表">
         {workbook.SheetNames.map(sheet => (
           <button
-            key={sheet}
+            key={sheet} data-user-content="true"
             type="button"
             role="tab"
             aria-selected={sheet === activeSheet}
@@ -178,7 +180,7 @@ export function SheetPreview({ bytes, text }: { bytes?: Uint8Array; text?: strin
           </button>
         ))}
       </div>
-      <div className="preview-sheet-scroll">
+      <div data-user-content="true" className="preview-sheet-scroll">
         <table>
           <tbody>
             {rows.map((row, rowIndex) => (
@@ -211,7 +213,7 @@ export function DocxPreview({ bytes }: { bytes: Uint8Array }) {
     }).catch(cause => setError(cause instanceof Error ? cause.message : String(cause)));
   }, [bytes]);
   if (error) return <div role="alert" className="preview-error">DOCX 解析失败：{error}</div>;
-  return <div ref={host} className="preview-docx" data-testid="docx-preview" />;
+  return <div data-user-content="true" ref={host} className="preview-docx" data-testid="docx-preview" />;
 }
 
 export function PdfPreview({ bytes }: { bytes: Uint8Array }) {

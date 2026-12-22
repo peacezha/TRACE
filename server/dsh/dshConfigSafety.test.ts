@@ -2,9 +2,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { TEAM_DEEPSEEK_MARKER } from '../../shared/aiProviderConfig';
 import { normalizeAIProfile, resolveOpenAIEndpoint } from '../ai/providerAdapters';
 import {
   DEFAULT_DEEPSEEK_BASE_URL,
+  dshDeepSeekEnvironment,
   normalizeDeepSeekBaseUrl,
   redactDshSensitiveText,
   repairInvalidDeepSeekBaseUrlSetting,
@@ -17,6 +19,14 @@ afterEach(() => {
 });
 
 describe('dshConfigSafety', () => {
+  it.each([DEFAULT_DEEPSEEK_BASE_URL, 'https://gateway.example/v1'])('blocks team credentials in DSH launch and resume for %s', endpoint => {
+    expect(dshDeepSeekEnvironment(endpoint, TEAM_DEEPSEEK_MARKER)).toBeUndefined();
+    expect(dshDeepSeekEnvironment(endpoint, ' ' + TEAM_DEEPSEEK_MARKER + ' ')).toBeUndefined();
+    expect(dshDeepSeekEnvironment(endpoint, 'personal-test-key')).toEqual({
+      DEEPSEEK_BASE_URL: endpoint, DEEPSEEK_API_KEY: 'personal-test-key',
+    });
+  });
+
   it.each([
     undefined, '', '   ', 'https://api.deepseek.com', 'https://API.DEEPSEEK.COM:443/v1/',
     'https://api.deepseek.com/v1/chat/completions', 'https://api.deepseek.com/chat/completions/',
