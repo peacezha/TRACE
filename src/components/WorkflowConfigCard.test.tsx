@@ -73,37 +73,59 @@ describe('WorkflowConfigCard', () => {
     expect(screen.queryByText('确认运行')).not.toBeInTheDocument();
   });
 
-  it('确认运行：先校验必填，再创建正式运行并提交执行协议', async () => {
+  it('确认运行：留空参数可直接启动并留在当前对话保留上下文；填齐参数则开专属对话', async () => {
     vi.mocked(listWorkflows).mockResolvedValueOnce([makeWorkflow()]);
     const onSendMessage = vi.fn();
     render(<WorkflowConfigCard workflowId="wf-test" sessionId="s1" onSendMessage={onSendMessage} />);
     const confirm = await screen.findByText('确认运行');
+    expect(screen.getByText(/项路径\/参数未填，可直接确认运行/)).toBeInTheDocument();
 
-    // 数据目录未选 → 阻断
+    // 数据目录与必填参数留空 → 直接创建运行并留在当前对话，由 AI 结合上下文与历史记录推断确认
     fireEvent.click(confirm);
-    expect(onSendMessage).not.toHaveBeenCalled();
-    expect(screen.getByText(/请先选择要处理的数据/)).toBeInTheDocument();
+    await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(1));
+    const deferredMessage = onSendMessage.mock.calls[0][0] as string;
+    expect(deferredMessage).toContain('[TRACE_WORKFLOW_RUN]');
+    expect(deferredMessage).toContain('尚未在表单中填写');
+    expect(deferredMessage).toContain('INPUT_DIR');
+    expect(onSendMessage.mock.calls[0][1]).toEqual({ dedicatedConversation: false, preserveContext: true });
+    expect(await screen.findByText('已发起运行')).toBeInTheDocument();
 
-    // 手动输入数据目录；必填 path 参数仍空 → 阻断
+    // 填齐数据与全部必填参数 → 开专属对话；填写非法数值时仍做格式校验阻断
+    cleanup();
+    vi.clearAllMocks();
+    vi.mocked(listWorkflows).mockResolvedValueOnce([makeWorkflow({
+      params: [
+        { name: 'INPUT_DIR', label: '输入目录', type: 'path' },
+        { name: 'QUEUE', label: '队列', type: 'select', options: ['normal', 'smp'], defaultValue: 'normal' },
+        { name: 'THREADS', label: '线程数', type: 'number', min: 1, max: 32, defaultValue: '8' },
+      ],
+    })]);
+    const onSendFull = vi.fn();
+    render(<WorkflowConfigCard workflowId="wf-test" sessionId="s1" onSendMessage={onSendFull} />);
+    await screen.findByText('确认运行');
+
+    // 填非法范围 → 阻断
+    fireEvent.change(screen.getByDisplayValue('8'), { target: { value: '999' } });
+    fireEvent.click(screen.getByText('确认运行'));
+    expect(onSendFull).not.toHaveBeenCalled();
+    expect(screen.getByText(/线程数不能大于 32/)).toBeInTheDocument();
+
+    // 改回合法值并填齐输入目录与参数 → 创建运行并开专属对话
+    fireEvent.change(screen.getByDisplayValue('999'), { target: { value: '8' } });
     const pathInput = screen.getByPlaceholderText('或手动输入计算资源路径后回车');
     fireEvent.change(pathInput, { target: { value: '/data/fastq' } });
     fireEvent.keyDown(pathInput, { key: 'Enter' });
-    fireEvent.click(screen.getByText('确认运行'));
-    expect(screen.getByText(/参数未填写.*输入目录/)).toBeInTheDocument();
-
-    // 填上必填参数 → 创建运行并提交协议
     fireEvent.change(screen.getByPlaceholderText('INPUT_DIR'), { target: { value: '/data/fastq' } });
     fireEvent.click(screen.getByText('确认运行'));
-    await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(onSendFull).toHaveBeenCalledTimes(1));
     expect(createWorkflowRun).toHaveBeenCalledWith('wf-test', expect.objectContaining({
       inputs: ['/data/fastq'],
       params: expect.objectContaining({ INPUT_DIR: '/data/fastq', QUEUE: 'normal', THREADS: '8' }),
     }), 's1');
-    const message = onSendMessage.mock.calls[0][0] as string;
+    const message = onSendFull.mock.calls[0][0] as string;
     expect(message).toContain('[TRACE_WORKFLOW_RUN]');
     expect(message).toContain('run-card-001');
-    // 确认运行 → 告知 App 开该次运行专属的对话
-    expect(onSendMessage.mock.calls[0][1]).toEqual({ dedicatedConversation: true });
+    expect(onSendFull.mock.calls[0][1]).toEqual({ dedicatedConversation: true });
     expect(await screen.findByText('已发起运行')).toBeInTheDocument();
   });
 

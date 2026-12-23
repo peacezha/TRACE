@@ -308,7 +308,11 @@ export const panelCopy: Record<string, string> = {
   "· 用户已修改": "· Edited",
   "保存会影响尚未提交的步骤或失败后的重试；已经提交到 LSF/Slurm 的作业不会被中途改写。": "Changes affect pending steps and retries. Jobs already submitted to LSF or Slurm keep their original scripts.",
   "(暂无日志输出)": "(No log output yet)",
-  "5s 自动刷新": "Refresh every 5s"
+  "5s 自动刷新": "Refresh every 5s",
+  "可留空由 AI 对话确认": "optional — AI can infer & confirm in chat",
+  "对话可确认": "Confirm in chat",
+  "交给 AI 在对话中确认并运行": "Infer & confirm with AI in chat",
+  "进入对话由 AI 结合上下文与历史记录推断并确认留空项": "Continue to chat so AI can infer missing values from context and history and confirm with you"
 };
 
 export function translatePanelDynamic(value: string, t: (s: string) => string): string | undefined {
@@ -327,6 +331,9 @@ export function translatePanelDynamic(value: string, t: (s: string) => string): 
     return `${labels[m[1]]} — ${t(m[2])}`;
   }
   if ((m = value.match(/^校验「(.+)」失败：(.+)$/))) return `Could not validate ${t(m[1])} — ${t(m[2])}`;
+  if ((m = value.match(/^有 (\d+) 项路径\/参数未填，可直接启动——AI 会结合对话上下文与历史记录推断并在对话中向你确认。$/))) {
+    return `${m[1]} path/parameter field${m[1] === '1' ? '' : 's'} left blank — you can still run now and AI will infer candidates from chat context and run history to confirm with you.`;
+  }
   if ((m = value.match(/^步骤 (\d+)：(.+?)未填写$/))) return `Step ${m[1]} — ${t(m[2])} is required`;
   if ((m = value.match(/^步骤 (\d+)：(.+)$/))) return `Step ${m[1]} — ${t(m[2])}`;
   if ((m = value.match(/^等 (\d+) 个文件$/))) return `and ${m[1]} other files`;

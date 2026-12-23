@@ -160,4 +160,15 @@ describe('WorkflowPreflightCard 操作', () => {
     ]), { busy: true });
     expect(screen.getByText('全部解决后重新检查').closest('button')).toBeDisabled();
   });
+
+  it('含 deferToChat 缺项且无 blocker 时展示「对话可确认」标签与「交给 AI 在对话中确认并运行」按钮', () => {
+    const props = renderCard(makeReport([
+      { kind: 'param', name: 'KALLISTO_INDEX', label: 'Kallisto 索引', message: '尚未填写', severity: 'warn', deferToChat: true },
+    ]));
+    expect(screen.getByText('对话可确认')).toBeInTheDocument();
+    const handoffBtn = screen.getByText('交给 AI 在对话中确认并运行').closest('button')!;
+    expect(handoffBtn).not.toBeDisabled();
+    fireEvent.click(handoffBtn);
+    expect(props.onRunAnyway).toHaveBeenCalledTimes(1);
+  });
 });

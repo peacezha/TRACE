@@ -2897,8 +2897,13 @@ app.post('/api/ai/stream', async (req, res) => {
         }
       }
     }
+    // 若正式流程是在已有对话中发起（例如用户留空参数、希望 AI 结合上文上下文推断），
+    // 保留发起点之前的最近 8 条消息，避免丢掉用户刚刚讨论过的数据路径和参数线索。
+    const priorWorkflowMessages = workflowStartIndex > 0
+      ? rawMessages.slice(Math.max(0, workflowStartIndex - 8), workflowStartIndex)
+      : [];
     const contextMessages = workflowStartIndex >= 0
-      ? rawMessages.slice(workflowStartIndex).slice(-16)
+      ? [...priorWorkflowMessages, ...rawMessages.slice(workflowStartIndex).slice(-12)]
       : fullConversationMessages;
     console.log(
       '[AI:%s] input messages=%d chars=%d',
@@ -3170,18 +3175,36 @@ app.post('/api/ai/stream', async (req, res) => {
 
       // 正式流程已经绑定独立 RUN 与用户选择的输入；不再注入或刷新通用集群快照。
       const clusterSnapshot = workflowRunContext ? undefined : getClusterSnapshotForAi(sessionId!);
-      // 成品流程本身已把参数、脚本和进度写进 RUN/run.json。这里不再把整段
-      // 历史/流程说明重新投入模型，只保留本轮用户补充；权威状态由 runner 定点读取。
+      // 成品流程本身已把参数、脚本和进度写进 RUN/run.json。
+      // 但若启动消息里包含“留空待由 AI 结合上下文与历史记录推断确认”的参数列表，
+      // 保留完整指令文本，避免被通用执行话术覆盖导致跳过确认。
+      const hasDeferredParams = /尚未在表单中填写|结合上下文、历史记录|待用户指定路径/.test(query);
       const workflowTurnText = parseWorkflowExecutionContext(query)
-        ? '开始或继续当前结构化流程；直接从 RUN/run.json 的当前未完成步骤执行。'
+        ? (hasDeferredParams
+          ? query.slice(-2_500)
+          : '开始或继续当前结构化流程；直接从 RUN/run.json 的当前未完成步骤执行。')
         : query.slice(-2_000);
       const workflowTurnMode = workflowRunContext
         ? classifyWorkflowTurn(workflowTurnText)
         : undefined;
+      // 保留至多 12 条（含发起前上下文）并控制单条长度，既能读到上文路径线索又不撑爆上下文预算。
       const workflowConversationMessages = contextMessages
         .filter(message => message.role === 'user' || message.role === 'assistant')
-        .slice(-6)
-        .map(message => ({ role: message.role as 'user' | 'assistant', content: message.content }));
+        .slice(-12)
+        .map(message => ({
+          role: message.role as 'user' | 'assistant',
+          content: message.content.length > 2_000 ? `${message.content.slice(0, 1_900)}\n...(已截断)` : message.content,
+        }));
+      const structuredMemoryFallback = persistedConversationMemory.structuredMemory
+        ? [
+            persistedConversationMemory.structuredMemory.task,
+            ...persistedConversationMemory.structuredMemory.keyFacts.slice(0, 6).map(f => `[${f.category}] ${f.fact}`),
+            ...persistedConversationMemory.structuredMemory.decisions.slice(0, 4).map(d => `${d.what}${d.why ? `（${d.why}）` : ''}`),
+          ].filter(Boolean).join('\n')
+        : '';
+      const workflowPriorContextSummary = effectiveConversationSummary
+        || structuredMemoryFallback
+        || undefined;
       const agentMessages = workflowRunContext
         ? [
             languageInstruction,
@@ -3270,6 +3293,7 @@ app.post('/api/ai/stream', async (req, res) => {
         },
         home: s.home,
         workflowRun: workflowRunContext,
+        workflowPriorContextSummary,
         scheduler: s.cluster.scheduler,
         moduleAvailable: s.cluster.moduleAvailable,
         installers: s.cluster.installers,

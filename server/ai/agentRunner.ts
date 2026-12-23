@@ -18,6 +18,8 @@ import { installSkillFromSource } from './skillInstaller';
 import { extractSubmittedJobIds, isSubmissionCommand } from '../dsh/jobAgentBindings';
 import { loadWorkflows } from '../workflows/workflowStore';
 import { readWorkflowRun, updateWorkflowRun } from '../workflows/workflowRunService';
+import { readIndexedWorkflowRuns } from '../workflows/workflowRunIndex';
+import type { WorkflowRun } from '../../shared/workflowRun';
 import { clusterCommandDirectory, TurnCommandGuard } from './turnCommandGuard';
 import { classifyCommandRisk, isCatastrophicCommand, isJobTerminationCommand, type CommandRisk } from './commandSafety';
 import { AgentPlanState, type AgentExecutionPlan } from './agentPlanState';
@@ -509,6 +511,8 @@ export interface AgentCtx {
   largeTask?: boolean;
   /** 由服务端从正式流程消息中解析，不能由模型自行扩大或改写。 */
   workflowRun?: WorkflowExecutionContext;
+  /** 启动正式流程前从原对话/任务提炼的简明上下文线索（用于推断留空路径与参数）。 */
+  workflowPriorContextSummary?: string;
   /** 正式流程内的本轮意图：inspect 只允许查询，不推进或修改流程。 */
   workflowTurnMode?: 'execute' | 'inspect';
   /** 提交回执出现时立即交给后台监控，覆盖短作业跨轮询窗口的情况。 */
@@ -951,12 +955,108 @@ async function loadCurrentWorkflowStepPacket(
   };
 }
 
+export interface WorkflowParameterResolutionContext {
+  unresolvedItems: string[];
+  recentRunHints?: string[];
+  priorSummary?: string;
+}
+
+/** 提取本次运行当前尚未确定的参数/占位符（脚本内 TRACE_REVIEW_REQUIRED、{{PARAM}} 或消息里声明的留空项）。 */
+export function detectUnresolvedWorkflowItems(
+  run: WorkflowRun | null | undefined,
+  stepPacket: Record<string, unknown> | null | undefined,
+  lastUserText: string,
+): string[] {
+  const items: string[] = [];
+  const seen = new Set<string>();
+  const add = (value: string) => {
+    const clean = value.trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    items.push(clean);
+  };
+  const script = typeof stepPacket?.script === 'string' ? stepPacket.script : '';
+  for (const match of script.matchAll(/\{\{\s*([\w.-]+)\s*\}\}/g)) {
+    add(`占位符参数 ${match[1]}`);
+  }
+  const reviewMatch = script.match(/TRACE_REVIEW_REQUIRED[^:\n：]*[:：]\s*([^\n]+)/);
+  if (reviewMatch?.[1] && !/not a runnable script|不是可直接运行的脚本/i.test(reviewMatch[1])) {
+    for (const token of reviewMatch[1].split(/[,，、\s]+/).map(s => s.trim()).filter(Boolean)) {
+      if (/^[A-Za-z0-9_.-]+$/.test(token)) add(`占位符参数 ${token}`);
+    }
+  }
+  if (/尚未在表单中填写/.test(lastUserText)) {
+    for (const line of lastUserText.split(/\r?\n/)) {
+      const bullet = line.match(/^\s*-\s+(.+)$/);
+      if (bullet?.[1]) add(bullet[1]);
+    }
+  }
+  if (run && (!Array.isArray(run.config?.inputs) || run.config.inputs.length === 0)
+    && /INPUT_DIR/.test(script) && !(run.config?.params?.INPUT_DIR ?? '').trim()) {
+    add('输入数据目录 (INPUT_DIR)');
+  }
+  return items;
+}
+
+/** 从近期索引过的正式流程运行中提炼历史路径与参数候选，供 AI 在对话中推断并请用户判断。 */
+export function summarizeWorkflowRunHistory(
+  runs: readonly WorkflowRun[],
+  currentWorkflowId: string,
+  currentRunId: string,
+): { lines: string[]; candidatePaths: string[] } {
+  const others = runs.filter(item => item.runId !== currentRunId);
+  const sameWorkflow = others.filter(item => item.workflowId === currentWorkflowId).slice(0, 4);
+  const otherWorkflows = others.filter(item => item.workflowId !== currentWorkflowId).slice(0, 3);
+  const selected = [...sameWorkflow, ...otherWorkflows];
+  const lines: string[] = [];
+  const candidatePaths: string[] = [];
+  const seenPaths = new Set<string>();
+  const recordPath = (raw: string) => {
+    const trimmed = raw.trim();
+    if (!trimmed || !/^(?:\/|~\/)/.test(trimmed) || trimmed.includes('..') || /[\0\r\n]/.test(trimmed)) return;
+    if (seenPaths.has(trimmed) || candidatePaths.length >= 30) return;
+    seenPaths.add(trimmed);
+    candidatePaths.push(trimmed);
+  };
+  for (const run of selected) {
+    const cfg = run.config || { inputs: [], params: {}, stepParams: {}, referenceOverrides: {} };
+    const inputs = (cfg.inputs || []).filter(Boolean).slice(0, 4);
+    inputs.forEach(recordPath);
+    const paramEntries = Object.entries(cfg.params || {})
+      .filter((entry): entry is [string, string] => typeof entry[1] === 'string' && Boolean(entry[1].trim()))
+      .slice(0, 10);
+    paramEntries.forEach(([, value]) => recordPath(value));
+    const refEntries = Object.entries(cfg.referenceOverrides || {})
+      .filter((entry): entry is [string, string] => typeof entry[1] === 'string' && Boolean(entry[1].trim()))
+      .slice(0, 6);
+    refEntries.forEach(([, value]) => recordPath(value));
+    const stepEntries = Object.entries(cfg.stepParams || {}).flatMap(([step, values]) =>
+      Object.entries(values || {})
+        .filter((entry): entry is [string, string] => typeof entry[1] === 'string' && Boolean(entry[1].trim()))
+        .map(([k, v]) => {
+          recordPath(v);
+          return `step${step}.${k}=${v}`;
+        }),
+    ).slice(0, 6);
+    const bits: string[] = [];
+    if (inputs.length) bits.push(`inputs=[${inputs.join(', ')}]`);
+    if (paramEntries.length) bits.push(`params={${paramEntries.map(([k, v]) => `${k}=${v}`).join(', ')}}`);
+    if (refEntries.length) bits.push(`refs={${refEntries.map(([k, v]) => `${k}=${v}`).join(', ')}}`);
+    if (stepEntries.length) bits.push(`stepParams={${stepEntries.join(', ')}}`);
+    if (bits.length === 0) continue;
+    const tag = run.workflowId === currentWorkflowId ? '同流程历史' : `其他流程(${run.workflowName})`;
+    lines.push(`- [${tag} · ${run.runId} · ${run.status}] ${bits.join(' | ')}`);
+  }
+  return { lines, candidatePaths };
+}
+
 export function buildWorkflowExecutorPrompt(
   config: AgentRuntimeConfig,
   workflow: WorkflowExecutionContext,
   run: any,
   locale: 'zh-CN' | 'en-US' = 'zh-CN',
   currentStepPacket?: Record<string, unknown> | null,
+  parameterResolution?: WorkflowParameterResolutionContext | null,
 ): string {
   const language = locale === 'en-US'
     ? 'Use concise English for user-facing text. Keep commands, paths, directory names, filenames, tool output, and scientific identifiers unchanged — never translate or paraphrase them.'
@@ -996,10 +1096,21 @@ FAILED RECOVERY MODE - 本轮的首要任务是诊断失败并恢复流程:
 6. 确认无法恢复时：update_workflow_run(status=failed, error=精确原因与已排除的可能性)，本轮随之结束。
 `
     : '';
+  const paramResolutionSection = parameterResolution && parameterResolution.unresolvedItems.length > 0
+    ? `
+PARAMETER RESOLUTION MODE - 本次流程有留空路径/参数，先在对话中推断并请用户确认再执行:
+1. 用户有意在表单中留空了以下项，希望你在对话里结合上下文与历史记录帮其判断：
+${parameterResolution.unresolvedItems.map(item => `   - ${item}`).join('\n')}
+2. 先读取上文对话消息${parameterResolution.priorSummary ? '、下方 PRIOR CONVERSATION SUMMARY' : ''}${parameterResolution.recentRunHints?.length ? ' 以及下方 RECENT WORKFLOW RUN HISTORY' : ''}，从中推断最可能的候选路径与参数值。
+3. 如上下文或历史记录给出了候选路径，可先用 1–2 条轻量只读命令（如 test -e / ls -ld）核实候选路径在集群上确实存在；严禁大范围递归扫描（禁止 find /）。
+4. 在执行任何含 TRACE_REVIEW_REQUIRED 或未解析 {{PARAM}} 的步骤脚本前，必须调用 ask_user（多个独立待定项合并放进一次 ask_user.questions）向用户展示推断依据与 2–4 个具体选项（首个为推荐项并写明来源：如来自上文对话 / 来自历史运行 / 手动指定其他路径），由用户判断确认。不要因为表单留空而拒跑或直接报错退出。
+5. 用户确认后，先调用 update_workflow_run(runDir, config={ inputs, params, stepParams, referenceOverrides }) 把确认结果原子写回 run.json、workspace.json 并自动重渲染所有待执行步骤脚本（code/step-NN.sh），再继续执行当前步骤。
+${parameterResolution.priorSummary ? `\nPRIOR CONVERSATION SUMMARY:\n${parameterResolution.priorSummary}\n` : ''}${parameterResolution.recentRunHints?.length ? `\nRECENT WORKFLOW RUN HISTORY (for candidate inference only; verify & confirm with user before use):\n${parameterResolution.recentRunHints.join('\n')}\n` : ''}`
+    : '';
   return `You are TRACE's workflow executor. Be practical and follow the user's latest explicit instruction while keeping the saved RUN state consistent.
 
 QUESTION PRESENTATION: Before questions, summarize verified evidence, completed actions, the blocker and recommended next action in normal text or ask_user.context (never private reasoning). Name the target and effect of each option; avoid generic yes/continue. Explain requested repair plans directly. Reuse existing user decisions.
-${envRepairSection}${failedRecoverySection}
+${envRepairSection}${failedRecoverySection}${paramResolutionSection}
 
 The saved RUN state and step scripts are authoritative. Normally continue the current unfinished step. If the user explicitly asks to clean outputs, cancel/replace a job, or rerun an earlier step, carry out that request instead of refusing just because the step was previously completed.
 
@@ -1212,6 +1323,8 @@ export async function runAgent(
   };
   let activeWorkflowRun: any | null = null;
   let initialWorkflowStepPacket: Record<string, unknown> | null = null;
+  let workflowParameterResolution: WorkflowParameterResolutionContext | null = null;
+  let historyCandidatePaths: string[] = [];
   // 环境修复轮判定：本轮开始时 run 就处于 blocked_env（用户点“安装部署/继续”要求
   // 补齐环境）时，停止门不能把“仍是 blocked_env”当成结束信号——安装/构建/下载
   // 需要多轮模型调用才能完成。只有本轮中新进入 blocked_env（新发现缺项或 Agent
@@ -1321,6 +1434,29 @@ export async function runAgent(
       if (turnSignal.aborted) { cb.onDone('__CANCELLED__'); return; }
       cb.onWorkflowRunChanged?.(activeWorkflowRun);
       initialWorkflowStepPacket = await loadCurrentWorkflowStepPacket(ctx, formalWorkflow, activeWorkflowRun);
+      if (!workflowInspection) {
+        const unresolvedItems = detectUnresolvedWorkflowItems(activeWorkflowRun, initialWorkflowStepPacket, lastHumanText);
+        if (unresolvedItems.length > 0) {
+          let recentRunHints: string[] = [];
+          try {
+            const indexed = await readIndexedWorkflowRuns(
+              (cmd, to) => ctx.run(ctx.sid, cmd, to),
+              ctx.home,
+              10,
+            );
+            const summary = summarizeWorkflowRunHistory(indexed, formalWorkflow.workflowId, formalWorkflow.runId);
+            recentRunHints = summary.lines;
+            historyCandidatePaths = summary.candidatePaths;
+          } catch {
+            // 历史索引读取失败不阻断参数推断流程
+          }
+          workflowParameterResolution = {
+            unresolvedItems,
+            recentRunHints,
+            priorSummary: ctx.workflowPriorContextSummary,
+          };
+        }
+      }
     } catch (err: any) {
       const message = err?.message || String(err);
       // RUN 目录/run.json 已被清理或移动：这是终态，不是临时故障。
@@ -1360,7 +1496,14 @@ export async function runAgent(
   const fullSystemPrompt = formalWorkflow
     ? workflowInspection
       ? buildWorkflowInspectorPrompt(formalWorkflow, activeWorkflowRun, ctx.locale, initialWorkflowStepPacket)
-      : buildWorkflowExecutorPrompt(runtimeConfig, formalWorkflow, activeWorkflowRun, ctx.locale, initialWorkflowStepPacket)
+      : buildWorkflowExecutorPrompt(
+          runtimeConfig,
+          formalWorkflow,
+          activeWorkflowRun,
+          ctx.locale,
+          initialWorkflowStepPacket,
+          workflowParameterResolution,
+        )
         + buildSchedulerPromptSection(ctx.scheduler, ctx.locale, {
             hasModule: ctx.moduleAvailable,
             installers: ctx.installers,
@@ -1671,7 +1814,10 @@ export async function runAgent(
                 runDir: formalWorkflow.runDir,
                 home: ctx.home,
                 inputs: activeWorkflowRun?.config?.inputs || [],
-                references: Object.values(activeWorkflowRun?.config?.referenceOverrides || {}),
+                references: [
+                  ...Object.values(activeWorkflowRun?.config?.referenceOverrides || {}).filter((v): v is string => typeof v === 'string'),
+                  ...historyCandidatePaths,
+                ],
                 userAuthorizedPaths: userAuthorizedWorkflowPaths,
                 unrestricted: runtimeConfig.pathPolicy === 'full_access',
               });
@@ -2707,10 +2853,16 @@ export async function runAgent(
         }),
 
         update_workflow_run: tool({
-          description: 'Atomically update workflow/step state after a real state change. Use restartFromStep after an explicit user-requested rerun to reset that step and all later steps. This is the only supported way for the agent to maintain run.json.',
+          description: 'Atomically update workflow/step state or merge user-confirmed config (inputs/params/stepParams/referenceOverrides) into run.json and re-render pending step scripts. Use restartFromStep after an explicit user-requested rerun to reset that step and all later steps. This is the only supported way for the agent to maintain run.json.',
           inputSchema: zodSchema(z.object({
             runDir: z.string(),
             restartFromStep: z.number().int().min(1).optional().describe('Explicitly restart this step and reset it plus all later steps to pending before rerunning.'),
+            config: z.object({
+              inputs: z.array(z.string()).optional(),
+              params: z.record(z.string(), z.string()).optional(),
+              stepParams: z.record(z.string(), z.record(z.string(), z.string())).optional(),
+              referenceOverrides: z.record(z.string(), z.string()).optional(),
+            }).optional().describe('Merge user-confirmed inputs, parameters, step parameters, or reference overrides into run.json and re-render pending code/step-NN.sh scripts.'),
             status: z.enum(['blocked_env', 'running', 'waiting_user', 'waiting_jobs', 'done', 'failed', 'cancelled']).optional(),
             currentStep: z.number().int().min(0).optional(),
             error: z.string().optional(),
@@ -2741,8 +2893,21 @@ export async function runAgent(
               return msg;
             }
             try {
+              const normalizedConfigPatch = input.config ? {
+                ...(input.config.inputs ? { inputs: input.config.inputs } : {}),
+                ...(input.config.params ? { params: input.config.params } : {}),
+                ...(input.config.referenceOverrides ? { referenceOverrides: input.config.referenceOverrides } : {}),
+                ...(input.config.stepParams ? {
+                  stepParams: Object.fromEntries(
+                    Object.entries(input.config.stepParams)
+                      .map(([k, v]) => [Number(k), v] as const)
+                      .filter(([n]) => Number.isInteger(n) && n > 0),
+                  ),
+                } : {}),
+              } : undefined;
               const patch: WorkflowRunPatch = {
                 ...input,
+                config: normalizedConfigPatch,
                 step: input.step ? {
                   ...input.step,
                   // 模型忘记显式回填 evidence 时，把本轮真实命令/输出证据附到
@@ -2759,7 +2924,7 @@ export async function runAgent(
                 ctx.home,
                 input.runDir,
                 patch,
-                { scheduler: ctx.scheduler },
+                { scheduler: ctx.scheduler, clusterJobConfig: ctx.clusterJobConfig },
               );
               activeWorkflowRun = run;
               if (questionGuard.observeRun(run)) blockedQuestions = 0;
@@ -2770,7 +2935,8 @@ export async function runAgent(
               // 轮开始时就 failed 且没被重新断言时，属于恢复轮，停止门放行。
               if (input.status === 'failed' || input.step?.status === 'failed') failedReassertedThisTurn = true;
               cb.onWorkflowRunChanged?.(run);
-              const msg = `运行状态已更新: ${run.status}, step ${run.currentStep}/${run.totalSteps}`;
+              const configNote = normalizedConfigPatch ? '；已写回确认配置并刷新待执行步骤脚本' : '';
+              const msg = `运行状态已更新: ${run.status}, step ${run.currentStep}/${run.totalSteps}${configNote}`;
               cb.onToolResult('update_workflow_run', msg);
               return msg;
             } catch (err: any) {

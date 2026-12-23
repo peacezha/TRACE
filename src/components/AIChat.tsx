@@ -67,6 +67,7 @@ import {
   stripWorkflowRunDetachedMarkers,
   workflowRunIdentity,
 } from '@/shared/workflowExecution';
+import { hasFormalWorkflowRunInMessages } from '../features/workflows/runConversation';
 import { closeSseReader, InterruptedAgentStream, readAgentEvents } from '../services/sseReaderLifecycle';
 import { createStreamTurnBuffer, type ThoughtStep } from '../services/streamThoughtBuffer';
 import { prepareAiRequestBody } from '../services/aiRequestBody';
@@ -180,7 +181,7 @@ interface AIChatProps {
   /** 打开右侧网页栏：http(s) 链接或集群远程 HTML（report.html 等） */
   onOpenWebPanel?: (request: WebPanelRequest) => void;
   /** 启动流程运行：交给 App 开该次运行专属的对话执行（避免串对话）；缺省时回退为当前对话内执行 */
-  onStartWorkflowRun?: (message: string) => void;
+  onStartWorkflowRun?: (message: string, options?: { carryPriorSummary?: boolean }) => void;
   /** 提交前确保对话已入存档并返回 id：后台运行（detached）要凭 conversationId 回写结果 */
   onEnsureConversation?: (messages: Message[]) => Promise<string | null>;
   /** 通知外层工作台刷新后台运行态列表（用于侧栏实时运行徽章与跨对话后台完成同步） */
@@ -2356,8 +2357,19 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
   };
 
   // 使用流程：组合执行指令并直接发送给 AI（用户可在聊天里看到完整指令）；
+  // preserveContext=true（有留空参数需在对话中推断确认）时优先留在当前对话保留上下文；
   // 启动/恢复正式运行（dedicatedConversation）则交给 App 开专属对话，避免串进当前聊天
-  const handleUseWorkflow = useCallback((message: string, options?: { dedicatedConversation?: boolean }) => {
+  const handleUseWorkflow = useCallback((message: string, options?: { dedicatedConversation?: boolean; preserveContext?: boolean }) => {
+    if (options?.preserveContext) {
+      if (hasFormalWorkflowRunInMessages(messagesRef.current) && onStartWorkflowRun) {
+        onStartWorkflowRun(message, { carryPriorSummary: true });
+        return;
+      }
+      setActiveTab('chat');
+      setWfMatches([]);
+      void submitToAI(message, { appendUserMessage: true });
+      return;
+    }
     if (options?.dedicatedConversation && onStartWorkflowRun) {
       onStartWorkflowRun(message);
       return;
@@ -2535,9 +2547,17 @@ export default function AIChat({ isOpen, executeCommand, socket, sessionId, onSk
   const handleOpenWebPanel = useCallback((request: WebPanelRequest) => {
     onOpenWebPanel?.(request);
   }, [onOpenWebPanel]);
-  // 流程配置卡"确认运行"（dedicatedConversation → App 开专属对话）与运行卡"续跑/补齐"
-  // （留在当前对话）共用的提交通路：追加用户消息并触发 AI
-  const sendWorkflowMessage = (text: string, options?: { dedicatedConversation?: boolean }) => {
+  // 流程配置卡"确认运行"（参数齐备时开专属对话；有留空参数需推断确认时优先留在当前对话）
+  // 与运行卡"续跑/补齐"共用的提交通路：追加用户消息并触发 AI
+  const sendWorkflowMessage = (text: string, options?: { dedicatedConversation?: boolean; preserveContext?: boolean }) => {
+    if (options?.preserveContext) {
+      if (hasFormalWorkflowRunInMessages(messagesRef.current) && onStartWorkflowRun) {
+        onStartWorkflowRun(text, { carryPriorSummary: true });
+        return;
+      }
+      void submitToAI(text, { appendUserMessage: true });
+      return;
+    }
     if (options?.dedicatedConversation && onStartWorkflowRun) {
       onStartWorkflowRun(text);
       return;

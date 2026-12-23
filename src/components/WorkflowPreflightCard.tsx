@@ -79,6 +79,7 @@ export default function WorkflowPreflightCard({
   const blockers = report.issues.filter(issue => issue.severity === 'blocker');
   const warns = report.issues.filter(issue => issue.severity === 'warn');
   const hasBlockers = blockers.length > 0;
+  const hasDeferToChat = warns.some(issue => issue.deferToChat);
 
   const pickInto = async (apply: (path: string) => void) => {
     if (!onPickPath) return;
@@ -174,6 +175,9 @@ export default function WorkflowPreflightCard({
             <span className="text-[9px] px-1 rounded bg-scholar-700/50 text-scholar-400 shrink-0">{`${text('步骤')} ${issue.step}`}</span>
           )}
           <span className="text-[11px] text-scholar-200 font-medium truncate">{text(issue.label)}</span>
+          {issue.deferToChat && (
+            <span className="text-[9px] px-1 rounded bg-accent/15 text-accent shrink-0">{text('对话可确认')}</span>
+          )}
           {provisionKind && (
             <button type="button" onClick={() => onProvision(provisionKind, issue.name, issue.message)}
               className="ml-auto text-[10px] text-orange-400 hover:underline shrink-0 flex items-center gap-0.5">
@@ -230,9 +234,9 @@ export default function WorkflowPreflightCard({
           {text('全部解决后重新检查')}
         </button>
         <button type="button" onClick={onRunAnyway} disabled={busy || hasBlockers}
-          title={hasBlockers ? text('必须先解决所有标红问题') : text('明确接受以上警告后继续')}
+          title={hasBlockers ? text('必须先解决所有标红问题') : hasDeferToChat ? text('进入对话由 AI 结合上下文与历史记录推断并确认留空项') : text('明确接受以上警告后继续')}
           className="btn-ghost !text-[11px] !px-3 disabled:opacity-40">
-          {text('仍然开始运行')}
+          {hasDeferToChat ? text('交给 AI 在对话中确认并运行') : text('仍然开始运行')}
         </button>
         <button type="button" onClick={onCancel} disabled={busy}
           className="btn-ghost !text-[11px] !px-3">

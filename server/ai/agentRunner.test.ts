@@ -57,7 +57,9 @@ import {
   buildLocalWorkspacePromptSection,
   buildWorkflowExecutorPrompt,
   buildWorkflowInspectorPrompt,
+  detectUnresolvedWorkflowItems,
   extractUserAuthorizedPaths,
+  summarizeWorkflowRunHistory,
   isPureTransitionalNarration,
   isReasoningCapableModel,
   looksLikeFabricatedToolTranscript,
@@ -230,6 +232,69 @@ describe('lightweight workflow execution mode', () => {
       steps: [{ n: 1, title: '预检', status: 'pending' }],
     });
     expect(running).not.toContain('ENVIRONMENT REPAIR MODE');
+  });
+
+  it('injects PARAMETER RESOLUTION MODE with prior conversation summary and run history when params are unresolved', () => {
+    const unresolved = detectUnresolvedWorkflowItems(
+      {
+        ...workflowRun,
+        workflowName: 'RNA-seq',
+        workflowVersion: 1,
+        revision: 1,
+        status: 'running',
+        startedAt: 1,
+        updatedAt: 1,
+        heartbeatAt: 1,
+        currentStep: 1,
+        totalSteps: 1,
+        config: { inputs: [], params: {}, stepParams: {}, referenceOverrides: {}, skippedSteps: [], stepCommandOverrides: {} },
+        steps: [{ n: 1, stepId: 's1', title: '质控', status: 'pending' }],
+      },
+      { script: '#!/usr/bin/env bash\n# TRACE_REVIEW_REQUIRED: 以下参数尚未确定，请在运行前补齐：INPUT_DIR, REF_FA\nfastqc {{INPUT_DIR}}' },
+      '以下输入或参数尚未在表单中填写：\n- 输入数据目录（FASTQ 目录）',
+    );
+    expect(unresolved).toEqual(expect.arrayContaining([
+      '占位符参数 INPUT_DIR',
+      '占位符参数 REF_FA',
+      '输入数据目录（FASTQ 目录）',
+    ]));
+
+    const history = summarizeWorkflowRunHistory([
+      {
+        runId: 'run-prev', workflowId: workflowRun.workflowId, workflowName: 'RNA-seq', workflowVersion: 1,
+        revision: 2, runDir: '/home/u/trace_lab_flows/rna/03_workspace/runs/run-prev', status: 'done',
+        startedAt: 1, updatedAt: 2, heartbeatAt: 2, currentStep: 1, totalSteps: 1,
+        config: {
+          inputs: ['/public/home/u/wheat_fq'],
+          params: { INPUT_DIR: '/public/home/u/wheat_fq', REF_FA: '/refs/iwgsc_v2.1.fa' },
+          stepParams: {},
+          referenceOverrides: {},
+          skippedSteps: [],
+          stepCommandOverrides: {},
+        },
+        steps: [],
+      },
+    ], workflowRun.workflowId, workflowRun.runId);
+    expect(history.lines[0]).toContain('/public/home/u/wheat_fq');
+    expect(history.candidatePaths).toContain('/refs/iwgsc_v2.1.fa');
+
+    const prompt = buildWorkflowExecutorPrompt(
+      config,
+      workflowRun,
+      { ...workflowRun, status: 'running', currentStep: 1, totalSteps: 1, steps: [] },
+      'zh-CN',
+      null,
+      {
+        unresolvedItems: unresolved,
+        recentRunHints: history.lines,
+        priorSummary: '提及路径：/public/home/u/wheat_fq',
+      },
+    );
+    expect(prompt).toContain('PARAMETER RESOLUTION MODE');
+    expect(prompt).toContain('PRIOR CONVERSATION SUMMARY');
+    expect(prompt).toContain('RECENT WORKFLOW RUN HISTORY');
+    expect(prompt).toContain('ask_user');
+    expect(prompt).toContain('update_workflow_run(runDir, config=');
   });
 
   it('keeps the saved report language even when background continuation has a different UI locale', () => {

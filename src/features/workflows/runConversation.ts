@@ -16,11 +16,11 @@ export interface WorkflowRunConversationSeed {
 }
 
 /** 为一次流程运行生成专属对话种子；连续两次调用产生两个相互独立的上下文键。 */
-export function seedWorkflowRunConversation(message: string): WorkflowRunConversationSeed {
+export function seedWorkflowRunConversation(message: string, conversationSummary = ''): WorkflowRunConversationSeed {
   return {
     activeConversationId: null,
     conversationContextId: createConversationContextId(),
-    conversationSummary: '',
+    conversationSummary,
     messages: [{ role: 'user', content: message }],
   };
 }
@@ -29,6 +29,38 @@ export function seedWorkflowRunConversation(message: string): WorkflowRunConvers
 export interface ConversationTitleMessage {
   role: string;
   content: string;
+}
+
+/** 判断对话消息中是否已经绑定过正式流程运行。 */
+export function hasFormalWorkflowRunInMessages(messages: readonly ConversationTitleMessage[]): boolean {
+  return messages.some(m => m.role === 'user' && Boolean(parseWorkflowExecutionContext(m.content)));
+}
+
+/**
+ * 从最近对话消息里提炼简明上下文线索（路径、物种、参数与目标），
+ * 供新开专属流程对话时由 AI 推断未填参数并向用户确认，避免切换对话后丢失上文。
+ */
+export function summarizePriorMessagesForWorkflow(messages: readonly ConversationTitleMessage[]): string {
+  const relevant = messages
+    .filter(m => (m.role === 'user' || m.role === 'assistant') && m.content.trim())
+    .slice(-10);
+  if (relevant.length === 0) return '';
+  const pathHits = new Set<string>();
+  const lines: string[] = [];
+  for (const msg of relevant) {
+    const cleaned = msg.content.replace(/\[TRACE_WORKFLOW_RUN\][\s\S]*?\[\/TRACE_WORKFLOW_RUN\]/g, '').trim();
+    if (!cleaned) continue;
+    for (const match of cleaned.matchAll(/(?:~\/|\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.+-]+)+)/g)) {
+      if (match[0].length >= 4 && match[0].length <= 240) pathHits.add(match[0]);
+    }
+    const roleLabel = msg.role === 'user' ? '用户' : 'AI';
+    lines.push(`${roleLabel}: ${cleaned.replace(/\s+/g, ' ').slice(0, 180)}`);
+  }
+  if (lines.length === 0) return '';
+  const parts: string[] = ['近期对话上下文线索（用于推断留空路径与参数，须在对话中请用户确认）：'];
+  if (pathHits.size > 0) parts.push(`提及路径：${[...pathHits].slice(0, 12).join('、')}`);
+  parts.push(...lines.slice(-6));
+  return parts.join('\n').slice(0, 1600);
 }
 
 /**

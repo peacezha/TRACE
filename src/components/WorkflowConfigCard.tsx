@@ -2,14 +2,18 @@
 // 在对话里渲染成表单卡片，用户点选参数与输入目录后直接创建正式运行并交给 AI 执行。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  AlertTriangle, ExternalLink, FolderOpen, GitBranch, Loader2, Play, Plus, Trash2,
+  AlertTriangle, Bot, ExternalLink, FolderOpen, GitBranch, Loader2, Play, Plus, Trash2,
 } from 'lucide-react';
 import type { Workflow } from '@/shared/workflow';
 import type { PreflightResult, PreflightRunReport } from '@/shared/flowManifest';
 import { isPendingDisposal } from '@/shared/workflowCatalog';
 import type { PickPathKind } from '@/shared/fileTransfer';
 import { createWorkflowRun, listWorkflows, runPreflightForConfig, type WorkflowRunConfigInput } from '../features/workflows/api';
-import { composeRunMessage, type PreRunCheckSummary } from '../features/workflows/compose';
+import {
+  collectUnresolvedWorkflowItems,
+  composeRunMessage,
+  type PreRunCheckSummary,
+} from '../features/workflows/compose';
 import WorkflowPreflightCard from './WorkflowPreflightCard';
 import {
   defaultParamValues,
@@ -26,8 +30,9 @@ interface WorkflowConfigCardProps {
   /** 打开集群文件树/传输工作区选择集群文件或目录，取消时 resolve null */
   onPickRemoteFolder?: (kind?: PickPathKind) => Promise<string | null>;
   /** 把组装好的执行协议作为用户消息发出并触发 AI（等价流程主页"运行流程"）；
-   *  options.dedicatedConversation=true 时由 App 开该次运行专属的对话执行，不串进当前聊天 */
-  onSendMessage: (text: string, options?: { dedicatedConversation?: boolean }) => void;
+   *  options.dedicatedConversation=true 时由 App 开该次运行专属的对话执行；
+   *  options.preserveContext=true（有留空参数需在对话中推断确认）时保留当前对话上下文 */
+  onSendMessage: (text: string, options?: { dedicatedConversation?: boolean; preserveContext?: boolean }) => void;
   /** 在流程运行面板打开该流程（步骤级高级配置） */
   onOpenRunner?: (workflow: Workflow) => void;
 }
@@ -66,11 +71,18 @@ export default function WorkflowConfigCard({ workflowId, sessionId, onPickRemote
 
   const manifest = workflow?.manifest;
   const needInputs = !!workflow && (!!manifest?.inputHint || workflow.params.some(p => /INPUT|DATA|FASTQ| SAMPLE/i.test(p.name)));
-  const missingParams = useMemo(
-    () => (workflow?.params || []).filter(p => isWorkflowParamRequired(p) && !(paramValues[p.name] ?? '').trim()).map(p => p.label || p.name),
-    [workflow, paramValues],
+  const unresolvedForChat = useMemo(
+    () => (workflow
+      ? collectUnresolvedWorkflowItems(workflow, {
+          inputs,
+          paramValues,
+          stepValues,
+          referenceOverrides: refOverrides,
+        })
+      : []),
+    [workflow, inputs, paramValues, stepValues, refOverrides],
   );
-  // 步骤级必填参数无默认值时，卡片无法完整配置，引导去流程页
+  // 步骤级必填参数无默认值时，提示既可直接交给 AI 在对话中确认，也可去流程页精细配置
   const hasAdvancedRequired = !!workflow?.steps.some(step =>
     (step.params || []).some(p => isWorkflowParamRequired(p) && !p.defaultValue));
 
@@ -107,15 +119,17 @@ export default function WorkflowConfigCard({ workflowId, sessionId, onPickRemote
     setStarting(true);
     try {
       const run = await createWorkflowRun(workflow.id, buildConfig(), sessionId);
+      const hasDeferred = unresolvedForChat.length > 0 || (preRunCheck.deferredToChat?.length ?? 0) > 0;
       onSendMessage(composeRunMessage(workflow, {
         preflight: preflightResult,
         preRunCheck,
+        unresolvedForChat: unresolvedForChat.length > 0 ? unresolvedForChat : undefined,
         inputs,
         paramValues,
         stepValues,
         referenceOverrides: refOverrides,
         run: { runId: run.runId || run.runDir.split('/').pop() || 'run', runDir: run.runDir },
-      }), { dedicatedConversation: true });
+      }), hasDeferred ? { dedicatedConversation: false, preserveContext: true } : { dedicatedConversation: true });
       setStarted(true);
       setPreRunReport(null);
     } catch (e: any) {
@@ -123,17 +137,27 @@ export default function WorkflowConfigCard({ workflowId, sessionId, onPickRemote
     } finally {
       setStarting(false);
     }
-  }, [workflow, sessionId, buildConfig, inputs, paramValues, stepValues, refOverrides, onSendMessage]);
+  }, [workflow, sessionId, buildConfig, unresolvedForChat, inputs, paramValues, stepValues, refOverrides, onSendMessage]);
 
-  // 启动前整体检查：无问题直接建运行；有问题在卡片内展示集中清单，解答后重检，通过才继续
+  // 启动前整体检查：无硬阻断且只剩可交对话推断的留空项时直接进入对话由 AI 推断确认；
+  // 有真实环境/路径/格式问题时在卡片内展示集中清单
   const checkBeforeRun = useCallback(async () => {
     if (!workflow || !sessionId) return;
     setFormError('');
     setChecking(true);
     try {
       const report = await runPreflightForConfig(workflow.id, buildConfig(), sessionId);
-      if (report.issues.length === 0) {
-        await start(report.preflight, { passed: true });
+      const nonDeferredIssues = report.issues.filter(issue => !issue.deferToChat);
+      const extraDeferredPlaceholders = report.issues
+        .filter(issue => issue.deferToChat && issue.kind === 'placeholder')
+        .map(issue => `${issue.label || issue.name}：${issue.name}`);
+      if (nonDeferredIssues.length === 0) {
+        const deferredToChat = [...new Set([...unresolvedForChat, ...extraDeferredPlaceholders])];
+        if (deferredToChat.length > 0) {
+          await start(report.preflight, { passed: false, deferredToChat });
+        } else {
+          await start(report.preflight, { passed: true });
+        }
       } else {
         setPreRunReport(report);
       }
@@ -142,16 +166,24 @@ export default function WorkflowConfigCard({ workflowId, sessionId, onPickRemote
     } finally {
       setChecking(false);
     }
-  }, [workflow, sessionId, buildConfig, start]);
+  }, [workflow, sessionId, buildConfig, start, unresolvedForChat]);
 
-  // 用户明确接受剩余警告，仍然开始运行（有 blocker 时卡片内禁用该按钮）
+  // 用户明确接受剩余警告或把留空项交给 AI 在对话中确认并运行（有 blocker 时卡片内禁用该按钮）
   const handleRunAnyway = useCallback(async () => {
     if (!preRunReport) return;
     const acceptedWarnings = preRunReport.issues
-      .filter(issue => issue.severity === 'warn')
+      .filter(issue => issue.severity === 'warn' && !issue.deferToChat)
       .map(issue => `${issue.label || issue.name}：${issue.message}`);
-    await start(preRunReport.preflight, { passed: false, acceptedWarnings });
-  }, [preRunReport, start]);
+    const deferredFromReport = preRunReport.issues
+      .filter(issue => issue.deferToChat && issue.kind === 'placeholder')
+      .map(issue => `${issue.label || issue.name}：${issue.name}`);
+    const deferredToChat = [...new Set([...unresolvedForChat, ...deferredFromReport])];
+    await start(preRunReport.preflight, {
+      passed: false,
+      ...(acceptedWarnings.length > 0 ? { acceptedWarnings } : {}),
+      ...(deferredToChat.length > 0 ? { deferredToChat } : {}),
+    });
+  }, [preRunReport, start, unresolvedForChat]);
 
   // 缺失软件/参考数据交给 AI 补齐（留在当前对话，与流程面板的 provision 消息一致）
   const handleProvision = useCallback((kind: 'software' | 'references', name: string, detail?: string) => {
@@ -167,14 +199,7 @@ export default function WorkflowConfigCard({ workflowId, sessionId, onPickRemote
   const handleConfirm = useCallback(async () => {
     if (workflow && isPendingDisposal(workflow)) { setFormError('此流程在待弃置中，不能发起新运行。请在流程管理中恢复；已有任务不受影响。'); return; }
     if (!workflow || !sessionId || started) return;
-    if (needInputs && inputs.length === 0) {
-      setFormError('请先选择要处理的数据目录');
-      return;
-    }
-    if (missingParams.length > 0) {
-      setFormError(`还有参数未填写：${missingParams.join('、')}`);
-      return;
-    }
+    // 只校验用户实际填写的非法格式/越界数值；留空的输入目录与参数允许直接进入对话，由 AI 结合上下文与历史记录推断并确认。
     const validationErrors: string[] = [];
     workflow.params.forEach(p => {
       const error = validateParamValue(p, paramValues[p.name] ?? '');
@@ -184,9 +209,9 @@ export default function WorkflowConfigCard({ workflowId, sessionId, onPickRemote
       setFormError(validationErrors.slice(0, 3).join('；'));
       return;
     }
-    // 前端校验过后，先做启动前整体检查（软件/参考数据/输入/参数/脚本占位符）
+    // 前端格式校验过后，先做启动前整体检查（软件/固定参考数据/已填输入存在性/参数格式）
     await checkBeforeRun();
-  }, [workflow, sessionId, started, needInputs, inputs, missingParams, paramValues, checkBeforeRun]);
+  }, [workflow, sessionId, started, paramValues, checkBeforeRun]);
 
   if (workflow === undefined) {
     return (
@@ -299,7 +324,13 @@ export default function WorkflowConfigCard({ workflowId, sessionId, onPickRemote
         {hasAdvancedRequired && (
           <p className="text-[10px] text-amber-500 flex items-center gap-1">
             <AlertTriangle className="w-3 h-3" />
-            本流程还有步骤级必填参数，建议在流程页完成完整配置后再运行。
+            本流程还有步骤级参数，可直接确认运行由 AI 在对话中帮你推断并确认，或在流程页精细配置。
+          </p>
+        )}
+        {!formError && unresolvedForChat.length > 0 && !started && (
+          <p className="text-[10px] text-accent/90 flex items-center gap-1">
+            <Bot className="w-3 h-3 shrink-0" />
+            有 {unresolvedForChat.length} 项路径/参数未填，可直接确认运行——AI 会结合对话上下文与历史记录推断并在对话中向你确认。
           </p>
         )}
         {formError && <p className="text-[11px] text-red-400 flex items-center gap-1"><AlertTriangle className="w-3 h-3" />{formError}</p>}

@@ -357,4 +357,72 @@ describe('workflowRunService', () => {
     await expect(updateWorkflowRun(exec, '/home/u', runDir, { step: { n: 4, status: 'running' } }))
       .rejects.toThrow('前置步骤 2（STAR）尚未完成');
   });
+
+  it('patch.config 原子写回用户确认的参数与路径，并重渲染尚未执行且未被用户改写的步骤脚本', async () => {
+    const runDir = '/home/u/trace_lab_flows/rna/03_workspace/runs/rna-cfg-1';
+    const snapshot = {
+      id: 'wf-rna',
+      name: 'RNA-seq',
+      description: '',
+      keywords: [],
+      params: [
+        { name: 'INPUT_DIR', label: '输入目录', type: 'path' as const },
+        { name: 'REF_FA', label: '参考基因组', type: 'path' as const },
+      ],
+      steps: [
+        { id: 's1', title: '质控', command: 'fastqc {{INPUT_DIR}} -o {{RUN}}/qc' },
+        { id: 's2', title: '比对', command: 'hisat2 -x {{REF_FA}} -U {{INPUT_DIR}}/a.fq -S {{RUN}}/out.sam' },
+      ],
+      source: 'user' as const,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const writtenFiles = new Map<string, string>();
+    let stored = {
+      runId: 'rna-cfg-1', workflowId: 'wf-rna', workflowName: 'RNA-seq', workflowVersion: 1,
+      revision: 1, runDir, codeDir: `${runDir}/code`, workspacePolicy: 'isolated-run-v1' as const,
+      status: 'running' as const, startedAt: 1, updatedAt: 1, heartbeatAt: 1,
+      currentStep: 0, totalSteps: 2,
+      config: { inputs: [], params: {}, stepParams: {}, referenceOverrides: {}, skippedSteps: [], stepCommandOverrides: {} },
+      steps: [
+        { n: 1, stepId: 's1', dependsOn: [], title: '质控', status: 'pending' as const, scriptPath: `${runDir}/code/step-01.sh`, scriptUserModified: false },
+        { n: 2, stepId: 's2', dependsOn: ['s1'], title: '比对', status: 'pending' as const, scriptPath: `${runDir}/code/step-02.sh`, scriptUserModified: true, scriptHash: 'user-hash' },
+      ],
+    } satisfies WorkflowRun;
+
+    const exec = async (command: string) => {
+      if (command.startsWith(`cat '${runDir}/run.json'`)) return JSON.stringify(stored);
+      if (command.includes('workflow.snapshot.json')) return JSON.stringify(snapshot);
+      for (const match of command.matchAll(/printf %s '([^']+)' \| base64 -d > '([^']+)' && mv '[^']+' '([^']+)'/g)) {
+        const content = Buffer.from(match[1], 'base64').toString('utf8');
+        const target = match[3];
+        writtenFiles.set(target, content);
+        if (target === `${runDir}/run.json`) stored = JSON.parse(content);
+      }
+      return '';
+    };
+
+    const updated = await updateWorkflowRun(exec, '/home/u', runDir, {
+      config: {
+        inputs: ['/public/home/u/raw_fq'],
+        params: { INPUT_DIR: '/public/home/u/raw_fq', REF_FA: '/refs/wheat_v2.1.fa' },
+        referenceOverrides: { 基因组: '/refs/wheat_v2.1.fa' },
+      },
+    }, { scheduler: 'lsf' });
+
+    expect(updated.config.inputs).toEqual(['/public/home/u/raw_fq']);
+    expect(updated.config.params.REF_FA).toBe('/refs/wheat_v2.1.fa');
+    // 未被用户修改的 step-01.sh 已自动重渲染，替换掉占位符并清除 TRACE_REVIEW_REQUIRED
+    const step1 = writtenFiles.get(`${runDir}/code/step-01.sh`) || '';
+    expect(step1).toContain('fastqc /public/home/u/raw_fq');
+    expect(step1).not.toContain('{{INPUT_DIR}}');
+    expect(step1).not.toContain('TRACE_REVIEW_REQUIRED');
+    // 用户手动修改过的 step-02.sh 不会被覆盖
+    expect(writtenFiles.has(`${runDir}/code/step-02.sh`)).toBe(false);
+    expect(updated.steps[1].scriptHash).toBe('user-hash');
+    // workspace.json 更新了允许读取的新确认路径
+    const ws = JSON.parse(writtenFiles.get(`${runDir}/workspace.json`) || '{}');
+    expect(ws.allowedReadPaths).toContain('/public/home/u/raw_fq');
+    expect(ws.allowedReadPaths).toContain('/refs/wheat_v2.1.fa');
+  });
 });

@@ -81,16 +81,17 @@ describe('runPreflightForConfig 占位符解析', () => {
     expect(ok.preflight?.ready).toBe(true);
   });
 
-  it('必需参考数据的占位符未提供时是 blocker；referenceOverrides 按参考数据名改指优先', async () => {
+  it('必需参考数据的占位符未提供时为可交对话确认的 warn（deferToChat）；referenceOverrides 按参考数据名改指优先', async () => {
     const commands: string[] = [];
     const wf = makeWorkflow();
     const missing = await runPreflightForConfig(greenExec(commands), wf, {
       ...FULL_CONFIG,
       params: { INPUT_DIR: '/data/fastq', THREADS: '8' },
     });
-    const blocker = missing.issues.find(i => i.kind === 'reference' && i.name === '索引');
-    expect(blocker?.severity).toBe('blocker');
-    expect(missing.ok).toBe(false);
+    const refWarn = missing.issues.find(i => i.kind === 'reference' && i.name === '索引');
+    expect(refWarn?.severity).toBe('warn');
+    expect(refWarn?.deferToChat).toBe(true);
+    expect(missing.ok).toBe(true);
 
     const overridden = await runPreflightForConfig(greenExec(commands), wf, {
       ...FULL_CONFIG,
@@ -118,7 +119,7 @@ describe('runPreflightForConfig 占位符解析', () => {
 });
 
 describe('runPreflightForConfig 参数校验', () => {
-  it('全局必填参数缺失/格式错误列为 blocker', async () => {
+  it('全局必填参数格式错误列为 blocker，留空则降级为可交对话确认的 warn（deferToChat）', async () => {
     const wf = makeWorkflow();
     const report = await runPreflightForConfig(greenExec(), wf, {
       ...FULL_CONFIG,
@@ -129,12 +130,14 @@ describe('runPreflightForConfig 参数校验', () => {
     expect(typeError?.message).toContain('必须是数字');
 
     const missing = await runPreflightForConfig(greenExec(), wf, { ...FULL_CONFIG, params: { THREADS: '8' } });
-    // 必填参数 INPUT_DIR 未在 params 提供（inputs 兜底只作用于占位符渲染，不免除必填校验）→ blocker
-    expect(missing.issues.some(i => i.kind === 'param' && i.name === 'INPUT_DIR' && i.severity === 'blocker')).toBe(true);
-    expect(missing.ok).toBe(false);
+    // 必填参数 INPUT_DIR 未填写 → warn + deferToChat（不硬阻断，交由 AI 在对话中推断并确认）
+    const inputIssue = missing.issues.find(i => i.kind === 'param' && i.name === 'INPUT_DIR');
+    expect(inputIssue?.severity).toBe('warn');
+    expect(inputIssue?.deferToChat).toBe(true);
+    expect(missing.ok).toBe(true);
   });
 
-  it('步骤参数必填校验按 skippedSteps 跳过', async () => {
+  it('步骤参数按 skippedSteps 跳过，未填时为可交对话确认的 warn（deferToChat）', async () => {
     const wf = makeWorkflow();
     const config = { ...FULL_CONFIG, stepParams: {}, skippedSteps: [2, 3] };
     const report = await runPreflightForConfig(greenExec(), wf, config);
@@ -143,7 +146,8 @@ describe('runPreflightForConfig 参数校验', () => {
     const notSkipped = await runPreflightForConfig(greenExec(), wf, { ...FULL_CONFIG, stepParams: {} });
     const stepIssue = notSkipped.issues.find(i => i.kind === 'param' && i.name === 'BOOTSTRAP');
     expect(stepIssue?.step).toBe(2);
-    expect(stepIssue?.severity).toBe('blocker');
+    expect(stepIssue?.severity).toBe('warn');
+    expect(stepIssue?.deferToChat).toBe(true);
   });
 
   it('正则 pattern 校验与无效规则提示', () => {
@@ -306,12 +310,12 @@ describe('POST /api/workflows/:id/preflight-run', () => {
     expect(body.success).toBe(true);
     const report = body.report;
     expect(report.ok).toBe(false);
-    // 必需参考数据占位符未提供 → blocker
-    expect(report.issues.some((i: any) => i.kind === 'reference' && i.name === '索引' && i.severity === 'blocker')).toBe(true);
-    // 步骤 2 必填参数未填 → blocker
-    expect(report.issues.some((i: any) => i.kind === 'param' && i.step === 2 && i.name === 'BOOTSTRAP')).toBe(true);
-    // 输入路径不存在 → blocker
-    expect(report.issues.some((i: any) => i.kind === 'input' && i.name === '/data/missing')).toBe(true);
+    // 必需参考数据占位符未提供 → 可交对话确认的 warn
+    expect(report.issues.some((i: any) => i.kind === 'reference' && i.name === '索引' && i.severity === 'warn' && i.deferToChat === true)).toBe(true);
+    // 步骤 2 必填参数未填 → 可交对话确认的 warn
+    expect(report.issues.some((i: any) => i.kind === 'param' && i.step === 2 && i.name === 'BOOTSTRAP' && i.severity === 'warn' && i.deferToChat === true)).toBe(true);
+    // 明确输入的路径在集群上不存在 → 仍是 blocker
+    expect(report.issues.some((i: any) => i.kind === 'input' && i.name === '/data/missing' && i.severity === 'blocker')).toBe(true);
     // 环境核查结果原样带回
     expect(report.preflight?.scheduler).toBe('lsf');
   });

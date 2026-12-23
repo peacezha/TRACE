@@ -54,7 +54,9 @@ import { WORKFLOW_CATALOG_CHANGED } from '@/shared/workflowCatalog';
 import {
   createConversationContextId,
   deriveConversationTitle,
+  hasFormalWorkflowRunInMessages,
   seedWorkflowRunConversation,
+  summarizePriorMessagesForWorkflow,
   type WorkflowRunConversationSeed,
 } from './features/workflows/runConversation';
 import { useI18n } from './i18n';
@@ -2504,12 +2506,23 @@ export default function App() {
   }, [activeTabId, updateTab, isEnglish]);
 
   /** 启动流程运行：在当前项目下新建专属 Lab 任务（保留原任务对话不被覆盖），
-   *  运行协议与 AI 执行过程落在独立任务中，每次运行各自清晰可追溯。 */
-  const startWorkflowRunConversation = useCallback((message: string) => {
+   *  运行协议与 AI 执行过程落在独立任务中，每次运行各自清晰可追溯。
+   *  carryPriorSummary=true 时把当前/最近对话的简明路径与参数线索带入新任务，供 AI 推断留空参数。 */
+  const startWorkflowRunConversation = useCallback((message: string, options?: { carryPriorSummary?: boolean }) => {
     const targetTabId = activeTabIdRef.current || LOCAL_WORKBENCH_ID;
     const currentTab = tabsRef.current.find(tab => tab.sessionId === targetTabId);
     if (!currentTab) return;
-    const seed = seedWorkflowRunConversation(message);
+    let priorSummary = '';
+    if (options?.carryPriorSummary) {
+      const recentSourceMessages = currentTab.messages.some(m => (m.role === 'user' || m.role === 'assistant') && m.content.trim())
+        ? currentTab.messages
+        : ([...labStateRef.current.tasks]
+            .reverse()
+            .find(t => t.snapshot?.messages?.some(m => (m.role === 'user' || m.role === 'assistant') && m.content.trim()))
+            ?.snapshot?.messages ?? []);
+      priorSummary = summarizePriorMessagesForWorkflow(recentSourceMessages);
+    }
+    const seed = seedWorkflowRunConversation(message, priorSummary);
     const title = deriveConversationTitle(seed.messages, '流程运行');
     const task = createTask(labStateRef.current.projectId, title);
     task.status = 'running';
@@ -2596,17 +2609,27 @@ export default function App() {
   }, [saveConversationSnapshot, setLabState, findLatestCandidate]);
 
   /** 流程主页面创建/恢复运行后，把执行协议交给后台 AI。
-   *  dedicatedConversation=true（启动/恢复正式运行）→ 开专属对话；
+   *  preserveContext=true（有留空参数待 AI 结合上下文/历史推断确认）：
+   *    当前对话已有聊天记录且未绑定其他正式流程时留在当前对话，直接复用完整上文；
+   *    否则新开专属任务并携带最近对话的路径/参数线索。
+   *  dedicatedConversation=true（参数已齐备的正式运行）→ 开专属对话；
    *  缺省（环境补齐等讨论消息）→ 留在当前对话。 */
-  const handleRunWorkflow = useCallback((message: string, options?: { dedicatedConversation?: boolean }) => {
+  const handleRunWorkflow = useCallback((message: string, options?: { dedicatedConversation?: boolean; preserveContext?: boolean }) => {
     if (!activeTabId) return;
-    if (options?.dedicatedConversation) {
-      startWorkflowRunConversation(message);
-      return;
-    }
     const targetTabId = activeTabIdRef.current || LOCAL_WORKBENCH_ID;
     const tab = tabsRef.current.find(item => item.sessionId === targetTabId);
     if (!tab) return;
+    if (options?.preserveContext) {
+      const hasChatHistory = tab.messages.some(m => (m.role === 'user' || m.role === 'assistant') && m.content.trim());
+      if (!hasChatHistory || hasFormalWorkflowRunInMessages(tab.messages)) {
+        startWorkflowRunConversation(message, { carryPriorSummary: true });
+        return;
+      }
+      // 留在当前已有对话，保留全部上文上下文供 AI 推断留空参数
+    } else if (options?.dedicatedConversation) {
+      startWorkflowRunConversation(message);
+      return;
+    }
     updateTab(targetTabId, { messages: [...tab.messages, { role: 'user', content: message }] });
     // 与终端“发给 AI/分析错误”一致：消息进对话后立即切到对话视图，
     // 否则用户停在流程页看不到任何反应，会误以为没有点成功（v0.4.26 修复）。

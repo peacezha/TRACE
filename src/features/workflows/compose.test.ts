@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { composeRunMessage, composeUseMessage } from './compose';
+import { collectUnresolvedWorkflowItems, composeRunMessage, composeUseMessage } from './compose';
 import type { Workflow } from '@/shared/workflow';
 import type { PreflightResult } from '@/shared/flowManifest';
 import { parseWorkflowExecutionContext } from '@/shared/workflowExecution';
@@ -103,5 +103,34 @@ describe('composeRunMessage 启动前整体检查话术', () => {
     expect(msg).toContain('未全部通过');
     expect(msg).toContain('可选库：待用户指定路径（OPTIONAL_DB 未提供）');
     expect(msg).toContain('不要重复询问');
+  });
+
+  it('留空输入/参数时在执行消息中要求 AI 结合上下文与历史记录推断并在对话中确认', () => {
+    const wf = makeWorkflow({
+      manifest: {
+        software: [],
+        references: [{ name: 'GTF', path: '{{GTF}}', type: 'annotation', required: true }],
+        inputHint: 'FASTQ 目录',
+        qcGates: [],
+      },
+    });
+    const unresolved = collectUnresolvedWorkflowItems(wf, { inputs: [], paramValues: {} });
+    expect(unresolved).toEqual([
+      '输入数据目录（FASTQ 目录）',
+      '参数 输入目录 (INPUT_DIR)',
+      '参考数据 GTF（占位符 GTF）',
+    ]);
+    const msg = composeRunMessage(wf, {
+      inputs: [],
+      paramValues: {},
+      run,
+      preRunCheck: { passed: false, deferredToChat: unresolved },
+      unresolvedForChat: unresolved,
+    });
+    expect(msg).toContain('尚未在表单中填写');
+    expect(msg).toContain('结合上文上下文、历史运行记录');
+    expect(msg).toContain('ask_user');
+    expect(msg).toContain('update_workflow_run');
+    expect(msg).toContain('输入数据目录（FASTQ 目录）');
   });
 });

@@ -29,7 +29,12 @@ import {
   resumeWorkflowRun, runPreflightForConfig, saveWorkflowStepCode,
   type PreflightRunReport, type WorkflowRun, type WorkflowRunConfigInput,
 } from '../features/workflows/api';
-import { composeResumeRunMessage, composeRunMessage, type PreRunCheckSummary } from '../features/workflows/compose';
+import {
+  collectUnresolvedWorkflowItems,
+  composeResumeRunMessage,
+  composeRunMessage,
+  type PreRunCheckSummary,
+} from '../features/workflows/compose';
 import { workflowSlug } from '@/shared/flowManifest';
 import {
   clearWorkflowHabits,
@@ -43,9 +48,10 @@ interface FlowRunnerDrawerProps {
   socket?: Socket | null;
   onClose: () => void;
   /** 把组装好的执行协议发给 AI agent（聊天页签可见执行过程）；
-   *  options.dedicatedConversation=true（启动/恢复正式运行）时由 App 开该次运行专属的对话执行，
+   *  options.dedicatedConversation=true（启动/恢复正式运行）时由 App 开该次运行专属的对话执行；
+   *  options.preserveContext=true（有留空参数待 AI 结合上下文/历史推断确认）时优先留在当前对话或携带上文线索；
    *  缺省（环境补齐等讨论消息）留在当前对话。 */
-  onRun: (message: string, options?: { dedicatedConversation?: boolean }) => void;
+  onRun: (message: string, options?: { dedicatedConversation?: boolean; preserveContext?: boolean }) => void;
   /** 打开集群文件树/传输工作区选择集群文件或目录，取消时 resolve null */
   onPickFolder?: (kind?: PickPathKind) => Promise<string | null>;
   /** 在文件传输工作区打开本次运行目录。 */
@@ -367,13 +373,19 @@ export default function FlowRunnerDrawer({ workflow, sessionId: requestedSession
     }
   }, [onPickFolder, manifest, workflow.params]);
 
-  // 必填判定：显式 required 优先；否则有默认值视为可选
+  // 必填判定：显式 required 优先；否则有默认值视为可选（留空不阻断启动，改由 AI 在对话中结合上下文/历史推断确认）
   const isRequired = isWorkflowParamRequired;
-  const missingParams = useMemo(
-    () => workflow.params.filter(p => isRequired(p) && !(paramValues[p.name] ?? '').trim()).map(p => p.label || p.name),
-    [workflow.params, paramValues],
-  );
   const needInputs = !!inputHint || workflow.params.some(p => /INPUT|DATA|FASTQ| SAMPLE/i.test(p.name));
+  const unresolvedForChat = useMemo(
+    () => collectUnresolvedWorkflowItems(workflow, {
+      inputs,
+      paramValues,
+      stepValues,
+      referenceOverrides: refOverrides,
+      skippedSteps,
+    }),
+    [workflow, inputs, paramValues, stepValues, refOverrides, skippedSteps],
+  );
 
   const buildRunConfig = useCallback((): WorkflowRunConfigInput => ({
     inputs,
@@ -384,7 +396,7 @@ export default function FlowRunnerDrawer({ workflow, sessionId: requestedSession
     stepCommandOverrides,
   }), [inputs, paramValues, stepValues, refOverrides, skippedSteps, stepCommandOverrides]);
 
-  // 正式创建运行并发出执行协议；preRunCheck 记录启动前整体检查结论（通过 / 用户接受的警告）
+  // 正式创建运行并发出执行协议；preRunCheck 记录启动前整体检查结论（通过 / 用户接受的警告 / 交由对话推断确认的留空项）
   const startRun = useCallback(async (preRunCheck?: PreRunCheckSummary) => {
     setFormError('');
     setStartingRun(true);
@@ -397,9 +409,11 @@ export default function FlowRunnerDrawer({ workflow, sessionId: requestedSession
       });
       if (sampleCount >= 2) setConfigNotice(`已学习本次选择（累计 ${sampleCount} 次），路径和命令不会保存`);
       setRuns(current => mergeWorkflowRunUpdate(current, run));
+      const hasDeferred = unresolvedForChat.length > 0 || (preRunCheck?.deferredToChat?.length ?? 0) > 0;
       onRun(composeRunMessage(workflow, {
         preflight: preflight ?? null,
         preRunCheck,
+        unresolvedForChat: unresolvedForChat.length > 0 ? unresolvedForChat : undefined,
         inputs,
         paramValues,
         stepValues,
@@ -407,7 +421,7 @@ export default function FlowRunnerDrawer({ workflow, sessionId: requestedSession
         skippedSteps,
         stepCommandOverrides,
         run: { runId: run.runId || run.runDir.split('/').pop() || 'run', runDir: run.runDir },
-      }), { dedicatedConversation: true });
+      }), hasDeferred ? { dedicatedConversation: true, preserveContext: true } : { dedicatedConversation: true });
       setPreRunReport(null);
       // 旧抽屉模式运行后回到聊天区；主页面模式保持流程时间线可见。
       if (!embedded) onClose();
@@ -416,16 +430,26 @@ export default function FlowRunnerDrawer({ workflow, sessionId: requestedSession
     } finally {
       setStartingRun(false);
     }
-  }, [buildRunConfig, onRun, onClose, workflow, preflight, paramValues, stepValues, refOverrides, skippedSteps, stepCommandOverrides, sessionId, embedded]);
+  }, [buildRunConfig, onRun, onClose, workflow, preflight, unresolvedForChat, inputs, paramValues, stepValues, refOverrides, skippedSteps, stepCommandOverrides, sessionId, embedded]);
 
-  // 启动前整体检查：无问题直接建运行；有问题弹集中解答卡，解答后用最新配置重检，通过才继续
+  // 启动前整体检查：无硬阻断且只剩可交对话推断的留空项时直接进入对话由 AI 推断确认；
+  // 有真实环境/路径/格式问题时弹集中解答卡，解答后重检或选择继续
   const checkBeforeRun = useCallback(async () => {
     setFormError('');
     setPreRunChecking(true);
     try {
       const report = await runPreflightForConfig(workflow.id, buildRunConfig(), sessionId);
-      if (report.issues.length === 0) {
-        await startRun({ passed: true });
+      const nonDeferredIssues = report.issues.filter(issue => !issue.deferToChat);
+      const extraDeferredPlaceholders = report.issues
+        .filter(issue => issue.deferToChat && issue.kind === 'placeholder')
+        .map(issue => `${issue.label || issue.name}：${issue.name}`);
+      if (nonDeferredIssues.length === 0) {
+        const deferredToChat = [...new Set([...unresolvedForChat, ...extraDeferredPlaceholders])];
+        if (deferredToChat.length > 0) {
+          await startRun({ passed: false, deferredToChat });
+        } else {
+          await startRun({ passed: true });
+        }
       } else {
         setPreRunReport(report);
       }
@@ -434,7 +458,7 @@ export default function FlowRunnerDrawer({ workflow, sessionId: requestedSession
     } finally {
       setPreRunChecking(false);
     }
-  }, [workflow.id, buildRunConfig, sessionId, startRun]);
+  }, [workflow.id, buildRunConfig, sessionId, startRun, unresolvedForChat]);
 
   // 集中解答卡：参考数据改指实际路径（占位参考有同名参数时同步写入参数值，与服务端解析顺序一致）
   const handlePreRunReferenceChange = useCallback((refName: string, path: string) => {
@@ -447,25 +471,26 @@ export default function FlowRunnerDrawer({ workflow, sessionId: requestedSession
     }
   }, [manifest, workflow.params]);
 
-  // 用户明确接受剩余警告，仍然开始运行（有 blocker 时卡片内禁用该按钮）
+  // 用户明确接受剩余警告或把留空项交给 AI 在对话中确认并运行（有 blocker 时卡片内禁用该按钮）
   const handlePreRunRunAnyway = useCallback(async () => {
     if (!preRunReport) return;
     const acceptedWarnings = preRunReport.issues
-      .filter(issue => issue.severity === 'warn')
+      .filter(issue => issue.severity === 'warn' && !issue.deferToChat)
       .map(issue => `${issue.label || issue.name}：${issue.message}`);
-    await startRun({ passed: false, acceptedWarnings });
-  }, [preRunReport, startRun]);
+    const deferredFromReport = preRunReport.issues
+      .filter(issue => issue.deferToChat && issue.kind === 'placeholder')
+      .map(issue => `${issue.label || issue.name}：${issue.name}`);
+    const deferredToChat = [...new Set([...unresolvedForChat, ...deferredFromReport])];
+    await startRun({
+      passed: false,
+      ...(acceptedWarnings.length > 0 ? { acceptedWarnings } : {}),
+      ...(deferredToChat.length > 0 ? { deferredToChat } : {}),
+    });
+  }, [preRunReport, startRun, unresolvedForChat]);
 
   const handleRun = useCallback(async () => {
     if (isPendingDisposal(workflow)) { setFormError(displayText('此流程在待弃置中，不能发起新运行。请在流程管理中恢复；已有任务不受影响。')); return; }
-    if (needInputs && inputs.length === 0) {
-      setFormError('请先选择要处理的数据目录');
-      return;
-    }
-    if (missingParams.length > 0) {
-      setFormError(`还有参数未填写：${missingParams.join('、')}`);
-      return;
-    }
+    // 只在用户实际填写了非法格式/越界数值时阻断；留空的输入目录与参数允许直接进入对话由 AI 结合上下文与历史记录推断确认。
     const validationErrors: string[] = [];
     workflow.params.forEach(p => {
       const error = validateParamValue(p, paramValues[p.name] ?? '');
@@ -475,7 +500,6 @@ export default function FlowRunnerDrawer({ workflow, sessionId: requestedSession
       if (skippedSteps.includes(index + 1)) return;
       for (const p of step.params || []) {
         const value = stepValues[index + 1]?.[p.name] ?? '';
-        if ((p.required ?? !p.defaultValue) && !value.trim()) validationErrors.push(`步骤 ${index + 1}：${p.label || p.name}未填写`);
         const error = validateParamValue(p, value);
         if (error) validationErrors.push(`步骤 ${index + 1}：${error}`);
       }
@@ -484,9 +508,9 @@ export default function FlowRunnerDrawer({ workflow, sessionId: requestedSession
       setFormError(validationErrors.slice(0, 3).join('；'));
       return;
     }
-    // 前端校验过后，先做启动前整体检查（软件/参考数据/输入/参数/脚本占位符）
+    // 前端格式校验过后，做启动前整体检查（软件/固定参考数据/已填输入存在性/参数格式）
     await checkBeforeRun();
-  }, [workflow, displayText, needInputs, inputs, missingParams, paramValues, stepValues, skippedSteps, checkBeforeRun]);
+  }, [workflow, displayText, paramValues, stepValues, skippedSteps, checkBeforeRun]);
 
   const activeRun = runs.find(r => !r.stale && (r.status === 'running' || r.status === 'waiting_user' || r.status === 'waiting_jobs' || r.status === 'blocked_env'));
   const envReady = preflight?.ready;
@@ -962,6 +986,12 @@ export default function FlowRunnerDrawer({ workflow, sessionId: requestedSession
           {configNotice && <span className="text-[10px] text-scholar-500">{configNotice}</span>}
         </div>
         {formError && <p className="text-[11px] text-red-400 flex items-center gap-1"><AlertTriangle className="w-3 h-3" />{formError}</p>}
+        {!formError && unresolvedForChat.length > 0 && (
+          <p className="text-[11px] text-accent/90 flex items-center gap-1">
+            <Bot className="w-3 h-3 shrink-0" />
+            {displayText(`有 ${unresolvedForChat.length} 项路径/参数未填，可直接启动——AI 会结合对话上下文与历史记录推断并在对话中向你确认。`)}
+          </p>
+        )}
         {preflight && envFailed && (
           <p className="text-[11px] text-orange-400 flex items-center gap-1">
             <AlertTriangle className="w-3 h-3" />
@@ -1070,7 +1100,7 @@ export function ParamField({ param: p, value, onChange, onPickPath, required }: 
     <label className={`block ${wide ? 'col-span-2' : ''}`}>
       <span className="text-[10px] text-scholar-400">{text(p.label || p.name)}
         {required
-          ? <span className="text-red-400"> *</span>
+          ? <span className="text-scholar-500"><span className="text-amber-400"> *</span> ({text('可留空由 AI 对话确认')})</span>
           : <span className="text-scholar-500">({text('可选')}{p.defaultValue ? `, ${text('默认')} ${p.defaultValue}` : `, ${text('留空由 AI 处理')}`})</span>}
       </span>
       {p.type === 'select' ? (

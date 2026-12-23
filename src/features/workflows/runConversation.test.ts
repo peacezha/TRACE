@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   deriveConversationTitle,
+  hasFormalWorkflowRunInMessages,
   seedWorkflowRunConversation,
+  summarizePriorMessagesForWorkflow,
   workflowRunConversationTitle,
 } from './runConversation';
 import { composeResumeRunMessage, composeRunMessage } from './compose';
@@ -93,5 +95,21 @@ describe('deriveConversationTitle 自动保存标题', () => {
   it('没有用户消息时回退 fallback', () => {
     expect(deriveConversationTitle([], '新对话')).toBe('新对话');
     expect(deriveConversationTitle([{ role: 'assistant', content: 'hi' }], '对话')).toBe('对话');
+  });
+});
+
+describe('流程启动上下文线索提取', () => {
+  it('能检测对话是否已绑定正式流程并提炼近期路径线索', () => {
+    expect(hasFormalWorkflowRunInMessages([{ role: 'user', content: '普通聊天' }])).toBe(false);
+    expect(hasFormalWorkflowRunInMessages([{ role: 'user', content: runMessage }])).toBe(true);
+
+    const summary = summarizePriorMessagesForWorkflow([
+      { role: 'user', content: '我把小麦 RNA-seq fastq 放在 /public/home/u/wheat/raw_fq 了' },
+      { role: 'assistant', content: '好的，参考基因组可以用 ~/refs/iwgsc_v2.1.fa' },
+    ]);
+    expect(summary).toContain('/public/home/u/wheat/raw_fq');
+    expect(summary).toContain('~/refs/iwgsc_v2.1.fa');
+    const seeded = seedWorkflowRunConversation(runMessage, summary);
+    expect(seeded.conversationSummary).toContain('/public/home/u/wheat/raw_fq');
   });
 });

@@ -84,13 +84,20 @@ export async function runPreflightForConfig(
   const config = sanitizeRunConfig(rawConfig);
   const issues: PreflightRunIssue[] = [];
 
-  // ── 1. 参数校验：全局参数 + 未跳过步骤的步骤参数（必填/数值范围/正则）──
+  // ── 1. 参数校验：全局参数 + 未跳过步骤的步骤参数（留空可交对话确认；填了值的校验数值范围/正则）──
   const paramIssueNames = new Set<string>();
   for (const p of workflow.params) {
     const value = (config.params[p.name] ?? '').trim();
     if (!value) {
       if (isParamRequired(p)) {
-        issues.push({ kind: 'param', name: p.name, label: p.label || p.name, message: '必填参数未填写', severity: 'blocker' });
+        issues.push({
+          kind: 'param',
+          name: p.name,
+          label: p.label || p.name,
+          message: '尚未填写（留空可由 AI 结合对话上下文与历史记录推断并在对话中确认）',
+          severity: 'warn',
+          deferToChat: true,
+        });
         paramIssueNames.add(p.name);
       }
       continue;
@@ -108,7 +115,15 @@ export async function runPreflightForConfig(
       const value = (config.stepParams[n]?.[p.name] ?? '').trim();
       if (!value) {
         if (isParamRequired(p)) {
-          issues.push({ kind: 'param', step: n, name: p.name, label: p.label || p.name, message: '必填参数未填写', severity: 'blocker' });
+          issues.push({
+            kind: 'param',
+            step: n,
+            name: p.name,
+            label: p.label || p.name,
+            message: '尚未填写（留空可由 AI 结合对话上下文与历史记录推断并在对话中确认）',
+            severity: 'warn',
+            deferToChat: true,
+          });
           paramIssueNames.add(p.name);
         }
         continue;
@@ -132,13 +147,14 @@ export async function runPreflightForConfig(
     const path = override || resolvePlaceholders(ref.path, values);
     const leftover = placeholdersOf(path);
     if (leftover.length > 0) {
-      // 解析不了：列为"待用户指定路径"问题项，而不是直接判 not-ok
+      // 占位符尚未填值：允许直接进入对话由 AI 结合上下文与历史记录推断候选路径并请用户确认
       issues.push({
         kind: 'reference',
         name: ref.name,
         label: ref.name,
-        message: `待用户指定路径（${leftover.join('、')} 未提供）`,
-        severity: ref.required ? 'blocker' : 'warn',
+        message: `待用户指定路径（${leftover.join('、')} 未提供，可留空由 AI 结合上下文与历史记录在对话中确认）`,
+        severity: 'warn',
+        deferToChat: true,
       });
       continue;
     }
@@ -225,8 +241,9 @@ export async function runPreflightForConfig(
       if (unresolved.length > 0) {
         issues.push({
           kind: 'placeholder', step: n, name: unresolved.join(','), label: step.title,
-          message: `步骤脚本有未解析占位符：${unresolved.join('、')}（可在参数中指定，或留空由 AI 运行时处理）`,
+          message: `步骤脚本有未解析占位符：${unresolved.join('、')}（可在参数中指定，或留空由 AI 运行时结合上下文确认）`,
           severity: 'warn',
+          deferToChat: true,
         });
       }
     } catch (err) {

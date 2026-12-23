@@ -62,9 +62,14 @@ export function registerWorkflowRunRoutes(
       const workflow = (await loadWorkflows()).find(w => w.id === String(req.params.id));
       if (!workflow) return sendError(res, 404, '流程不存在');
       if (isPendingDisposal(workflow)) return sendError(res, 409, '流程在待弃置中，请先恢复到正式流程再发起新运行；已有任务不受影响。');
+      const placeholderRefNames = new Set(
+        (workflow.manifest?.references || [])
+          .filter(item => /\{\{[^}]+\}\}/.test(item.path))
+          .map(item => item.name),
+      );
       const hasRequiredEnvironment = !!workflow.manifest && [
         ...workflow.manifest.software,
-        ...workflow.manifest.references,
+        ...workflow.manifest.references.filter(item => !placeholderRefNames.has(item.name)),
       ].some(item => item.required);
       let preflight = await readCachedPreflight(session.exec, workflow);
       let preflightError = '';
@@ -77,7 +82,14 @@ export function registerWorkflowRunRoutes(
           preflightError = err instanceof Error ? err.message : String(err);
         }
       }
-      const ready = hasRequiredEnvironment ? preflight?.ready === true : true;
+      // 占位符型参考数据（如 {{REF_FA}}）属于运行时参数，由表单或对话确认，不当作固定环境缺失触发 blocked_env。
+      const preflightFixedReady = preflight
+        ? [
+            ...preflight.software,
+            ...preflight.references.filter(item => !placeholderRefNames.has(item.name)),
+          ].every(item => item.ok || !item.required)
+        : false;
+      const ready = hasRequiredEnvironment ? preflightFixedReady : true;
       let run = await createWorkflowRun(session.exec, session.home, workflow, sanitizeRunConfig(req.body), ready, {
         sftp: session.sftp,
         scheduler: session.scheduler,
@@ -113,7 +125,10 @@ export function registerWorkflowRunRoutes(
       if (!session) return sendError(res, 401, '需要活跃的 SSH 会话');
       const runDir = String(req.body?.runDir || '');
       const patch = (req.body?.patch || {}) as WorkflowRunPatch;
-      const run = await updateWorkflowRun(session.exec, session.home, runDir, patch, { scheduler: session.scheduler });
+      const run = await updateWorkflowRun(session.exec, session.home, runDir, patch, {
+        scheduler: session.scheduler,
+        clusterJobConfig: session.clusterJobConfig,
+      });
       onRunChanged?.(session.sessionId, run);
       res.json({ success: true, run });
     } catch (err: any) {

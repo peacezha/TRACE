@@ -93,8 +93,10 @@ export interface PreflightRunIssue {
   /** 展示名 */
   label: string;
   message: string;
-  /** blocker 必须解决后才允许开始运行；warn 可由用户明确接受后继续 */
+  /** blocker 必须解决后才允许开始运行；warn 可由用户明确接受或在对话中由 AI 推断确认后继续 */
   severity: 'blocker' | 'warn';
+  /** 为 true 表示此项因留空/占位符待定，可直接进入对话由 AI 结合上下文与历史记录推断并询问用户确认 */
+  deferToChat?: boolean;
 }
 
 /** 启动前整体检查结果：用本次运行配置一次性扫描软件/参考数据/输入数据/参数/脚本占位符 */

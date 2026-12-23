@@ -76,11 +76,21 @@ export interface WorkflowRun {
   error?: string;
 }
 
+/** 运行中经用户在对话里确认后增量补齐的配置项（合并进 run.config 并重渲染尚未提交的步骤脚本）。 */
+export interface WorkflowRunConfigPatch {
+  inputs?: string[];
+  params?: Record<string, string>;
+  stepParams?: Record<number, Record<string, string>>;
+  referenceOverrides?: Record<string, string>;
+}
+
 export interface WorkflowRunPatch {
   /** 可选乐观锁；不等于当前 revision 时拒绝更新。 */
   expectedRevision?: number;
   /** 用户明确要求重跑时，把该步骤及其后续步骤原子重置为 pending。 */
   restartFromStep?: number;
+  /** 合并经用户确认的输入/参数/参考路径并刷新待执行步骤脚本。 */
+  config?: WorkflowRunConfigPatch;
   status?: WorkflowRunStatus;
   currentStep?: number;
   summary?: string;

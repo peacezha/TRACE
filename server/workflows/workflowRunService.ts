@@ -663,7 +663,7 @@ export async function updateWorkflowRun(
   home: string,
   runDir: string,
   patch: WorkflowRunPatch,
-  options: { acknowledgeFailedQc?: boolean; scheduler?: SchedulerKind } & RunIoTimeouts = {},
+  options: { acknowledgeFailedQc?: boolean; scheduler?: SchedulerKind; clusterJobConfig?: ClusterJobConfig } & RunIoTimeouts = {},
 ): Promise<WorkflowRun> {
   const safeDir = resolveWorkflowRunDir(home, runDir);
   if (!safeDir) throw new Error('非法流程运行目录');
@@ -721,6 +721,75 @@ export async function updateWorkflowRun(
   if (options.acknowledgeFailedQc) {
     if (!Number.isInteger(patch.expectedRevision)) throw new Error('确认质控风险前必须刷新运行状态并提供 revision');
     for (const step of unresolvedQcFailures(run)) step.qcOverride = { approvedAt: now, revision: run.revision };
+  }
+
+  if (patch.config && typeof patch.config === 'object') {
+    const base = sanitizeRunConfig(run.config);
+    const nextInputs = Array.isArray(patch.config.inputs)
+      ? patch.config.inputs.map(String).map(s => s.trim()).filter(Boolean).slice(0, 200)
+      : base.inputs;
+    const nextParams = { ...base.params, ...cleanRecord(patch.config.params) };
+    const nextReferenceOverrides = { ...base.referenceOverrides, ...cleanRecord(patch.config.referenceOverrides) };
+    const nextStepParams: Record<number, Record<string, string>> = { ...base.stepParams };
+    for (const [stepKey, stepValues] of Object.entries(cleanStepParams(patch.config.stepParams))) {
+      const n = Number(stepKey);
+      nextStepParams[n] = { ...(nextStepParams[n] || {}), ...stepValues };
+    }
+    const mergedConfig: WorkflowRunConfig = {
+      ...base,
+      inputs: nextInputs,
+      params: nextParams,
+      stepParams: nextStepParams,
+      referenceOverrides: nextReferenceOverrides,
+    };
+    run.config = mergedConfig;
+    const allowedReadPaths = [...new Set([
+      ...mergedConfig.inputs,
+      ...Object.values(mergedConfig.referenceOverrides),
+      ...Object.entries(mergedConfig.params)
+        .filter(([key, val]) => val && /^(?:[/~])/.test(val.trim()) && /INPUT|DATA|DIR|PATH|REF|FASTA|GTF|GFF|INDEX|BAM|FQ|FASTQ|SAMPLE|SHEET/i.test(key))
+        .map(([, val]) => val.trim()),
+    ].filter(Boolean))];
+    const configCommands: string[] = [
+      atomicJsonCommand(`${safeDir}/config.json`, mergedConfig),
+      atomicJsonCommand(`${safeDir}/workspace.json`, {
+        policy: 'isolated-run-v1',
+        writableRoot: safeDir,
+        allowedReadPaths,
+        updatedAt: now,
+      }),
+    ];
+    // 尝试读取创建时固化的流程快照，原子重渲染所有尚未执行且未被用户手动改写的步骤脚本。
+    try {
+      const rawSnapshot = await exec(`if [ -f ${shq(`${safeDir}/workflow.snapshot.json`)} ]; then cat ${shq(`${safeDir}/workflow.snapshot.json`)}; fi`, options.readTimeoutMs ?? 15_000);
+      const snapshot = rawSnapshot.trim() ? JSON.parse(rawSnapshot) as Workflow : null;
+      if (snapshot && Array.isArray(snapshot.steps)) {
+        const scriptWrites: string[] = [];
+        for (const step of run.steps) {
+          if (step.status !== 'pending' || step.scriptUserModified || step.submittedScriptHash || (step.jobIds?.length || 0) > 0) continue;
+          if (!snapshot.steps[step.n - 1]) continue;
+          const rendered = buildWorkflowStepScript(
+            snapshot,
+            mergedConfig,
+            step.n,
+            safeDir,
+            options.scheduler ?? 'lsf',
+            options.clusterJobConfig,
+          );
+          const scriptPath = workflowStepScriptPath(safeDir, step.n);
+          scriptWrites.push(atomicTextCommand(scriptPath, rendered));
+          step.scriptPath = scriptPath;
+          step.scriptUpdatedAt = now;
+          step.scriptHash = contentHash(rendered);
+        }
+        if (scriptWrites.length > 0) {
+          configCommands.push(...scriptWrites, `chmod u+x ${shq(`${safeDir}/code`)}/step-*.sh`);
+        }
+      }
+    } catch {
+      // 快照缺失或不可解析时仍保底更新 run.json / config.json / workspace.json。
+    }
+    await exec(configCommands.join('\n'), options.writeTimeoutMs ?? 20_000);
   }
 
   if (patch.status && RUN_STATUSES.has(patch.status)) run.status = patch.status;

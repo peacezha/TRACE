@@ -175,24 +175,44 @@ describe('FlowRunnerDrawer', () => {
     expect(container.querySelector('path[data-from="star"][data-to="kallisto"]')).toBeNull();
   });
 
-  it('未选数据时点运行给出错误提示，选数据后先创建正式运行再触发 onRun', async () => {
+  it('未选数据与未填必填参数时可直接运行并保留上下文交由 AI 在对话中推断确认；填齐后以专属对话运行', async () => {
     const onRun = vi.fn();
     const onClose = vi.fn();
     render(<FlowRunnerDrawer workflow={makeWorkflow()} sessionId="s1" onClose={onClose} onRun={onRun} />);
-    fireEvent.click(screen.getByText('运行流程'));
-    expect(onRun).not.toHaveBeenCalled();
-    expect(screen.getByText(/请先选择要处理的数据/)).toBeInTheDocument();
+    expect(screen.getByText(/项路径\/参数未填，可直接启动/)).toBeInTheDocument();
 
-    // 手动输入路径回车添加，INPUT_DIR 参数也填上
+    // 留空点击运行 → 不再硬阻断，直接创建运行并在协议中告知 AI 结合上下文与历史记录推断确认
+    fireEvent.click(screen.getByText('运行流程'));
+    await waitFor(() => expect(onRun).toHaveBeenCalledTimes(1));
+    const deferredMsg = onRun.mock.calls[0][0] as string;
+    expect(onRun.mock.calls[0][1]).toEqual({ dedicatedConversation: true, preserveContext: true });
+    expect(deferredMsg).toContain('run-test-001');
+    expect(deferredMsg).toContain('尚未在表单中填写');
+    expect(deferredMsg).toContain('INPUT_DIR');
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // 填齐数据与全部必填参数/参考覆盖后再启动 → 干净走专属对话（不带 preserveContext）
+    cleanup();
+    vi.clearAllMocks();
+    const onRunFull = vi.fn();
+    const onCloseFull = vi.fn();
+    const wfNoPlaceholderRef = makeWorkflow({
+      manifest: {
+        software: [{ name: 'FastQC', module: 'FastQC/0.11.9', required: true }],
+        references: [],
+        inputHint: 'FASTQ 目录',
+        qcGates: [],
+      },
+    });
+    render(<FlowRunnerDrawer workflow={wfNoPlaceholderRef} sessionId="s1" onClose={onCloseFull} onRun={onRunFull} />);
     const pathInput = screen.getByPlaceholderText('或手动输入计算资源路径后回车');
     fireEvent.change(pathInput, { target: { value: '/data/fastq' } });
     fireEvent.keyDown(pathInput, { key: 'Enter' });
     fireEvent.change(screen.getByPlaceholderText('INPUT_DIR'), { target: { value: '/data/fastq' } });
     fireEvent.click(screen.getByText('运行流程'));
-    await waitFor(() => expect(onRun).toHaveBeenCalledTimes(1));
-    const message = onRun.mock.calls[0][0] as string;
-    // 启动正式运行 → 告知 App 开该次运行专属的对话
-    expect(onRun.mock.calls[0][1]).toEqual({ dedicatedConversation: true });
+    await waitFor(() => expect(onRunFull).toHaveBeenCalledTimes(1));
+    const message = onRunFull.mock.calls[0][0] as string;
+    expect(onRunFull.mock.calls[0][1]).toEqual({ dedicatedConversation: true });
     expect(createWorkflowRun).toHaveBeenCalledWith('wf-test', expect.objectContaining({
       inputs: ['/data/fastq'],
       params: expect.objectContaining({ INPUT_DIR: '/data/fastq', THREADS: '8' }),
@@ -200,7 +220,7 @@ describe('FlowRunnerDrawer', () => {
     expect(message).not.toContain('/data/fastq');
     expect(message).not.toContain('THREADS = 8');
     expect(message).toContain('run-test-001');
-    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onCloseFull).toHaveBeenCalledTimes(1);
   });
 
   it('纯参数运维流程不要求也不显示数据目录', async () => {
@@ -223,15 +243,32 @@ describe('FlowRunnerDrawer', () => {
     expect(onRun.mock.calls[0][0]).not.toContain('JOBID = 12345');
   });
 
-  it('必填参数未填时阻止运行', () => {
+  it('已填参数格式或范围非法时仍阻止运行，而仅含 deferToChat 缺项的预检直接进对话', async () => {
     const onRun = vi.fn();
-    render(<FlowRunnerDrawer workflow={makeWorkflow()} sessionId="s1" onClose={() => {}} onRun={onRun} />);
-    const pathInput = screen.getByPlaceholderText('或手动输入计算资源路径后回车');
-    fireEvent.change(pathInput, { target: { value: '/data/fastq' } });
-    fireEvent.keyDown(pathInput, { key: 'Enter' });
+    render(<FlowRunnerDrawer workflow={makeWorkflow({
+      params: [
+        { name: 'INPUT_DIR', label: '输入目录', type: 'path' },
+        { name: 'THREADS', label: '线程数', type: 'number', min: 1, max: 32, defaultValue: '8' },
+      ],
+    })} sessionId="s1" onClose={() => {}} onRun={onRun} />);
+    fireEvent.change(screen.getByDisplayValue('8'), { target: { value: '999' } });
     fireEvent.click(screen.getByText('运行流程'));
     expect(onRun).not.toHaveBeenCalled();
-    expect(screen.getByText(/参数未填写.*输入目录/)).toBeInTheDocument();
+    expect(screen.getByText(/线程数不能大于 32/)).toBeInTheDocument();
+
+    // 修正为合法数值、保留 INPUT_DIR 为空，预检只返回 deferToChat → 直接进对话，不弹拦截卡
+    vi.mocked(runPreflightForConfig).mockResolvedValueOnce({
+      ok: true,
+      preflight: null,
+      issues: [
+        { kind: 'param', name: 'INPUT_DIR', label: '输入目录', message: '尚未填写', severity: 'warn', deferToChat: true },
+      ],
+    });
+    fireEvent.change(screen.getByDisplayValue('999'), { target: { value: '16' } });
+    fireEvent.click(screen.getByText('运行流程'));
+    await waitFor(() => expect(onRun).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText('启动前整体检查')).not.toBeInTheDocument();
+    expect(onRun.mock.calls[0][1]).toEqual({ dedicatedConversation: true, preserveContext: true });
   });
 
   it('启动前整体检查发现问题时弹集中解答卡，解答重检通过后才创建运行', async () => {
