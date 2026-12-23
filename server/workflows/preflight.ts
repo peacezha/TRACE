@@ -2,7 +2,7 @@
 // 所有检查命令均为只读。module load 仅在隔离子 shell 中验证可加载性，不修改登录环境、不安装。
 // 目录约定：~/trace_lab_flows/<slug>/{01_software,02_reference,03_workspace,04_results}
 import type { Workflow } from './workflowTypes';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type {
   FlowManifest,
   PreflightItemResult,
@@ -162,13 +162,18 @@ function referenceCheckScript(item: ReferenceItem, idx: number): string {
     `echo "${tag}|1|存在（${item.path}，$sz）"; else echo "${tag}|0|不存在: ${item.path}"; fi`;
 }
 
-/** 把 JSON 经 base64 写到集群文件（避免 heredoc 引号问题） */
+/** 把 JSON 经 base64 写到集群文件（小文件走单行 echo，超大清单走 quoted heredoc 防 MAX_ARG_STRLEN 越界） */
 function writeJsonScript(remotePath: string, value: unknown): string {
   const b64 = Buffer.from(JSON.stringify(value, null, 2), 'utf-8').toString('base64');
   // 注意：~ 在单引号内不展开，会写到字面量 "~" 目录导致缓存静默丢失；
   // 统一展开为 "$HOME/..." 再用双引号包住
   const target = remotePath.startsWith('~/') ? `"$HOME/${remotePath.slice(2)}"` : shq(remotePath);
-  return `echo ${shq(b64)} | base64 -d > ${target} 2>/dev/null || true`;
+  if (b64.length <= 32 * 1024) {
+    return `echo ${shq(b64)} | base64 -d > ${target} 2>/dev/null || true`;
+  }
+  const marker = `__TRACE_PF_${randomBytes(6).toString('hex')}__`;
+  const wrapped = b64.replace(/.{1,76}/g, '$&\n').trimEnd();
+  return `{ base64 -d > ${target} <<'${marker}'\n${wrapped}\n${marker}\n} 2>/dev/null || true`;
 }
 
 const SCHED_DETECT =

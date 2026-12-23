@@ -146,16 +146,62 @@ export function resolveWorkflowRunDir(home: string, runDir: string): string | nu
   return expanded.replace(/\/+$/, '');
 }
 
+/** 单条 printf 参数与单批命令的安全字节上限（远低于 Linux MAX_ARG_STRLEN 128 KB） */
+const INLINE_B64_MAX_CHARS = 32 * 1024;
+const EXEC_BATCH_MAX_BYTES = 32 * 1024;
+
+function atomicBase64WriteCommand(filePath: string, payload: string): string {
+  const tmp = `${filePath}.tmp-${crypto.randomBytes(4).toString('hex')}`;
+  if (payload.length <= INLINE_B64_MAX_CHARS) {
+    return `printf %s ${shq(payload)} | base64 -d > ${shq(tmp)} && mv ${shq(tmp)} ${shq(filePath)}`;
+  }
+  const marker = `__TRACE_B64_${crypto.randomBytes(6).toString('hex')}__`;
+  const wrapped = payload.replace(/.{1,76}/g, '$&\n').trimEnd();
+  return `{ base64 -d > ${shq(tmp)} <<'${marker}'\n${wrapped}\n${marker}\n} && mv ${shq(tmp)} ${shq(filePath)} || { rm -f ${shq(tmp)}; exit 1; }`;
+}
+
 function atomicJsonCommand(filePath: string, value: unknown): string {
   const payload = Buffer.from(JSON.stringify(value, null, 2), 'utf8').toString('base64');
-  const tmp = `${filePath}.tmp-${crypto.randomBytes(4).toString('hex')}`;
-  return `printf %s ${shq(payload)} | base64 -d > ${shq(tmp)} && mv ${shq(tmp)} ${shq(filePath)}`;
+  return atomicBase64WriteCommand(filePath, payload);
 }
 
 function atomicTextCommand(filePath: string, content: string): string {
   const payload = Buffer.from(content, 'utf8').toString('base64');
-  const tmp = `${filePath}.tmp-${crypto.randomBytes(4).toString('hex')}`;
-  return `printf %s ${shq(payload)} | base64 -d > ${shq(tmp)} && mv ${shq(tmp)} ${shq(filePath)}`;
+  return atomicBase64WriteCommand(filePath, payload);
+}
+
+/**
+ * 将多条写文件命令按字节上限分批提交：小流程保持单次 SSH 往返，
+ * 多步骤大流程（如 18 步文献流程）拆成多个安全批次，避免触碰 `/bin/bash -c` 128 KB 参数上限。
+ */
+async function execCommandBatches(
+  exec: RunExec,
+  commands: string[],
+  timeoutMs: number,
+  maxBatchBytes = EXEC_BATCH_MAX_BYTES,
+): Promise<void> {
+  if (commands.length === 0) return;
+  let batch: string[] = [];
+  let batchBytes = 0;
+  const flush = async () => {
+    if (batch.length === 0) return;
+    const joined = batch.join('\n');
+    batch = [];
+    batchBytes = 0;
+    await exec(joined, timeoutMs);
+  };
+  for (const cmd of commands) {
+    const cmdBytes = Buffer.byteLength(cmd, 'utf8') + 1;
+    if (batch.length > 0 && batchBytes + cmdBytes > maxBatchBytes) {
+      await flush();
+    }
+    batch.push(cmd);
+    batchBytes += cmdBytes;
+    if (batchBytes >= maxBatchBytes) {
+      await flush();
+    }
+  }
+  await flush();
 }
 
 export function workflowStepScriptPath(runDir: string, stepNumber: number): string {
@@ -552,7 +598,7 @@ export async function createWorkflowRun(
     `mkdir -p ${shq(`${home.replace(/\/+$/, '')}/trace_lab_flows/.trace`)}`,
     `printf '%s\\n' ${shq(safeDir)} >> ${shq(`${home.replace(/\/+$/, '')}/trace_lab_flows/.trace/run-index.txt`)}`,
   ];
-  await exec(commands.join('\n'), 30_000);
+  await execCommandBatches(exec, commands, 30_000);
 
   // 流程资产自动部署（如 wheatomics.py）：创建 RUN 即就位，避免 Agent 满世界找脚本
   // 空转几十步（v0.2.2 用户实测踩中）。部署失败不阻断 RUN 创建，步骤执行时如实暴露。
@@ -789,7 +835,7 @@ export async function updateWorkflowRun(
     } catch {
       // 快照缺失或不可解析时仍保底更新 run.json / config.json / workspace.json。
     }
-    await exec(configCommands.join('\n'), options.writeTimeoutMs ?? 20_000);
+    await execCommandBatches(exec, configCommands, options.writeTimeoutMs ?? 20_000);
   }
 
   if (patch.status && RUN_STATUSES.has(patch.status)) run.status = patch.status;

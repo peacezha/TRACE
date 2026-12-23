@@ -425,4 +425,48 @@ describe('workflowRunService', () => {
     expect(ws.allowedReadPaths).toContain('/public/home/u/raw_fq');
     expect(ws.allowedReadPaths).toContain('/refs/wheat_v2.1.fa');
   });
+
+  it('18 步超长文献流程创建运行时自动分批并使用 heredoc 写入大快照，避免触发 /bin/bash: Argument list too long', async () => {
+    const bigSteps = Array.from({ length: 18 }, (_, i) => ({
+      id: `step-${i + 1}`,
+      title: `分析步骤 ${i + 1}`,
+      command: `echo "step ${i + 1}"\n# ${'A'.repeat(2400)}\necho done`,
+      notes: `详细说明 ${'说明'.repeat(120)}`,
+    }));
+    const bigWorkflow = {
+      id: 'wf-big-18',
+      name: '18步大型文献流程',
+      description: '超长流程测试',
+      keywords: [],
+      params: [{ name: 'INPUT_DIR', label: '输入目录', type: 'path' as const }],
+      steps: bigSteps,
+      source: 'user' as const,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const batches: string[] = [];
+    const exec = async (command: string) => {
+      batches.push(command);
+      return '';
+    };
+
+    const run = await createWorkflowRun(exec, '/home/u', bigWorkflow, {
+      inputs: ['/data/fq'],
+      params: { INPUT_DIR: '/data/fq' },
+    });
+
+    expect(run.totalSteps).toBe(18);
+    // 18 步大流程已自动拆分为多个安全批次，不再把全部脚本与快照硬塞进一条命令
+    expect(batches.length).toBeGreaterThan(2);
+    // 超过 32 KB 的 workflow.snapshot.json 改用 quoted heredoc 写入，不出现超长单行 printf 参数
+    const snapshotBatch = batches.find(b => b.includes('workflow.snapshot.json')) || '';
+    expect(snapshotBatch).toContain("<<'__TRACE_B64_");
+    expect(snapshotBatch).not.toContain('printf %s');
+    // 除超大单文件 heredoc 外，每条单行 printf 参数均不超过 32 KB
+    for (const batch of batches) {
+      for (const m of batch.matchAll(/printf %s '([^']+)'/g)) {
+        expect(m[1].length).toBeLessThanOrEqual(32 * 1024);
+      }
+    }
+  });
 });

@@ -4,6 +4,8 @@ import {
   ClusterSession,
   HostFingerprintMismatchError,
   HostFingerprintRequiredError,
+  SSH_INLINE_EXEC_MAX_BYTES,
+  SSH_STDIN_EXEC_COMMAND,
   type ClusterCredentials,
 } from './clusterSession';
 
@@ -673,5 +675,26 @@ describe('ClusterSession', () => {
     expect(disconnected).toHaveBeenCalledWith(
       expect.objectContaining({ reason: expect.stringContaining('keepalive-probe-failed') }),
     );
+  });
+
+  it('streams oversized commands over stdin via bash -s instead of hitting Linux MAX_ARG_STRLEN', async () => {
+    const { client, session } = await connectTrusted();
+    const shortCmd = 'echo hello';
+    const shortPromise = session.execDetailed(shortCmd);
+    client.execStream.emit('data', Buffer.from('hello\n'));
+    client.execStream.emit('close', 0);
+    await expect(shortPromise).resolves.toEqual({ stdout: 'hello\n', stderr: '', exitCode: 0 });
+    expect(client.exec).toHaveBeenLastCalledWith(shortCmd, expect.any(Function));
+    expect(client.execStream.end).not.toHaveBeenCalled();
+
+    // 超过 48 KB（或含多字节中文超过字节阈值）的命令走 stdin 通道，避免 /bin/bash: Argument list too long
+    client.execStream = new FakeChannel();
+    const hugeCmd = `echo "${'x'.repeat(SSH_INLINE_EXEC_MAX_BYTES + 1024)}"`;
+    const hugePromise = session.execDetailed(hugeCmd);
+    expect(client.exec).toHaveBeenLastCalledWith(SSH_STDIN_EXEC_COMMAND, expect.any(Function));
+    expect(client.execStream.end).toHaveBeenCalledWith(`${hugeCmd}\n`, 'utf8');
+    client.execStream.emit('data', Buffer.from('ok\n'));
+    client.execStream.emit('close', 0);
+    await expect(hugePromise).resolves.toEqual({ stdout: 'ok\n', stderr: '', exitCode: 0 });
   });
 });

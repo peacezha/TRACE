@@ -83,6 +83,14 @@ function answerPrompt(
   return credentials.password;
 }
 
+/**
+ * Linux 内核单个命令行参数上限（MAX_ARG_STRLEN）为 128 KB。
+ * OpenSSH client.exec(command) 会把 command 作为单个参数传给 `/bin/bash -c`，
+ * 超过安全阈值时改走 stdin 管道（bash -s）送入脚本，彻底避免 `Argument list too long`（E2BIG）。
+ */
+export const SSH_INLINE_EXEC_MAX_BYTES = 48 * 1024;
+export const SSH_STDIN_EXEC_COMMAND = "sh -c 'if command -v bash >/dev/null 2>&1; then exec bash -s; else exec sh -s; fi'";
+
 export class ClusterSession extends EventEmitter {
   state: ConnectionState = 'disconnected';
   shell?: ClientChannel;
@@ -736,8 +744,11 @@ export class ClusterSession extends EventEmitter {
         abort(new Error(`Command timed out after ${timeoutMs} ms`));
       }, timeoutMs);
 
+      const useStdinExec = Buffer.byteLength(command, 'utf8') > SSH_INLINE_EXEC_MAX_BYTES;
+      const remoteCommand = useStdinExec ? SSH_STDIN_EXEC_COMMAND : command;
+
       try {
-        client.exec(command, (error, channel) => {
+        client.exec(remoteCommand, (error, channel) => {
           if (settled) {
             channel?.close();
             return;
@@ -751,6 +762,10 @@ export class ClusterSession extends EventEmitter {
           stream.stderr.on('data', onStderr);
           stream.on('error', onStreamError);
           stream.on('close', onCommandClose);
+          if (useStdinExec) {
+            const payload = command.endsWith('\n') ? command : `${command}\n`;
+            stream.end(payload, 'utf8');
+          }
         });
       } catch (error) {
         finish({ error: toError(error) });
