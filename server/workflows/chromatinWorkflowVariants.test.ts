@@ -40,12 +40,19 @@ describe('DAP/ChIP/ATAC bilingual QC workflows', () => {
       expect(workflow.steps.at(-1)?.notes).toContain('Library QC failed');
       expect(JSON.stringify(workflow)).not.toMatch(/[\u3400-\u9fff]/);
     }
-    for (const id of ['builtin-dapseq-tf', 'encode-chipseq-tf', 'encode-chipseq-histone', 'encode-atacseq']) {
+    for (const id of ['builtin-dapseq-tf', 'encode-chipseq-histone', 'encode-atacseq']) {
       const workflow = workflows.find(item => item.id === id)!;
-      expect(workflow.name).toContain('中文版');
+      expect(workflow.name).toMatch(/^ENCODE 适配 .+ 分析流程$/);
       expect(workflow.steps.at(-1)?.command).toContain('--language zh');
       expect(workflow.steps.at(-1)?.notes).toContain('文库质控失败');
     }
+    const chipAdapted = workflows.find(item => item.id === 'encode-chipseq-histone')!;
+    expect(chipAdapted.name).toBe('ENCODE 适配 ChIP-seq 分析流程');
+    expect(chipAdapted.params.some(param => param.name === 'TRIMMER')).toBe(true);
+    expect(chipAdapted.steps.some(step => step.id === 'trim' && step.title.includes('Trim Galore + Trimmomatic'))).toBe(true);
+    expect(chipAdapted.manifest?.software.some(item => item.name === 'Trim Galore')).toBe(true);
+    expect(chipAdapted.manifest?.software.some(item => item.name === 'Trimmomatic')).toBe(true);
+    expect(chipAdapted.steps[3].command).toContain('trimmed/*_R1.trimmed.fq.gz');
   });
 
   it('uses the requested geneR1 BED6 profile and does not apply the old reference-point TSS gate', () => {

@@ -21,8 +21,21 @@ const SEED_MARKER_PATH = dataPath('workflows', '.bioskills-seed-version');
  */
 const DELETED_SEEDS_PATH = dataPath('workflows', 'deleted-builtin-seeds.json');
 const CATALOGUE_CLEANUP_PATH = dataPath('workflows', '.catalogue-cleanup-v0.5.16.json');
-export const REQUESTED_KEEP_IDS = new Set(['bioskills-atacseq-pipeline', 'bioskills-chipseq-pipeline']);
-export const REQUESTED_REMOVE_IDS = new Set(['bioskills-hic-pipeline', 'bioskills-clip-pipeline', 'bioskills-causal-genomics-pipeline', 'bioskills-crispr-editing-pipeline', 'encode-rampage']);
+export const REQUESTED_KEEP_IDS = new Set<string>([]);
+export const REQUESTED_REMOVE_IDS = new Set([
+  'bioskills-hic-pipeline',
+  'bioskills-clip-pipeline',
+  'bioskills-causal-genomics-pipeline',
+  'bioskills-crispr-editing-pipeline',
+  'bioskills-atacseq-pipeline',
+  'bioskills-chipseq-pipeline',
+  'bioskills-methylation-pipeline',
+  'encode-chipseq-tf-dag',
+  'builtin-job-troubleshoot',
+  'builtin-disk-cleanup',
+  'builtin-rnaseq-qc-align',
+  'encode-rampage',
+]);
 let requestedCleanupEnabled = false;
 export function enableRequestedCatalogueCleanup(): void { requestedCleanupEnabled = true; }
 /** bioSkills 种子版本：提取规则变化时递增，触发老库重新生成 */
@@ -58,7 +71,6 @@ export const BUILTIN_CATEGORIES: Record<string, string> = {
   'bioskills-somatic-variant-pipeline': CATEGORY_GENOMICS,
   'bioskills-liquid-biopsy-pipeline': CATEGORY_GENOMICS,
   // 转录组与表观调控
-  'builtin-rnaseq-qc-align': CATEGORY_TRANSCRIPTOME,
   'encode-chipseq-tf': CATEGORY_TRANSCRIPTOME,
   'encode-chipseq-tf-dag': CATEGORY_TRANSCRIPTOME,
   'builtin-dapseq-tf': CATEGORY_TRANSCRIPTOME,
@@ -77,11 +89,8 @@ export const BUILTIN_CATEGORIES: Record<string, string> = {
   'encode-eclip': CATEGORY_TRANSCRIPTOME,
   'encode-longread-rnaseq': CATEGORY_TRANSCRIPTOME,
   'bioskills-expression-to-pathways': CATEGORY_TRANSCRIPTOME,
-  'bioskills-atacseq-pipeline': CATEGORY_TRANSCRIPTOME,
-  'bioskills-chipseq-pipeline': CATEGORY_TRANSCRIPTOME,
   'bioskills-grn-pipeline': CATEGORY_TRANSCRIPTOME,
   'bioskills-merip-pipeline': CATEGORY_TRANSCRIPTOME,
-  'bioskills-methylation-pipeline': CATEGORY_TRANSCRIPTOME,
   'bioskills-riboseq-pipeline': CATEGORY_TRANSCRIPTOME,
   'bioskills-spatial-pipeline': CATEGORY_TRANSCRIPTOME,
   'bioskills-splicing-pipeline': CATEGORY_TRANSCRIPTOME,
@@ -109,9 +118,7 @@ export const BUILTIN_CATEGORIES: Record<string, string> = {
   'builtin-hidog-vector-trace': CATEGORY_CRISPR,
   'builtin-hidog-amplicon': CATEGORY_CRISPR,
   'bioskills-crispr-screen-pipeline': CATEGORY_CRISPR,
-  // 任务管理与通用工具
-  'builtin-job-troubleshoot': CATEGORY_OPS,
-  'builtin-disk-cleanup': CATEGORY_OPS,
+  // 任务管理与通用工具（集群作业排查与磁盘空间清理已迁移至 skills/hpc/ 技能库）
   'builtin-blast': CATEGORY_OPS,
 };
 
@@ -330,49 +337,6 @@ export function builtinWorkflows(includeRetired = false): Workflow[] {
         { source: 'hidog/hidogV11_trace_runner.py', remotePath: 'hidog/hidogV11_trace_runner.py', label: 'TRACE 参数校验与启动器' },
         { source: 'hidog/hidogV11_trace_report.py', remotePath: 'hidog/hidogV11_trace_report.py', label: '自动 QC 与报告生成器' },
       ],
-      source: 'builtin',
-      createdAt: now,
-      updatedAt: now,
-    },
-    {
-      id: 'builtin-rnaseq-qc-align',
-      name: 'RNA-seq 质控与定量流程',
-      description: '从原始 FASTQ 到表达定量的标准上游流程：FastQC 质控 → Trimmomatic 修剪 → kallisto 定量。',
-      keywords: ['转录组', 'rnaseq', 'rna-seq', 'rna', '质控', 'fastq', 'fastqc', 'trimmomatic', 'kallisto', '定量', '表达量'],
-      params: [
-        { name: 'INPUT_DIR', label: 'FASTQ directory (*_R1.fq.gz / *_R2.fq.gz)', type: 'path' },
-        { name: 'SAMPLE_LIST', label: '样本列表文件（cut -f 1 逐行读）', type: 'path', required: false, placeholder: '可留空，AI 运行时协助生成' },
-        { name: 'KALLISTO_INDEX', label: 'kallisto 索引（.idx）路径', type: 'path', required: false, placeholder: '可留空，AI 运行时协助查找或构建' },
-        { name: 'GTF', label: 'Gene annotation GTF path', type: 'path', required: false, placeholder: '可留空，AI 运行时协助查找' },
-        { name: 'CHROM_TABLE', label: '染色体长度表路径', type: 'path', required: false, placeholder: '可留空，AI 运行时协助生成' },
-        { name: 'QUEUE', label: 'Queue', defaultValue: 'q2680v2', type: 'select', options: ['q2680v2', 'normal', 'smp', 'high'] },
-        { name: 'THREADS', label: 'Threads', defaultValue: '8', type: 'number' },
-      ],
-      steps: [
-        { title: 'Read-only preflight: software, inputs and references', command: 'module av FastQC/Trimmomatic/kallisto 确认可加载；ls -ld {{INPUT_DIR}}；ls -l {{SAMPLE_LIST}} {{KALLISTO_INDEX}} {{GTF}} {{CHROM_TABLE}}；缺失先问用户' },
-        { title: 'FastQC raw read QC', command: '#BSUB -J rnaseq_qc -n 1 -q {{QUEUE}}\nmodule load FastQC/0.11.9\ncd {{INPUT_DIR}} && mkdir -p fastqc_results\nfastqc *.fq.gz -o ./fastqc_results -t {{THREADS}}', notes: '写成 rnaseq_qc.lsf 后 bsub 提交；先看报告再决定后续' },
-        { title: 'Trimmomatic 去接头与低质量修剪', command: '#BSUB -J rnaseq_trim -n {{THREADS}} -q {{QUEUE}}\ncd {{INPUT_DIR}}\nmodule load Trimmomatic/0.32-Java-1.8.0_92\ncut -f 1 {{SAMPLE_LIST}} | while read i; do\njava -jar $EBROOTTRIMMOMATIC/trimmomatic-0.32.jar PE -phred33 "$i"_R1.fq.gz "$i"_R2.fq.gz "$i"_R1_paired.fq.gz "$i"_R1_unpaired.fq.gz "$i"_R2_paired.fq.gz "$i"_R2_unpaired.fq.gz ILLUMINACLIP:$EBROOTTRIMMOMATIC/adapters/NexteraPE-PE.fa:2:30:10:8:TRUE LEADING:3 TRAILING:3 SLIDINGWINDOW:4:15 MINLEN:36 2>trim_"$i".log\ndone', notes: '写成 rnaseq_trim.lsf 后 bsub 提交' },
-        { title: 'kallisto 转录本定量', command: '#BSUB -J rnaseq_kallisto -n {{THREADS}} -q {{QUEUE}}\nmodule load GCCcore/6.4.0\nmodule load kallisto/0.48.0\ncut -f 1 {{SAMPLE_LIST}} | while read i; do\n  kallisto quant -i {{KALLISTO_INDEX}} -o ${i} -t {{THREADS}} -b 100 -l 150 -s 50 --genomebam --gtf {{GTF}} --chromosomes {{CHROM_TABLE}} {{INPUT_DIR}}/${i}_R1.fq.gz {{INPUT_DIR}}/${i}_R2.fq.gz\ndone', notes: '写成 rnaseq_kallisto.lsf 后 bsub 提交；按参考脚本用原始 reads 定量' },
-        { title: 'Generate analysis report', command: 'python3 <RUN>/tools/encode_native_report.py --run-dir <RUN> --input-dir {{INPUT_DIR}} --report-dir <RUN>/reports/final-report\ntest -s <RUN>/reports/final-report/report.html', notes: '确定性报告生成器直接读取真实产物（QC 指标/峰文件/图）生成图文并茂的 HTML+MD 报告；AI 只需在回复里补充一段结论解读并给出报告绝对路径，不要重写报告文件' },
-      ],
-      manifest: {
-        software: [
-          { name: 'FastQC', module: 'FastQC/0.11.9', required: true },
-          { name: 'Trimmomatic', module: 'Trimmomatic/0.32-Java-1.8.0_92', required: true },
-          { name: 'kallisto', module: 'kallisto/0.48.0', prerequisiteModules: ['GCCcore/6.4.0'], versionCmd: 'kallisto version', required: true },
-        ],
-        references: [
-          { name: 'kallisto 索引', path: '{{KALLISTO_INDEX}}', type: 'index', source: '可留空：AI 运行时协助查找或在 02_reference/ 下构建（kallisto index）', required: false },
-          { name: 'Gene annotation GTF', path: '{{GTF}}', type: 'annotation', source: '可留空：AI 运行时协助从集群公共库 /share/database/ 匹配', required: false },
-          { name: '染色体长度表', path: '{{CHROM_TABLE}}', type: 'other', source: '可留空：AI 运行时协助由基因组生成', required: false },
-        ],
-        inputHint: '双端 FASTQ 目录（*_R1.fq.gz / *_R2.fq.gz）与样本列表文件',
-        qcGates: [
-          { afterStep: 2, metric: 'FastQC 碱基质量与接头含量', pass: 'Q30 >80%，接头含量 <5%', warn: 'Q30 70-80% 或接头 5-15%' },
-          { afterStep: 3, metric: '修剪后 reads 保留率', pass: '双端保留率 >70%', warn: '50-70%' },
-          { afterStep: 4, metric: 'kallisto 比对率', pass: 'pseudoalignment 率 >70%', warn: '50-70%' },
-        ],
-      },
       source: 'builtin',
       createdAt: now,
       updatedAt: now,
@@ -976,28 +940,6 @@ export function builtinWorkflows(includeRetired = false): Workflow[] {
       updatedAt: now,
     },
     {
-      id: 'builtin-job-troubleshoot',
-      name: '集群作业排查流程',
-      description: '作业失败或卡住时的标准排查路径：状态 → 日志 → 资源 → 重投。',
-      keywords: ['作业', '排查', '失败', '报错', '卡住', 'bjobs', '挂起', 'pend', 'exit', '排障'],
-      params: [{ name: 'JOBID', label: '作业号' }],
-      steps: [
-        { title: '查询当前作业状态', command: 'bjobs -l {{JOBID}} 2>&1', notes: '只查询这个作业号；不存在时进入下一步查历史，不扫描目录。' },
-        { title: '查询作业历史', command: 'bhist -l {{JOBID}} 2>&1 | head -160', notes: '用于已结束或已离开活动队列的作业。' },
-        { title: '读取调度器实时输出', command: 'bpeek {{JOBID}} 2>&1 | tail -80', optional: true, notes: '仅从 LSF 读取该作业输出，不在用户目录搜索 *.out/*.err。' },
-        { title: '读取作业资源核算', command: 'bacct -l {{JOBID}} 2>&1 | head -180', optional: true, notes: '只分析该作业实际 CPU、内存与退出原因，不盘点全局队列或磁盘。' },
-        { title: '形成排查结论', command: ':', notes: '安全空操作；仅根据前四步真实输出判断：运行中、排队、正常结束、退出失败或作业号不存在；写入步骤 summary，不生成额外报告。' },
-      ],
-      manifest: {
-        software: [],
-        references: [],
-        qcGates: [],
-      },
-      source: 'builtin',
-      createdAt: now,
-      updatedAt: now,
-    },
-    {
       id: 'builtin-blast',
       name: 'BLAST 同源比对流程',
       description: '建库 → 比对 → 结果整理的最小 BLAST 流程。',
@@ -1019,28 +961,6 @@ export function builtinWorkflows(includeRetired = false): Workflow[] {
           { name: '比对数据库 fasta', path: '{{DB}}', type: 'database', source: '用户自备，或公共库 /share/database/（NR/NT 等）', required: true },
         ],
         inputHint: '查询序列文件（fasta 格式）',
-        qcGates: [],
-      },
-      source: 'builtin',
-      createdAt: now,
-      updatedAt: now,
-    },
-    {
-      id: 'builtin-disk-cleanup',
-      name: '磁盘空间排查与清理流程',
-      description: '磁盘写满/配额不足时：定位大目录 → 确认可删项 → 移到 /tmp 或清理。',
-      keywords: ['磁盘', '空间', '清理', '配额', 'quota', 'du', '满', '不足'],
-      params: [],
-      steps: [
-        { title: '查看配额使用', command: 'quota -s 2>/dev/null || diskquota' },
-        { title: '定位大目录', command: 'du -sh .[!.]* * 2>/dev/null | sort -rh | head -20' },
-        { title: '查看大文件', command: 'find . -type f -size +2G -exec ls -lh {} \\; 2>/dev/null | head -20', optional: true },
-        { title: '待确认后移走到 /tmp（不要 rm）', command: 'echo "等待用户确认后执行：mv <目录> /tmp/"', notes: '需要用户确认后再执行' },
-      ],
-      manifest: {
-        software: [],
-        references: [],
-        inputHint: '需要排查的目录（默认当前目录）',
         qcGates: [],
       },
       source: 'builtin',
@@ -1124,7 +1044,18 @@ export function builtinWorkflows(includeRetired = false): Workflow[] {
   return includeRetired ? workflows : workflows.filter(w => !RETIRED_DUPLICATE_CHIP_IDS.has(w.id));
 }
 
-const RETIRED_DUPLICATE_CHIP_IDS = new Set(['encode-chipseq-tf', 'encode-chipseq-tf-en']);
+/** 已退役的内置流程 ID：默认不在活跃目录暴露；老用户升级时对未自定义的副本自动备份后移出。 */
+const RETIRED_DUPLICATE_CHIP_IDS = new Set([
+  'encode-chipseq-tf',
+  'encode-chipseq-tf-en',
+  'encode-chipseq-tf-dag',
+  'builtin-job-troubleshoot',
+  'builtin-disk-cleanup',
+  'builtin-rnaseq-qc-align',
+  'bioskills-atacseq-pipeline',
+  'bioskills-chipseq-pipeline',
+  'bioskills-methylation-pipeline',
+]);
 
 /** Preserve edited/user workflows and all cluster runs. Remove only untouched
  * duplicate definitions, after saving a recoverable backup. */

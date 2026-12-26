@@ -87,7 +87,7 @@ describe('HiDOG V11 builtin workflows', () => {
     const alignedIds = [
       'builtin-hidog-vector-trace', 'builtin-hidog-amplicon',
       // 核对首次启动时落盘的内置流程与源码定义。
-      'encode-chipseq-tf-dag', 'encode-chipseq-histone', 'encode-rnaseq-bulk', 'encode-atacseq',
+      'encode-chipseq-histone', 'encode-rnaseq-bulk', 'encode-atacseq',
       'encode-dnaseseq', 'encode-wgbs', 'encode-hic', 'encode-chiapet', 'encode-mirnaseq',
       'encode-eclip', 'encode-longread-rnaseq',
     ];

@@ -83,8 +83,9 @@ describe('BioSkills importer v2 generated contracts', () => {
     const refs = (slug: string) => workflows.find(item => item.id === `bioskills-${slug}`)?.manifest?.references.map(item => item.path);
     expect(refs('clinical-trial-pipeline')).toEqual([]);
     expect(refs('causal-genomics-pipeline')).toBeUndefined(); // Explicitly removed from the catalogue.
-    expect(refs('atacseq-pipeline')).toContain('{{GENOME_FASTA}}');
-    expect(refs('chipseq-pipeline')).toContain('{{GENOME_FASTA}}');
+    expect(refs('atacseq-pipeline')).toBeUndefined(); // Superseded by ENCODE-adapted ATAC-seq analysis pipeline.
+    expect(refs('chipseq-pipeline')).toBeUndefined(); // Superseded by ENCODE-adapted ChIP-seq analysis pipeline.
+    expect(refs('methylation-pipeline')).toBeUndefined(); // Explicitly removed (ENCODE-DCC WGBS/RRBS retained).
     expect(refs('gwas-pipeline')).toContain('{{VARIANT_ANNOTATION}}');
     expect(refs('edna-pipeline')).toContain('{{TAXONOMY_DB}}');
     expect(refs('cytometry-pipeline')).toContain('{{PANEL_FILE}}');

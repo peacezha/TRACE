@@ -319,12 +319,12 @@ describe('DELETE /api/workflows/:id', () => {
   });
 });
 
-describe('ENCODE 内置流程经 sanitize 字段不丢（抽查 encode-chipseq-tf）', () => {
+describe('ENCODE 内置流程经 sanitize 字段不丢（抽查 encode-chipseq-histone）', () => {
   it('params/manifest/steps 清洗后与内置定义一致', async () => {
     // Exercise the route sanitizers on the shipped definition. Store persistence
     // is covered separately by the first-launch workflow test.
     const { builtinWorkflows } = await vi.importActual<typeof import('./workflowStore')>('./workflowStore');
-    const workflow = builtinWorkflows().find(item => item.id === 'encode-chipseq-tf-dag');
+    const workflow = builtinWorkflows().find(item => item.id === 'encode-chipseq-histone');
     expect(workflow).toBeDefined();
     // sanitizeParams 全字段透传（type/options/placeholder/required/min/max/step/pattern/help）
     expect(sanitizeParams(workflow!.params)).toEqual(workflow!.params);

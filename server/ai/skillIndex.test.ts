@@ -183,3 +183,26 @@ it('shares the library reference parser between readers and ignores inline quota
     ],
   });
 });
+
+describe('HPC 任务管理内置技能索引', () => {
+  it('indexes hpc/job-troubleshooting and hpc/disk-cleanup under category hpc', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'trace-lab-hpc-skills-'));
+    try {
+      const idx = refreshSkillIndex({
+        skillsDir: path.join(process.cwd(), 'skills'),
+        indexPath: path.join(tmp, '.skill-index.json'),
+      });
+      const jobSkill = idx.skills.find(s => s.name === 'hpc-job-troubleshooting');
+      const diskSkill = idx.skills.find(s => s.name === 'hpc-disk-cleanup');
+      expect(jobSkill).toBeDefined();
+      expect(jobSkill?.category).toBe('hpc');
+      expect(diskSkill).toBeDefined();
+      expect(diskSkill?.category).toBe('hpc');
+
+      expect(searchSkillIndex(idx, '集群作业排查 LSF bjobs Slurm', 5).map(s => s.name)).toContain('hpc-job-troubleshooting');
+      expect(searchSkillIndex(idx, '磁盘空间排查 清理 quota du', 5).map(s => s.name)).toContain('hpc-disk-cleanup');
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+});

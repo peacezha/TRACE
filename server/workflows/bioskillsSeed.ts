@@ -8,22 +8,25 @@ import type { Workflow, WorkflowParam, WorkflowStep } from './workflowTypes';
 import type { FlowManifest, QcGate, ReferenceItem, SoftwareItem } from '../../shared/flowManifest';
 import { buildEnvCheckCommand } from './envCheckScript';
 
-export const BIOSKILLS_IMPORTER_VERSION = '4';
+export const BIOSKILLS_IMPORTER_VERSION = '5';
 const AGENT_CONTRACT_VERSION = '3';
 const MAX_STEP_COMMAND = 8_000;
 
 /**
- * 已停止生成的 BioSkills 流程。v4 按用户要求保留 ATAC-seq/ChIP-seq，
- * 这些目录的 SKILL.md 仍保留在 skills/ 中供 search_skills 检索知识，
- * Hi-C/CLIP-seq 不再入库，但其知识文档以及独立的 ENCODE 流程仍保留。
+ * 已停止生成的 BioSkills 流程。v5 仅保留 ENCODE 适配版 ChIP-seq / ATAC-seq，
+ * 移除重复的 BioSkills ATAC-seq / ChIP-seq 以及 DNA 甲基化全流程（保留 ENCODE-DCC WGBS/RRBS）；
+ * 这些目录的 SKILL.md 仍保留在 skills/ 中供 search_skills 检索知识。
  */
 export const BIOSKILLS_RETIRED: ReadonlySet<string> = new Set([
   'causal-genomics-pipeline', // 用户要求删除
-  'crispr-editing-pipeline', // 用户要求删除
-  'rnaseq-to-de',       // → encode-rnaseq-bulk
-  'hic-pipeline',       // → encode-hic
-  'clip-pipeline',      // → encode-eclip
-  'smrna-pipeline',     // → encode-mirnaseq
+  'crispr-editing-pipeline',  // 用户要求删除
+  'atacseq-pipeline',         // → encode-atacseq (ENCODE-adapted ATAC-seq analysis pipeline)
+  'chipseq-pipeline',         // → encode-chipseq-histone (ENCODE-adapted ChIP-seq analysis pipeline)
+  'methylation-pipeline',     // 用户要求删除（保留 ENCODE-DCC WGBS/RRBS）
+  'rnaseq-to-de',             // → encode-rnaseq-bulk
+  'hic-pipeline',             // → encode-hic
+  'clip-pipeline',            // → encode-eclip
+  'smrna-pipeline',           // → encode-mirnaseq
 ]);
 
 /** 生成步骤脚本时允许挂载的调度器参数（与 ENCODE 金标准流程一致） */

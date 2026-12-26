@@ -3,11 +3,21 @@ import { spawnSync } from 'node:child_process';
 import { builtinWorkflows } from './workflowStore';
 import { classifyWorkflowCatalog, isPendingDisposal } from '../../shared/workflowCatalog';
 import { resolveWorkflowStepGraph } from './workflowRunService';
-describe('corrected native TF ChIP-seq DAG', () => {
-  it('retains an active branch workflow and deploys the tested helper', () => {
-    const rows = builtinWorkflows(); classifyWorkflowCatalog(rows);
-    const dag = rows.find(w => w.id === 'encode-chipseq-tf-dag')!;
-    expect(isPendingDisposal(dag)).toBe(false);
+describe('corrected native TF ChIP-seq DAG (retired from default catalogue)', () => {
+  it('retains the DAG construction for includeRetired while default catalogue keeps only ENCODE-adapted ChIP-seq', () => {
+    const activeRows = builtinWorkflows(); classifyWorkflowCatalog(activeRows);
+    expect(activeRows.some(w => w.id === 'encode-chipseq-tf-dag')).toBe(false);
+    const chipAdapted = activeRows.find(w => w.id === 'encode-chipseq-histone')!;
+    expect(chipAdapted).toBeDefined();
+    expect(isPendingDisposal(chipAdapted)).toBe(false);
+    expect(chipAdapted.name).toBe('ENCODE 适配 ChIP-seq 分析流程');
+    const chipGraph = resolveWorkflowStepGraph(chipAdapted);
+    expect(chipGraph.find(s => s.stepId === 'trim')?.dependsOn).toEqual(['fastqc']);
+    expect(chipGraph.find(s => s.stepId === 'align')?.dependsOn).toEqual(['trim']);
+    expect(chipGraph.find(s => s.stepId === 'peaks')?.dependsOn).toEqual(['filter-dedup']);
+
+    const allRows = builtinWorkflows(true);
+    const dag = allRows.find(w => w.id === 'encode-chipseq-tf-dag')!;
     expect(dag.provenance?.importerVersion).toBe('chipseq-dag-v2');
     expect(dag.assets?.some(a => a.source === 'encode/chipseq_dag.py')).toBe(true);
     const graph = resolveWorkflowStepGraph(dag);

@@ -56,7 +56,7 @@ const EXPANSION_RULES: ExpansionRule[] = [
     pattern: /rna-?seq|转录组|差异表达|差异基因|表达定量|bulk\s*rna|deseq2|edger|limma/i,
     exclude: /small[- ]?rna|mirna|microrna|smrna|单细胞|scrna|single[- ]?cell|空间转录组|spatial/i,
     terms: ['rnaseq', 'rna-seq', 'differential-expression', 'deseq2', 'edger', 'featurecounts', 'hisat2', 'star', 'bulk'],
-    blueprints: ['rnaseq-to-de', 'rnaseq-qc-align', 'encode-rnaseq-bulk'],
+    blueprints: ['encode-rnaseq-bulk', 'rnaseq-to-de'],
   },
   // Small RNA / miRNA
   {
@@ -81,20 +81,20 @@ const EXPANSION_RULES: ExpansionRule[] = [
   {
     pattern: /chip-?seq|染色质免疫共沉淀|组蛋白修饰|峰值检测|call\s*peak|macs[23]/i,
     exclude: /atac-?seq|dap-?seq/i,
-    terms: ['chip-seq', 'chipseq', 'peak-calling', 'macs2', 'chipseq-qc', 'deeptools'],
-    blueprints: ['chipseq-pipeline', 'encode-chipseq-tf-dag', 'encode-chipseq-histone'],
+    terms: ['chip-seq', 'chipseq', 'peak-calling', 'macs2', 'chipseq-qc', 'deeptools', 'trim-galore', 'trimmomatic'],
+    blueprints: ['encode-chipseq-histone', 'chipseq-pipeline'],
   },
   // ATAC-seq
   {
     pattern: /atac-?seq|染色质可及|开放染色质|转座酶/i,
     terms: ['atac-seq', 'atacseq', 'peak-calling', 'macs2', 'footprint'],
-    blueprints: ['atacseq-pipeline', 'encode-atacseq'],
+    blueprints: ['encode-atacseq', 'atacseq-pipeline'],
   },
   // DAP-seq
   {
     pattern: /dap-?seq|转录因子结合/i,
     terms: ['dapseq', 'dap-seq', 'peak-calling', 'idr', 'motif'],
-    blueprints: ['builtin-dapseq-tf', 'chipseq-pipeline'],
+    blueprints: ['builtin-dapseq-tf'],
   },
   // Pathway & enrichment
   {
@@ -142,7 +142,7 @@ const EXPANSION_RULES: ExpansionRule[] = [
   {
     pattern: /甲基化|wgbs|rrbs|亚硫酸氢盐|bismark/i,
     terms: ['methylation-analysis', 'bismark', 'wgbs', 'dmr'],
-    blueprints: ['methylation-pipeline', 'encode-wgbs'],
+    blueprints: ['encode-wgbs', 'methylation-pipeline'],
   },
   // Hi-C / 3D genome
   {
@@ -208,8 +208,13 @@ const EXPANSION_RULES: ExpansionRule[] = [
   },
   {
     pattern: /作业排查|作业失败|报错排查|内存超限|term_memlimit|\boom\b|exit\s*137|pend\s*不动/i,
-    terms: ['troubleshoot', 'lsf-memory-scaling', 'bjobs'],
-    blueprints: ['builtin-job-troubleshoot'],
+    terms: ['troubleshoot', 'lsf-memory-scaling', 'bjobs', 'hpc-job-troubleshooting'],
+    blueprints: ['hpc-job-troubleshooting', 'job-troubleshooting'],
+  },
+  {
+    pattern: /磁盘空间|磁盘爆满|磁盘清理|配额超限|disk\s*quota|disk\s*cleanup|no\s*space\s*left/i,
+    terms: ['disk-cleanup', 'hpc-disk-cleanup', 'quota', 'du'],
+    blueprints: ['hpc-disk-cleanup', 'disk-cleanup'],
   },
 ];
 

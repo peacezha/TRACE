@@ -27,32 +27,116 @@ const ENGLISH_IDS: Record<string, string> = {
 };
 
 const ZH_NAMES: Record<Assay, string> = {
-  dap: 'DAP-seq 转录因子结合位点分析与质控流程（中文版）',
+  dap: 'ENCODE 适配 DAP-seq 分析流程',
   'chip-tf': 'ENCODE 转录因子 ChIP-seq 分析与质控流程（中文版）',
-  'chip-histone': 'ENCODE 组蛋白修饰 ChIP-seq 分析与质控流程（中文版）',
-  atac: 'ENCODE ATAC-seq 染色质可及性分析与质控流程（中文版）',
+  'chip-histone': 'ENCODE 适配 ChIP-seq 分析流程',
+  atac: 'ENCODE 适配 ATAC-seq 分析流程',
 };
 
 const EN_NAMES: Record<Assay, string> = {
-  dap: 'DAP-seq Transcription-Factor Binding Analysis and QC (English)',
+  dap: 'ENCODE-adapted DAP-seq analysis pipeline (English)',
   'chip-tf': 'ENCODE-aligned TF ChIP-seq Analysis and QC (English)',
-  'chip-histone': 'ENCODE-aligned Histone ChIP-seq Analysis and QC (English)',
-  atac: 'ENCODE-aligned ATAC-seq Analysis and QC (English)',
+  'chip-histone': 'ENCODE-adapted ChIP-seq analysis pipeline (English)',
+  atac: 'ENCODE-adapted ATAC-seq analysis pipeline (English)',
 };
 
 const ZH_DESCRIPTIONS: Record<Assay, string> = {
-  dap: 'DAP-seq 分析：原始序列质控、BWA MEM 比对、过滤去重、裸 gDNA 对照 MACS2 峰调用、FRiP/SPOT/TSS 质控、按转录因子与条件分组的生物学重复 IDR、可重复峰的基序富集与基因注释。',
+  dap: 'ENCODE 适配 DAP-seq 分析与质控流程：原始序列质控、BWA MEM 比对、过滤去重、裸 gDNA 对照 MACS2 峰调用、FRiP/SPOT/TSS 质控、按转录因子与条件分组的生物学重复 IDR、可重复峰的基序富集与基因注释。',
   'chip-tf': '参照 ENCODE 转录因子 ChIP-seq 分析框架：比对、过滤去重、链交叉相关性、MACS2 窄峰、FRiP 与 IDR；扩展输出 SPOT 值和 TSS 富集曲线。',
-  'chip-histone': '参照 ENCODE 组蛋白修饰 ChIP-seq 分析框架：比对、过滤去重、链交叉相关性、SPP 宽峰、FRiP 与 IDR；扩展输出 SPOT 值和 TSS 富集曲线。',
-  atac: '参照 ENCODE ATAC-seq 分析框架：Bowtie2 比对、细胞器序列去除、高质量比对筛选与去重、Tn5 插入位点校正、MACS2 开放染色质峰调用，并输出 FRiP、SPOT、TSS 富集曲线和片段长度分布。',
+  'chip-histone': 'ENCODE 适配 ChIP-seq 分析与质控流程：FastQC 原始质控、Trim Galore + Trimmomatic 去接头与质量修剪、BWA MEM 比对、过滤去重、链交叉相关性、SPP 峰调用、FRiP 与 IDR，并扩展输出 SPOT 值和 TSS 富集曲线。',
+  atac: 'ENCODE 适配 ATAC-seq 分析与质控流程：Bowtie2 比对、细胞器序列去除、高质量比对筛选与去重、Tn5 插入位点校正、MACS2 开放染色质峰调用，并输出 FRiP、SPOT、TSS 富集曲线和片段长度分布。',
 };
 
 const EN_DESCRIPTIONS: Record<Assay, string> = {
-  dap: 'DAP-seq analysis with raw-read QC, BWA-MEM alignment, filtering and deduplication, MACS2 peaks against matched naked-gDNA controls, FRiP/SPOT/TSS QC, biological-replicate IDR grouped by transcription factor and condition, and motif enrichment and gene annotation of reproducible peaks.',
+  dap: 'ENCODE-adapted DAP-seq analysis and QC pipeline: raw-read QC, BWA-MEM alignment, filtering and deduplication, MACS2 peaks against matched naked-gDNA controls, FRiP/SPOT/TSS QC, biological-replicate IDR grouped by transcription factor and condition, and motif enrichment and gene annotation of reproducible peaks.',
   'chip-tf': 'ENCODE-aligned TF ChIP-seq analysis with alignment, filtering and deduplication, strand cross-correlation, MACS2 narrow peaks, FRiP and IDR, plus extended SPOT and TSS-enrichment-profile QC.',
-  'chip-histone': 'ENCODE-aligned histone ChIP-seq analysis with alignment, filtering and deduplication, strand cross-correlation, SPP broad peaks, FRiP and IDR, plus extended SPOT and TSS-enrichment-profile QC.',
-  atac: 'ENCODE-aligned ATAC-seq analysis with Bowtie2 alignment, organelle-read removal, high-quality alignment filtering and deduplication, Tn5 insertion-site correction, MACS2 accessible-chromatin peaks, FRiP, SPOT, TSS-enrichment profiles, and fragment-size distribution.',
+  'chip-histone': 'ENCODE-adapted ChIP-seq analysis and QC pipeline: raw-read FastQC, Trim Galore + Trimmomatic adapter trimming and quality filtering, BWA-MEM alignment, filtering and deduplication, strand cross-correlation, SPP peak calling, FRiP and IDR, plus extended SPOT and TSS-enrichment-profile QC.',
+  atac: 'ENCODE-adapted ATAC-seq analysis and QC pipeline: Bowtie2 alignment, organelle-read removal, high-quality alignment filtering and deduplication, Tn5 insertion-site correction, MACS2 accessible-chromatin peaks, FRiP, SPOT, TSS-enrichment profiles, and fragment-size distribution.',
 };
+
+const CHIP_TRIM_COMMAND = `#BSUB -J chipseq_trim -n {{THREADS}} -q {{QUEUE}}
+set -euo pipefail
+module load Trimmomatic/0.32-Java-1.8.0_92 2>/dev/null || true
+module load Trim_Galore 2>/dev/null || true
+TRIMMER="\${TRIMMER:-{{TRIMMER}}}"
+[ -z "$TRIMMER" ] && TRIMMER="trim_galore+trimmomatic"
+
+run_trimmomatic() {
+  local in1="$1" in2="$2" out1="$3" out1u="$4" out2="$5" out2u="$6" log="$7"
+  local adapters=""
+  for cand in "\${EBROOTTRIMMOMATIC:-}/adapters/TruSeq3-PE-2.fa" "\${EBROOTTRIMMOMATIC:-}/adapters/TruSeq3-PE.fa" "\${EBROOTTRIMMOMATIC:-}/adapters/NexteraPE-PE.fa"; do
+    if [ -n "$cand" ] && [ -s "$cand" ]; then adapters="$cand"; break; fi
+  done
+  local clip_arg=""
+  [ -n "$adapters" ] && clip_arg="ILLUMINACLIP:\${adapters}:2:30:10:8:TRUE"
+  if command -v trimmomatic >/dev/null 2>&1; then
+    trimmomatic PE -threads {{THREADS}} -phred33 "$in1" "$in2" "$out1" "$out1u" "$out2" "$out2u" \${clip_arg:+$clip_arg} LEADING:3 TRAILING:3 SLIDINGWINDOW:4:15 MINLEN:20 2>"$log"
+  elif [ -n "\${EBROOTTRIMMOMATIC:-}" ] && ls "\${EBROOTTRIMMOMATIC}"/trimmomatic-*.jar >/dev/null 2>&1; then
+    local jar
+    jar=$(ls "\${EBROOTTRIMMOMATIC}"/trimmomatic-*.jar | head -1)
+    java -jar "$jar" PE -threads {{THREADS}} -phred33 "$in1" "$in2" "$out1" "$out1u" "$out2" "$out2u" \${clip_arg:+$clip_arg} LEADING:3 TRAILING:3 SLIDINGWINDOW:4:15 MINLEN:20 2>"$log"
+  else
+    echo "Trimmomatic executable/jar not found" >&2
+    exit 1
+  fi
+}
+
+trim_dir() {
+  local target_dir="$1"
+  [ -d "$target_dir" ] || return 0
+  cd "$target_dir"
+  mkdir -p trimmed/stage1 qc
+  shopt -s nullglob
+  for r1 in *_R1.fq.gz *_R1.fastq.gz; do
+    local suffix="_R1.fq.gz"
+    [[ "$r1" == *_R1.fastq.gz ]] && suffix="_R1.fastq.gz"
+    local s="\${r1%\${suffix}}"
+    local r2="\${s}_R2\${suffix#_R1}"
+    [ -s "$r2" ] || continue
+    if [ "$TRIMMER" = "trim_galore" ] || [ "$TRIMMER" = "trim_galore+trimmomatic" ]; then
+      trim_galore --paired --quality 20 --length 20 --cores {{THREADS}} --gzip -o trimmed/stage1 "$r1" "$r2"
+      local tg1 tg2
+      tg1=$(ls trimmed/stage1/"\${s}"*_val_1.fq.gz trimmed/stage1/"\${s}"*_val_1.fastq.gz 2>/dev/null | head -1)
+      tg2=$(ls trimmed/stage1/"\${s}"*_val_2.fq.gz trimmed/stage1/"\${s}"*_val_2.fastq.gz 2>/dev/null | head -1)
+      test -s "$tg1" && test -s "$tg2"
+      if [ "$TRIMMER" = "trim_galore" ]; then
+        mv "$tg1" trimmed/"\${s}"_R1.trimmed.fq.gz
+        mv "$tg2" trimmed/"\${s}"_R2.trimmed.fq.gz
+      else
+        run_trimmomatic "$tg1" "$tg2" trimmed/"\${s}"_R1.trimmed.fq.gz trimmed/"\${s}"_R1.unpaired.fq.gz trimmed/"\${s}"_R2.trimmed.fq.gz trimmed/"\${s}"_R2.unpaired.fq.gz qc/trim_"\${s}".log
+      fi
+    else
+      run_trimmomatic "$r1" "$r2" trimmed/"\${s}"_R1.trimmed.fq.gz trimmed/"\${s}"_R1.unpaired.fq.gz trimmed/"\${s}"_R2.trimmed.fq.gz trimmed/"\${s}"_R2.unpaired.fq.gz qc/trim_"\${s}".log
+    fi
+    test -s trimmed/"\${s}"_R1.trimmed.fq.gz && test -s trimmed/"\${s}"_R2.trimmed.fq.gz
+  done
+}
+
+trim_dir "{{INPUT_DIR}}"
+if [ -n "{{CONTROL_DIR}}" ] && [ -d "{{CONTROL_DIR}}" ] && [ "{{CONTROL_DIR}}" != "{{INPUT_DIR}}" ]; then
+  trim_dir "{{CONTROL_DIR}}"
+fi`;
+
+const CHIP_ALIGN_TRIMMED_COMMAND = `#BSUB -J chipseq_align -n {{THREADS}} -q {{QUEUE}}
+set -euo pipefail
+module load BWA/0.7.17 SAMtools/1.17
+cd {{INPUT_DIR}}
+shopt -s nullglob
+trimmed_r1=(trimmed/*_R1.trimmed.fq.gz)
+if [ "\${#trimmed_r1[@]}" -gt 0 ]; then
+  for i in "\${trimmed_r1[@]}"; do
+    base=$(basename "$i")
+    s="\${base%_R1.trimmed.fq.gz}"
+    bwa mem -t {{THREADS}} {{BWA_INDEX}} "$i" "trimmed/\${s}_R2.trimmed.fq.gz" | samtools sort -@ {{THREADS}} -o "\${s}.sorted.bam" -
+  done
+else
+  for i in *_R1.fq.gz *_R1.fastq.gz; do
+    suffix="_R1.fq.gz"
+    [[ "$i" == *_R1.fastq.gz ]] && suffix="_R1.fastq.gz"
+    s="\${i%\${suffix}}"
+    bwa mem -t {{THREADS}} {{BWA_INDEX}} "$i" "\${s}_R2\${suffix#_R1}" | samtools sort -@ {{THREADS}} -o "\${s}.sorted.bam" -
+  done
+fi`;
 
 function replaceParam(params: WorkflowParam[], param: WorkflowParam): WorkflowParam[] {
   const next = params.filter(item => item.name !== 'BLACKLIST' && item.name !== param.name);
@@ -263,6 +347,9 @@ function reportCommand(language: 'zh' | 'en', assay: Assay): string {
 
 function preflightCommand(assay: Assay): string {
   const indexCheck = assay === 'atac' ? 'test -s {{BOWTIE2_INDEX}}.1.bt2' : 'test -s {{BWA_INDEX}}.sa';
+  const trimCheck = assay === 'chip-histone'
+    ? '\ncommand -v trim_galore\n(command -v trimmomatic >/dev/null 2>&1 || module load Trimmomatic/0.32-Java-1.8.0_92 >/dev/null 2>&1)'
+    : '';
   return `set -euo pipefail
 test -d {{INPUT_DIR}}
 ${indexCheck}
@@ -273,7 +360,7 @@ command -v samtools
 command -v bedtools
 command -v computeMatrix
 command -v plotProfile
-command -v plotHeatmap`;
+command -v plotHeatmap${trimCheck}`;
 }
 
 function englishCommand(commandText: string): string {
@@ -366,24 +453,57 @@ function upgradeChinese(workflow: Workflow, assay: Assay): void {
     ];
   } else if (assay === 'chip-tf' || assay === 'chip-histone') {
     const broad = assay === 'chip-histone';
-    const peakIndex = 5;
-    const qcIndex = 6;
     workflow.steps[1].title = '原始序列质控（FastQC）';
-    workflow.steps[2].title = 'BWA MEM 比对与坐标排序';
-    workflow.steps[3].title = '高质量比对筛选与 PCR 重复去除';
-    workflow.steps[4].title = '链交叉相关性与文库复杂度质控';
+    if (broad) {
+      if (!workflow.params.some(param => param.name === 'TRIMMER')) {
+        const queueIndex = workflow.params.findIndex(param => param.name === 'QUEUE');
+        const trimmerParam: WorkflowParam = {
+          name: 'TRIMMER',
+          label: '去接头与修剪模式（Trim Galore + Trimmomatic）',
+          type: 'select',
+          options: ['trim_galore+trimmomatic', 'trim_galore', 'trimmomatic'],
+          defaultValue: 'trim_galore+trimmomatic',
+          required: false,
+          help: '默认串行执行 Trim Galore 去接头 + Trimmomatic 质量修剪；也可按需单独选择 Trim Galore 或 Trimmomatic。',
+        };
+        workflow.params.splice(queueIndex >= 0 ? queueIndex : workflow.params.length, 0, trimmerParam);
+      }
+      if (workflow.manifest) {
+        if (!workflow.manifest.software.some(item => /trim.?galore/i.test(item.name))) {
+          workflow.manifest.software.splice(1, 0, { name: 'Trim Galore', checkCmd: 'command -v trim_galore', required: true });
+        }
+        if (!workflow.manifest.software.some(item => /trimmomatic/i.test(item.name))) {
+          workflow.manifest.software.splice(2, 0, { name: 'Trimmomatic', module: 'Trimmomatic/0.32-Java-1.8.0_92', required: true });
+        }
+      }
+      workflow.keywords = Array.from(new Set([...workflow.keywords, 'Trim Galore', 'Trimmomatic', '去接头', 'adapter trimming']));
+      workflow.steps.splice(2, 0, {
+        title: '去接头与质量修剪（Trim Galore + Trimmomatic）',
+        command: CHIP_TRIM_COMMAND,
+        notes: '支持 Trim Galore + Trimmomatic 联合去接头与滑窗质量修剪（或通过 TRIMMER 参数二选一），同步处理实验组与对照 FASTQ 并输出 trimmed/*_R1/R2.trimmed.fq.gz。',
+      });
+      setStep(workflow.steps[3], 'BWA MEM 比对与坐标排序', CHIP_ALIGN_TRIMMED_COMMAND, '优先比对 trimmed/ 下去接头后的双端 FASTQ；若跳过修剪步骤则自动回退到原始 FASTQ。');
+    } else {
+      workflow.steps[2].title = 'BWA MEM 比对与坐标排序';
+    }
+    const offset = broad ? 1 : 0;
+    const peakIndex = 5 + offset;
+    const qcIndex = 6 + offset;
+    workflow.steps[3 + offset].title = '高质量比对筛选与 PCR 重复去除';
+    workflow.steps[4 + offset].title = '链交叉相关性与文库复杂度质控';
     workflow.steps[peakIndex].title = broad ? 'SPP 宽峰调用' : 'MACS2 窄峰调用';
     workflow.steps[peakIndex].command = broad
       ? workflow.steps[peakIndex].command.replace(/\n  bedtools intersect -a peaks\/"\$\{s\}"\.regionPeak -b \{\{BLACKLIST\}\} -v > peaks\/"\$\{s\}"\.peaks\.final\.bed/, '\n  cp peaks/"${s}".regionPeak peaks/"${s}".peaks.final.bed')
       : workflow.steps[peakIndex].command.replace(/\n  bedtools intersect -a peaks\/"\$\{s\}"_peaks\.narrowPeak -b \{\{BLACKLIST\}\} -v > peaks\/"\$\{s\}"\.peaks\.final\.bed/, '\n  cp peaks/"${s}"_peaks.narrowPeak peaks/"${s}".peaks.final.bed');
     workflow.steps[peakIndex].notes = '使用 Input/IgG 文库估计背景；候选峰供后续 FRiP 与 IDR 评估。';
     setStep(workflow.steps[qcIndex], '扩展质控：SPOT、TSS/基因体富集曲线与信号轨迹', qcCommand({ assay, bamGlob: '*.dedup.bam', bamSuffix: '.dedup.bam', peakSuffix: '.peaks.final.bed', fripPass: 0.01 }), '由 BED6 或 GTF/GFF 自动生成 qc/geneR1.bed；使用 computeMatrix scale-regions 生成 qc/chip.profile.pdf（720 dpi）和 qc/chip.merge.png。曲线形态受靶蛋白或组蛋白修饰类型影响，不作为 ChIP-seq 的统一强制阈值。');
-    workflow.steps[7].title = 'FRiP 与重复间 IDR 一致性评估';
-    setStep(workflow.steps[8], '生成中文分析与质控报告', reportCommand('zh', assay), '采用生物信息学规范术语；对未达标样本明确标记“文库质控失败”并列出实际失败指标。');
+    workflow.steps[7 + offset].title = 'FRiP 与重复间 IDR 一致性评估';
+    setStep(workflow.steps[8 + offset], '生成中文分析与质控报告', reportCommand('zh', assay), '采用生物信息学规范术语；对未达标样本明确标记“文库质控失败”并列出实际失败指标。');
     if (workflow.manifest) workflow.manifest.qcGates = [
-      { afterStep: 5, metric: '链交叉相关性与文库复杂度', pass: 'NSC≥1.05、RSC≥0.8、NRF≥0.8', warn: '任一关键指标低于阈值时标记文库质控失败' },
-      { afterStep: 7, metric: 'SPOT 与 TSS 富集曲线', pass: 'SPOT 值与 TSS 富集曲线均成功产出', warn: '任一产物缺失时标记文库质控失败' },
-      { afterStep: 8, metric: 'FRiP 与重复间 IDR', pass: 'FRiP≥1%，IDR rescue ratio<2', warn: 'FRiP<1% 或 IDR 不一致时标记文库质控失败' },
+      ...(broad ? [{ afterStep: 3, metric: '修剪后 reads 保留率', pass: '双端保留率 >70%', warn: '50-70%' }] : []),
+      { afterStep: 5 + offset, metric: '链交叉相关性与文库复杂度', pass: 'NSC≥1.05、RSC≥0.8、NRF≥0.8', warn: '任一关键指标低于阈值时标记文库质控失败' },
+      { afterStep: 7 + offset, metric: 'SPOT 与 TSS 富集曲线', pass: 'SPOT 值与 TSS 富集曲线均成功产出', warn: '任一产物缺失时标记文库质控失败' },
+      { afterStep: 8 + offset, metric: 'FRiP 与重复间 IDR', pass: 'FRiP≥1%，IDR rescue ratio<2', warn: 'FRiP<1% 或 IDR 不一致时标记文库质控失败' },
     ];
   } else {
     workflow.steps[1].title = '原始序列质控（FastQC）';
@@ -404,12 +524,16 @@ function upgradeChinese(workflow: Workflow, assay: Assay): void {
     ? [[], ['preflight'], ['fastqc'], ['align'], ['filter-dedup'], ['peaks'], ['peaks'], ['idr'], ['extended-qc', 'idr', 'motif-annotation']]
     : assay === 'atac'
       ? [[], ['preflight'], ['fastqc'], ['align'], ['filter-dedup'], ['peaks'], ['extended-qc']]
-      : [[], ['preflight'], ['fastqc'], ['align'], ['filter-dedup'], ['filter-dedup'], ['peaks'], ['peaks'], ['xcor', 'extended-qc', 'idr-frip']];
+      : assay === 'chip-histone'
+        ? [[], ['preflight'], ['fastqc'], ['trim'], ['align'], ['filter-dedup'], ['filter-dedup'], ['peaks'], ['peaks'], ['xcor', 'extended-qc', 'idr-frip']]
+        : [[], ['preflight'], ['fastqc'], ['align'], ['filter-dedup'], ['filter-dedup'], ['peaks'], ['peaks'], ['xcor', 'extended-qc', 'idr-frip']];
   const ids = assay === 'dap' ? ['preflight', 'fastqc', 'align', 'filter-dedup', 'peaks', 'extended-qc', 'idr', 'motif-annotation', 'report']
     : assay === 'atac' ? ['preflight', 'fastqc', 'align', 'filter-dedup', 'peaks', 'extended-qc', 'report']
-      : ['preflight', 'fastqc', 'align', 'filter-dedup', 'xcor', 'peaks', 'extended-qc', 'idr-frip', 'report'];
+      : assay === 'chip-histone'
+        ? ['preflight', 'fastqc', 'trim', 'align', 'filter-dedup', 'xcor', 'peaks', 'extended-qc', 'idr-frip', 'report']
+        : ['preflight', 'fastqc', 'align', 'filter-dedup', 'xcor', 'peaks', 'extended-qc', 'idr-frip', 'report'];
   workflow.steps.forEach((step, i) => { step.id = ids[i]; step.dependsOn = dependencies[i]; });
-  if (workflow.provenance) workflow.provenance.importerVersion = assay === 'dap' ? 'chromatin-qc-bilingual-v5' : 'chromatin-qc-bilingual-v4';
+  if (workflow.provenance) workflow.provenance.importerVersion = assay === 'dap' ? 'chromatin-qc-bilingual-v6' : assay === 'chip-histone' ? 'chromatin-qc-bilingual-v6-trim' : 'chromatin-qc-bilingual-v5';
 }
 
 function englishParam(param: WorkflowParam): WorkflowParam {
@@ -418,12 +542,13 @@ function englishParam(param: WorkflowParam): WorkflowParam {
     BWA_INDEX: 'BWA index prefix', BOWTIE2_INDEX: 'Bowtie2 index prefix', REF_FA: 'Reference genome FASTA',
     TSS_BED: 'Gene regions for the TSS profile (BED6/GTF/GFF)', GENES_BED: 'Gene annotation, BED/GFF',
     GENOME_SIZE: 'MACS2 effective genome size', MOTIF_DB: 'Motif database in MEME format',
-    ORGANELLE_REGEX: 'Organelle chromosome-name pattern', QUEUE: 'Queue', THREADS: 'Threads',
+    ORGANELLE_REGEX: 'Organelle chromosome-name pattern', TRIMMER: 'Adapter trimming mode (Trim Galore + Trimmomatic)', QUEUE: 'Queue', THREADS: 'Threads',
     DAP_SAMPLE_SHEET: 'DAP biological-replicate and matched-control sheet (TSV)', IDR_THRESHOLD: 'Global IDR threshold', IDR_PEAK_PVALUE: 'Permissive p-value threshold for IDR candidate peaks',
   };
   const help: Record<string, string> = {
     TSS_BED: 'Required. Provide a strand-aware BED6 file such as geneR1.bed, or a matching GTF/GFF; gene regions are extracted automatically.', GENOME_SIZE: 'Use hs, mm, or a numeric effective genome size.',
     ORGANELLE_REGEX: 'Adjust this pattern to the mitochondrial and chloroplast chromosome names in the selected assembly; leave empty to retain organelle reads.',
+    TRIMMER: 'Default runs Trim Galore adapter trimming followed by Trimmomatic quality filtering; you may also select either tool alone.',
     DAP_SAMPLE_SHEET: 'Required columns: sample, target, condition, replicate, bam, control_bam. Provide at least two independent replicates per target/condition. bam must be sample.dedup.bam; specify the matched naked-gDNA control explicitly. Relative BAM paths are resolved against INPUT_DIR.',
     IDR_PEAK_PVALUE: 'IDR uses separate permissive candidate peaks, not pre-filtered final peaks. Default p=0.001; adjust to the experimental design. This is a TRACE DAP-seq extension, not an official ENCODE workflow.',
   };
@@ -443,7 +568,7 @@ function englishClone(source: Workflow, assay: Assay, now: number): Workflow {
   const titles: Record<Assay, string[]> = {
     dap: ['Preflight: software, inputs, and references', 'Raw-read QC with FastQC', 'BWA-MEM alignment and coordinate sorting', 'High-quality alignment filtering and PCR duplicate removal', 'MACS2 narrow-peak calling with matched naked-gDNA controls and IDR candidates', 'Extended QC: FRiP, SPOT, TSS/gene-body profile, and signal tracks', 'Biological-replicate IDR reproducibility assessment', 'Motif enrichment and peak-to-gene annotation', 'Generate the English analysis and QC report'],
     'chip-tf': ['Preflight: software, inputs, and references', 'Raw-read QC with FastQC', 'BWA-MEM alignment and coordinate sorting', 'High-quality alignment filtering and PCR duplicate removal', 'Strand cross-correlation and library-complexity QC', 'MACS2 narrow-peak calling', 'Extended QC: SPOT, TSS/gene-body profile, and signal tracks', 'FRiP and cross-replicate IDR reproducibility', 'Generate the English analysis and QC report'],
-    'chip-histone': ['Preflight: software, inputs, and references', 'Raw-read QC with FastQC', 'BWA-MEM alignment and coordinate sorting', 'High-quality alignment filtering and PCR duplicate removal', 'Strand cross-correlation and library-complexity QC', 'SPP broad-peak calling', 'Extended QC: SPOT, TSS/gene-body profile, and signal tracks', 'FRiP and cross-replicate IDR reproducibility', 'Generate the English analysis and QC report'],
+    'chip-histone': ['Preflight: software, inputs, and references', 'Raw-read QC with FastQC', 'Adapter trimming and quality filtering (Trim Galore + Trimmomatic)', 'BWA-MEM alignment and coordinate sorting', 'High-quality alignment filtering and PCR duplicate removal', 'Strand cross-correlation and library-complexity QC', 'SPP broad-peak calling', 'Extended QC: SPOT, TSS/gene-body profile, and signal tracks', 'FRiP and cross-replicate IDR reproducibility', 'Generate the English analysis and QC report'],
     atac: ['Preflight: software, inputs, and references', 'Raw-read QC with FastQC', 'Bowtie2 alignment and coordinate sorting', 'Organelle-read removal, high-quality alignment filtering, and deduplication', 'Tn5 insertion-site correction and MACS2 accessible-chromatin peak calling', 'QC: TSS/gene-body profile, FRiP, SPOT, fragment-size distribution, and signal tracks', 'Generate the English analysis and QC report'],
   };
   clone.steps.forEach((step, index) => {
@@ -478,6 +603,11 @@ function englishClone(source: Workflow, assay: Assay, now: number): Workflow {
       { afterStep: 4, metric: 'Alignment quality and library complexity', pass: 'Project high-quality-alignment and post-deduplication retention criteria met', warn: 'Library QC failed when a required metric is below its threshold' },
       { afterStep: 6, metric: 'FRiP, SPOT, and TSS-enrichment profile', pass: 'FRiP ≥5% and complete SPOT/TSS-profile outputs', warn: 'Library QC failed when a required metric is missing or FRiP <5%' },
       { afterStep: 7, metric: 'DAP biological-replicate IDR', pass: 'At least two independent replicates per group, with reproducible peaks passing the global IDR threshold', warn: 'Downstream analysis is not recommended with a single replicate, zero reproducible peaks, missing evidence, or an IDR computation failure' },
+    ] : assay === 'chip-histone' ? [
+      { afterStep: 3, metric: 'Read retention after trimming', pass: 'Paired-end read retention >70%', warn: '50-70%' },
+      { afterStep: 6, metric: 'Strand cross-correlation and library complexity', pass: 'NSC ≥1.05, RSC ≥0.8, and NRF ≥0.8', warn: 'Library QC failed when a required metric is below its threshold' },
+      { afterStep: 8, metric: 'SPOT and TSS-enrichment profile', pass: 'Both the SPOT value and TSS-enrichment profile are produced', warn: 'Library QC failed when either required output is missing' },
+      { afterStep: 9, metric: 'FRiP and cross-replicate IDR', pass: 'FRiP ≥1% and IDR rescue ratio <2', warn: 'Library QC failed when FRiP or IDR reproducibility does not meet the criterion' },
     ] : [
       { afterStep: 5, metric: 'Strand cross-correlation and library complexity', pass: 'NSC ≥1.05, RSC ≥0.8, and NRF ≥0.8', warn: 'Library QC failed when a required metric is below its threshold' },
       { afterStep: 7, metric: 'SPOT and TSS-enrichment profile', pass: 'Both the SPOT value and TSS-enrichment profile are produced', warn: 'Library QC failed when either required output is missing' },

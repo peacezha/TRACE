@@ -52,14 +52,14 @@ describe('内置流程分类映射', () => {
       for (const r of w.manifest?.references || []) { check(r.name); check(r.source); }
       for (const q of w.manifest?.qcGates || []) { check(q.metric); check(q.pass); check(q.warn); check(q.onFail); }
     }
-    expect(workflows.length).toBeGreaterThanOrEqual(56);
+    expect(workflows.length).toBe(49);
     expect([...new Set(missing)]).toEqual([]);
     expect(JSON.stringify(workflows)).toBe(before);
   });
-  it('58 个内置流程全部有映射，且分类名都在 WORKFLOW_CATEGORIES 内', async () => {
+  it('49 个内置流程全部有映射，且分类名都在 WORKFLOW_CATEGORIES 内', async () => {
     const store = await freshStore();
     const keys = Object.keys(store.BUILTIN_CATEGORIES);
-    expect(keys).toHaveLength(58);
+    expect(keys).toHaveLength(52);
     for (const category of Object.values(store.BUILTIN_CATEGORIES)) {
       expect(WORKFLOW_CATEGORIES).toContain(category);
     }
@@ -67,10 +67,10 @@ describe('内置流程分类映射', () => {
     for (const seed of store.builtinWorkflows()) {
       expect(store.BUILTIN_CATEGORIES[seed.id]).toBeTruthy();
     }
-    // 35 个 BioSkills 种子 id 全部覆盖（6 条与 ENCODE 金标准重复的已退役）
+    // 32 个 BioSkills 种子 id 全部覆盖（9 条与 ENCODE 适配流程重复或用户移除的已退役）
     const { generateBioskillsWorkflows } = await import('./bioskillsSeed');
     const generated = await generateBioskillsWorkflows(path.join(process.cwd(), 'skills'));
-    expect(generated.length).toBe(35);
+    expect(generated.length).toBe(32);
     for (const workflow of generated) {
       expect(store.BUILTIN_CATEGORIES[workflow.id]).toBeTruthy();
     }
@@ -79,7 +79,7 @@ describe('内置流程分类映射', () => {
   it('ENCODE 中英文内置流程全部映射到转录组与表观调控', async () => {
     const store = await freshStore();
     const encodeIds = [
-      'encode-chipseq-tf-dag', 'encode-chipseq-histone', 'encode-rnaseq-bulk', 'encode-atacseq',
+      'encode-chipseq-histone', 'encode-rnaseq-bulk', 'encode-atacseq',
       'encode-dnaseseq', 'encode-wgbs', 'encode-hic', 'encode-chiapet', 'encode-mirnaseq',
       'encode-eclip', 'encode-longread-rnaseq',
       'encode-chipseq-histone-en', 'encode-atacseq-en',
@@ -89,6 +89,9 @@ describe('内置流程分类映射', () => {
       expect(seedIds).toContain(id);
       expect(store.BUILTIN_CATEGORIES[id]).toBe('转录组与表观调控');
     }
+    expect(seedIds).not.toContain('encode-chipseq-tf-dag');
+    expect(seedIds).not.toContain('builtin-job-troubleshoot');
+    expect(seedIds).not.toContain('builtin-disk-cleanup');
   });
 
   it('抽查：代表性 id 映射到正确分类', async () => {
@@ -122,7 +125,6 @@ describe('新装（无存储）种子注入', () => {
     const pending = { ...retired, id: 'old-paper', name: '旧文献流程', source: 'user' as const,
       lifecycle: { state: 'pending_disposal' as const, origin: 'user' as const, updatedAt: 0 } };
     const list = await store.loadWorkflows();
-    list.find(w => w.id === 'bioskills-atacseq-pipeline')!.lifecycle = pending.lifecycle;
     await store.saveWorkflows([...list, retired, pending]);
     await fs.writeFile(deletedFile(), JSON.stringify(['bioskills-chipseq-pipeline']));
     const resultDir = path.join(state.tmpRoot, 'runs', 'existing');
@@ -157,7 +159,8 @@ describe('新装（无存储）种子注入', () => {
     const migrated = await store.loadWorkflows();
     expect(migrated.some(w => w.id === 'encode-chipseq-tf')).toBe(false);
     expect(migrated.find(w => w.id === customized.id)?.name).toBe(customized.name);
-    expect(migrated.some(w => w.id === 'encode-chipseq-tf-dag')).toBe(true);
+    expect(migrated.some(w => w.id === 'encode-chipseq-histone')).toBe(true);
+    expect(migrated.some(w => w.id === 'encode-chipseq-tf-dag')).toBe(false);
     const backupDir = path.join(state.tmpRoot, 'workflows', 'deleted-definitions');
     const backups = await fs.readdir(backupDir);
     expect(backups).toHaveLength(1);
@@ -166,31 +169,40 @@ describe('新装（无存储）种子注入', () => {
     expect(restarted.some(w => w.id === 'encode-chipseq-tf')).toBe(false);
     expect(restarted.find(w => w.id === customized.id)?.provenance?.customized).toBe(true);
   });
-  it('56 个内置流程照常入库且全部带分类', async () => {
+  it('46 个活跃预定义流程（含 3 个自动归档英文别名共 49 条内置）照常入库且全部带分类', async () => {
     const store = await freshStore();
     const list = await store.loadWorkflows();
     const builtins = list.filter(w => w.source === 'builtin');
-    expect(builtins).toHaveLength(56);
+    expect(builtins).toHaveLength(49);
+    const activeBuiltins = builtins.filter(w => w.lifecycle?.state !== 'pending_disposal');
+    expect(activeBuiltins).toHaveLength(46);
     expect(builtins.every(w => Boolean(w.category))).toBe(true);
-    expect(builtins.find(w => w.id === 'builtin-rnaseq-qc-align')?.category).toBe('转录组与表观调控');
+    expect(builtins.find(w => w.id === 'encode-rnaseq-bulk')?.category).toBe('转录组与表观调控');
     expect(builtins.find(w => w.id === 'bioskills-metagenomics-pipeline')?.category).toBe('微生物与病原分析');
-    // 13 个 ENCODE 内置流程（含 2 个英文版）一并入库
+    // 12 个 ENCODE 内置流程（含 2 个英文版）一并入库
     const encodeBuiltins = builtins.filter(w => w.id.startsWith('encode-'));
-    expect(encodeBuiltins).toHaveLength(13);
+    expect(encodeBuiltins).toHaveLength(12);
     expect(encodeBuiltins.every(w => w.category === '转录组与表观调控')).toBe(true);
-    const chipseq = builtins.find(w => w.id === 'encode-chipseq-tf-dag');
-    // chip/atac/rnaseq 四条已恢复为 TRACE 原生参数式流程（串行 9 步，无 caper/genome TSV）
+    const chipseq = builtins.find(w => w.id === 'encode-chipseq-histone');
+    expect(chipseq?.name).toBe('ENCODE 适配 ChIP-seq 分析流程');
+    // 10 步（含 Trim Galore + Trimmomatic 去接头步骤）
     expect(chipseq?.steps.length).toBe(10);
     expect(chipseq?.steps[0]?.title).toContain('运行前检查');
     expect(chipseq?.steps[0]?.command).toContain('command -v hotspot2.sh');
+    expect(chipseq?.steps[0]?.command).toContain('command -v trim_galore');
     expect(chipseq?.steps[0]?.command).not.toContain('caper');
+    expect(chipseq?.steps[2]?.title).toContain('Trim Galore + Trimmomatic');
     expect(chipseq?.manifest?.qcGates.length).toBeGreaterThan(0);
+    // 已迁移到技能库或移除的条目不再出现在内置流程中
+    for (const removedId of ['builtin-job-troubleshoot', 'builtin-disk-cleanup', 'builtin-rnaseq-qc-align', 'bioskills-methylation-pipeline', 'bioskills-atacseq-pipeline', 'bioskills-chipseq-pipeline', 'encode-chipseq-tf-dag']) {
+      expect(builtins.some(w => w.id === removedId)).toBe(false);
+    }
   });
 
-  it('13 条 ENCODE 定义都有固定来源、可解析 DAG 与真实上游入口', async () => {
+  it('12 条 ENCODE 定义都有固定来源、可解析 DAG 与真实上游入口', async () => {
     const store = await freshStore();
     const encode = store.builtinWorkflows().filter(workflow => workflow.id.startsWith('encode-'));
-    expect(encode).toHaveLength(13);
+    expect(encode).toHaveLength(12);
     for (const workflow of encode) {
       expect(workflow.provenance?.sourceUrl).toMatch(/^https:\/\//);
       expect(workflow.provenance?.sourceRef).toBeTruthy();
@@ -202,16 +214,14 @@ describe('新装（无存储）种子注入', () => {
       expect(new Set(graph.map(step => step.stepId)).size).toBe(graph.length);
     }
 
-    // 原生参数式四条：直接指定参考文件路径，不走 genome TSV / caper
-    const tf = encode.find(workflow => workflow.id === 'encode-chipseq-tf-dag')!;
-    expect(tf.provenance?.provider).toBe('trace_lab-native');
-    expect(tf.steps.map(step => step.title).join(' ')).toContain('MACS2 窄峰调用');
-    expect(tf.steps.map(step => step.title).join(' ')).toContain('IDR');
-    expect(tf.params.map(param => param.name)).toEqual(expect.arrayContaining(['INPUT_DIR', 'CONTROL_DIR', 'BWA_INDEX', 'REF_FA', 'TSS_BED', 'GENOME_SIZE']));
-    expect(tf.params.map(param => param.name)).not.toContain('BLACKLIST');
-
-    const histone = encode.find(workflow => workflow.id === 'encode-chipseq-histone')!;
-    expect(histone.steps.map(step => step.title).join(' ')).toContain('SPP 宽峰调用');
+    // ENCODE 适配 ChIP-seq（含 Trim Galore + Trimmomatic 去接头与 SPP 峰调用，不走 genome TSV / caper）
+    const chip = encode.find(workflow => workflow.id === 'encode-chipseq-histone')!;
+    expect(chip.provenance?.provider).toBe('trace_lab-native');
+    expect(chip.steps.map(step => step.title).join(' ')).toContain('Trim Galore + Trimmomatic');
+    expect(chip.steps.map(step => step.title).join(' ')).toContain('SPP 宽峰调用');
+    expect(chip.steps.map(step => step.title).join(' ')).toContain('IDR');
+    expect(chip.params.map(param => param.name)).toEqual(expect.arrayContaining(['INPUT_DIR', 'CONTROL_DIR', 'BWA_INDEX', 'REF_FA', 'TSS_BED', 'TRIMMER']));
+    expect(chip.params.map(param => param.name)).not.toContain('BLACKLIST');
 
     const rna = encode.find(workflow => workflow.id === 'encode-rnaseq-bulk')!;
     expect(rna.steps.map(step => step.title).join(' ')).toContain('STAR alignment');
@@ -308,7 +318,7 @@ describe('内置流程删除持久化', () => {
     const cached = await store.loadWorkflows();
     expect(cached.some(w => w.id === 'builtin-blast')).toBe(false);
     // 其余内置流程不受影响
-    expect(reloaded.filter(w => w.source === 'builtin')).toHaveLength(55);
+    expect(reloaded.filter(w => w.source === 'builtin')).toHaveLength(48);
   });
 
   it('删除 BioSkills 流程后“重启”也不复活', async () => {
@@ -320,7 +330,7 @@ describe('内置流程删除持久化', () => {
     const reloaded = await store.loadWorkflows();
     expect(reloaded.some(w => w.id === 'bioskills-gwas-pipeline')).toBe(false);
     expect(reloaded.some(w => w.id === 'bioskills-cnv-pipeline')).toBe(true);
-    expect(reloaded.filter(w => w.source === 'builtin')).toHaveLength(55);
+    expect(reloaded.filter(w => w.source === 'builtin')).toHaveLength(48);
   });
 
   it('删除用户自建流程不登记 deleted 清单', async () => {
@@ -331,7 +341,7 @@ describe('内置流程删除持久化', () => {
     await expect(fs.readFile(deletedFile(), 'utf-8')).rejects.toMatchObject({ code: 'ENOENT' });
     const reloaded = await store.loadWorkflows();
     expect(reloaded.some(w => w.id === created.id)).toBe(false);
-    expect(reloaded.filter(w => w.source === 'builtin')).toHaveLength(56);
+    expect(reloaded.filter(w => w.source === 'builtin')).toHaveLength(49);
   });
 
   it('mergeGeneratedBioskills 不复活 deleted 清单中的种子（残留项直接移除）', async () => {
