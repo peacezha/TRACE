@@ -17,8 +17,12 @@ describe('DAP/ChIP/ATAC bilingual QC workflows', () => {
     expect(workflow).toBeDefined();
     const serialized = JSON.stringify(workflow);
     expect(workflow!.params.some(param => param.name === 'TSS_BED')).toBe(true);
+    expect(workflow!.params.some(param => param.name === 'SPOT_SUBSAMPLE_READS')).toBe(true);
     expect(workflow!.params.some(param => param.name === 'BLACKLIST')).toBe(false);
-    expect(serialized).toContain('hotspot2.sh');
+    expect(workflow!.assets?.some(asset => asset.remotePath === 'tools/encode_spot.py')).toBe(true);
+    expect(serialized).toContain('encode_spot.py');
+    expect(serialized).toContain('--subsample');
+    expect(serialized).not.toContain('hotspot2.sh');
     expect(serialized).toContain('*.SPOT.txt');
     expect(serialized).toContain('computeMatrix scale-regions');
     expect(serialized).toContain('-R qc/geneR1.bed -b 3000 -a 3000 -m 5000 --skipZeros');
@@ -95,6 +99,50 @@ describe('DAP/ChIP/ATAC bilingual QC workflows', () => {
       expect(result.status, result.stderr).toBe(0);
       expect(fs.readFileSync(output, 'utf8')).toBe(fs.readFileSync(source, 'utf8'));
       expect(fs.readFileSync(provenance, 'utf8')).toContain('mode\tBED6');
+    } finally {
+      fs.rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it('computes ENCODE two-pass tag-centric SPOT accurately and writes standard outputs via encode_spot.py', () => {
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'trace_lab-encode-spot-'));
+    try {
+      const runner = path.join(temp, 'test_spot.py');
+      const outDir = path.join(temp, 'out');
+      const encodeDir = path.join(process.cwd(), 'pipelines', 'encode');
+      fs.writeFileSync(runner, `
+import json, os, random, sys
+sys.path.insert(0, ${JSON.stringify(encodeDir)})
+import encode_spot as es
+
+rng = random.Random(42)
+chrom_sizes = {'chr1': 5_000_000}
+centers = [rng.randint(50_000, 4_950_000) for _ in range(100)]
+sig = [max(0, min(4_999_999, int(rng.gauss(rng.choice(centers), 80)))) for _ in range(12_000)]
+bg = [rng.randint(0, 4_999_999) for _ in range(18_000)]
+spot_sig, n_sig, tih_sig, h_sig = es.compute_spot_python_two_pass({'chr1': sorted(sig + bg)}, chrom_sizes)
+
+noise = sorted(rng.randint(0, 4_999_999) for _ in range(30_000))
+spot_bg, n_bg, tih_bg, h_bg = es.compute_spot_python_two_pass({'chr1': noise}, chrom_sizes)
+
+es.write_outputs(${JSON.stringify(outDir)}, 'demo', spot_sig, 8_000_000, n_sig, tih_sig, h_sig, 'encode-hotspot-two-pass-py', 5_000_000, 42, False, 0.05)
+print(json.dumps({'spot_sig': spot_sig, 'spot_bg': spot_bg, 'hotspots': len(h_sig)}))
+`);
+      const res = spawnSync(process.platform === 'win32' ? 'python' : 'python3', [runner], { encoding: 'utf8' });
+      expect(res.status, res.stderr).toBe(0);
+      const parsed = JSON.parse(res.stdout.trim());
+      expect(parsed.spot_sig).toBeGreaterThan(0.35);
+      expect(parsed.spot_bg).toBeLessThan(0.15);
+      expect(parsed.spot_sig).toBeGreaterThan(parsed.spot_bg * 3);
+      expect(parsed.hotspots).toBeGreaterThan(50);
+
+      const spotTxt = fs.readFileSync(path.join(outDir, 'demo.SPOT.txt'), 'utf8').trim();
+      expect(Number(spotTxt)).toBeCloseTo(parsed.spot_sig, 3);
+      expect(fs.readFileSync(path.join(outDir, 'demo.spot.out'), 'utf8')).toContain('hotspot tags');
+      expect(fs.readFileSync(path.join(outDir, 'demo.hotspots.bed'), 'utf8')).toContain('hotspot_1');
+      const meta = JSON.parse(fs.readFileSync(path.join(outDir, 'demo.spot_meta.json'), 'utf8'));
+      expect(meta.subsample_target).toBe(5_000_000);
+      expect(meta.total_mapped_reads).toBe(8_000_000);
     } finally {
       fs.rmSync(temp, { recursive: true, force: true });
     }

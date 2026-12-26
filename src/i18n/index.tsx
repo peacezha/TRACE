@@ -467,6 +467,7 @@ const UI_PHRASES: ReadonlyArray<readonly [string, string]> = [
   ['蛋白代谢与多组学', 'Proteomics, Metabolomics & Multi-omics'],
   ['微生物与病原分析', 'Microbiome & Pathogen Analysis'],
   ['基因编辑与 CRISPR', 'Gene Editing & CRISPR'],
+  ['序列比对', 'Sequence alignment'],
   ['任务管理与通用工具', 'Job Management & Utilities'],
   ['全部分类', 'All categories'],
   ['未分类', 'Uncategorized'],

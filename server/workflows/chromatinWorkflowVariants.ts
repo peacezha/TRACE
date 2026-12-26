@@ -273,7 +273,9 @@ ${bamList}
   inpeak=$(bedtools intersect -a "$b" -b peaks/"\${s}"${spec.peakSuffix} -u | samtools view -c -${spec.assay === 'dap' ? '' : ' || true'})
   printf '%s\\t%s\\t%s\\n' "$s" "$total" "$inpeak" >> qc/frip.tsv
   samtools view -H "$b" | awk -F'\\t' '/^@SQ/{split($2,a,":");split($3,c,":");print a[2]"\\t0\\t"c[2]}' > qc/"\${s}".chrom.sizes.bed
-  hotspot2.sh -c qc/"\${s}".chrom.sizes.bed "$b" hotspots/"\${s}"
+  SPOT_SUBSAMPLE="{{SPOT_SUBSAMPLE_READS}}"
+  [ -z "$SPOT_SUBSAMPLE" ] && SPOT_SUBSAMPLE=5000000
+  python3 <RUN>/tools/encode_spot.py --bam "$b" --out-dir hotspots/"\${s}" --sample "$s" --subsample "$SPOT_SUBSAMPLE" --seed 42 --threads {{THREADS}} --dupok ${spec.assay === 'atac' ? 'true' : 'false'}
   spot_file=$(find hotspots/"\${s}" -type f -name '*.SPOT.txt' | head -1)
   test -s "$spot_file"
   printf '%s\\t%s\\n' "$s" "$(tr -d '[:space:]' < "$spot_file")" >> qc/spot.tsv
@@ -355,7 +357,8 @@ test -d {{INPUT_DIR}}
 ${indexCheck}
 test -s {{REF_FA}}
 test -s "{{TSS_BED}}"
-command -v hotspot2.sh
+command -v python3
+test -s <RUN>/tools/encode_spot.py
 command -v samtools
 command -v bedtools
 command -v computeMatrix
@@ -387,12 +390,12 @@ function commonManifest(workflow: Workflow, language: 'zh' | 'en'): void {
     source: language === 'zh' ? '用户提供 geneR1.bed，或由同版本 GTF/GFF 自动提取' : 'Provide geneR1.bed or extract gene regions automatically from a matching GTF/GFF',
     required: true,
   });
-  const hotspot = workflow.manifest.software.find(item => /hotspot2/i.test(item.name));
-  if (hotspot) {
-    hotspot.checkCmd = 'command -v hotspot2.sh';
-    hotspot.required = true;
-  } else {
-    workflow.manifest.software.push({ name: 'Hotspot2', checkCmd: 'command -v hotspot2.sh', required: true });
+  workflow.manifest.software = workflow.manifest.software.filter(item => !/hotspot2/i.test(item.name));
+  if (!workflow.manifest.software.some(item => /python\s*3/i.test(item.name))) {
+    workflow.manifest.software.push({ name: 'Python 3', checkCmd: 'command -v python3', required: true });
+  }
+  if (!workflow.manifest.software.some(item => /rthurman\/hotspot/i.test(item.name))) {
+    workflow.manifest.software.push({ name: 'Hotspot (rthurman/hotspot, optional)', checkCmd: 'command -v hotspot', required: false });
   }
 }
 
@@ -410,6 +413,27 @@ function upgradeChinese(workflow: Workflow, assay: Assay): void {
     ORGANELLE_REGEX: '细胞器染色体名称模式（线粒体+叶绿体）', QUEUE: '作业队列', THREADS: '线程数',
   };
   workflow.params = workflow.params.map(param => ({ ...param, label: zhLabels[param.name] || param.label }));
+  if (!workflow.params.some(param => param.name === 'SPOT_SUBSAMPLE_READS')) {
+    const queueIndex = workflow.params.findIndex(param => param.name === 'QUEUE');
+    const spotParam: WorkflowParam = {
+      name: 'SPOT_SUBSAMPLE_READS',
+      label: 'SPOT 随机抽样读段数（ENCODE 5M 标准）',
+      type: 'number',
+      defaultValue: '5000000',
+      min: 10000,
+      max: 100000000,
+      required: false,
+      help: '遵循 ENCODE Quality Metrics 与 rthurman/hotspot 规范：默认随机抽样 5,000,000 条比对 reads 计算 SPOT（不足 5M 时使用全部 reads），避免逐碱基全基因组扫描耗时过长。',
+    };
+    workflow.params.splice(queueIndex >= 0 ? queueIndex : workflow.params.length, 0, spotParam);
+  }
+  if (!(workflow.assets || []).some(a => a.remotePath === 'tools/encode_spot.py')) {
+    workflow.assets = [...(workflow.assets || []), {
+      source: 'encode/encode_spot.py',
+      remotePath: 'tools/encode_spot.py',
+      label: 'ENCODE 5M 随机抽样 SPOT 计算工具（rthurman/hotspot 模型）',
+    }];
+  }
   commonManifest(workflow, 'zh');
 
   const preflight = workflow.steps[0];
@@ -542,13 +566,14 @@ function englishParam(param: WorkflowParam): WorkflowParam {
     BWA_INDEX: 'BWA index prefix', BOWTIE2_INDEX: 'Bowtie2 index prefix', REF_FA: 'Reference genome FASTA',
     TSS_BED: 'Gene regions for the TSS profile (BED6/GTF/GFF)', GENES_BED: 'Gene annotation, BED/GFF',
     GENOME_SIZE: 'MACS2 effective genome size', MOTIF_DB: 'Motif database in MEME format',
-    ORGANELLE_REGEX: 'Organelle chromosome-name pattern', TRIMMER: 'Adapter trimming mode (Trim Galore + Trimmomatic)', QUEUE: 'Queue', THREADS: 'Threads',
+    ORGANELLE_REGEX: 'Organelle chromosome-name pattern', TRIMMER: 'Adapter trimming mode (Trim Galore + Trimmomatic)', SPOT_SUBSAMPLE_READS: 'SPOT random subsample reads (ENCODE 5M standard)', QUEUE: 'Queue', THREADS: 'Threads',
     DAP_SAMPLE_SHEET: 'DAP biological-replicate and matched-control sheet (TSV)', IDR_THRESHOLD: 'Global IDR threshold', IDR_PEAK_PVALUE: 'Permissive p-value threshold for IDR candidate peaks',
   };
   const help: Record<string, string> = {
     TSS_BED: 'Required. Provide a strand-aware BED6 file such as geneR1.bed, or a matching GTF/GFF; gene regions are extracted automatically.', GENOME_SIZE: 'Use hs, mm, or a numeric effective genome size.',
     ORGANELLE_REGEX: 'Adjust this pattern to the mitochondrial and chloroplast chromosome names in the selected assembly; leave empty to retain organelle reads.',
     TRIMMER: 'Default runs Trim Galore adapter trimming followed by Trimmomatic quality filtering; you may also select either tool alone.',
+    SPOT_SUBSAMPLE_READS: 'Follows ENCODE Quality Metrics and rthurman/hotspot: randomly subsamples 5,000,000 mapped reads for SPOT (or uses all reads when below 5M), avoiding slow per-base whole-genome scans.',
     DAP_SAMPLE_SHEET: 'Required columns: sample, target, condition, replicate, bam, control_bam. Provide at least two independent replicates per target/condition. bam must be sample.dedup.bam; specify the matched naked-gDNA control explicitly. Relative BAM paths are resolved against INPUT_DIR.',
     IDR_PEAK_PVALUE: 'IDR uses separate permissive candidate peaks, not pre-filtered final peaks. Default p=0.001; adjust to the experimental design. This is a TRACE DAP-seq extension, not an official ENCODE workflow.',
   };
@@ -616,7 +641,16 @@ function englishClone(source: Workflow, assay: Assay, now: number): Workflow {
   }
   clone.createdAt = now;
   clone.updatedAt = now;
-  clone.assets = clone.assets?.map(asset => ({ ...asset, label: asset.remotePath === 'tools/encode_native_report.py' ? 'Deterministic analysis and QC report generator' : asset.remotePath === 'tools/dapseq_idr.py' ? 'DAP-seq biological-replicate IDR analysis helper' : asset.label }));
+  clone.assets = clone.assets?.map(asset => ({
+    ...asset,
+    label: asset.remotePath === 'tools/encode_native_report.py'
+      ? 'Deterministic analysis and QC report generator'
+      : asset.remotePath === 'tools/encode_spot.py'
+        ? 'ENCODE 5M subsampled SPOT calculator (rthurman/hotspot model)'
+        : asset.remotePath === 'tools/dapseq_idr.py'
+          ? 'DAP-seq biological-replicate IDR analysis helper'
+          : asset.label,
+  }));
   if (clone.provenance) clone.provenance.importerVersion = assay === 'dap' ? 'chromatin-qc-bilingual-v5-en' : 'chromatin-qc-bilingual-v3-en';
   return clone;
 }

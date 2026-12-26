@@ -49,7 +49,7 @@ const [
   CATEGORY_PROTEOM_METAB,
   CATEGORY_MICROBE,
   CATEGORY_CRISPR,
-  CATEGORY_OPS,
+  CATEGORY_ALIGNMENT,
 ] = WORKFLOW_CATEGORIES;
 
 /**
@@ -118,8 +118,8 @@ export const BUILTIN_CATEGORIES: Record<string, string> = {
   'builtin-hidog-vector-trace': CATEGORY_CRISPR,
   'builtin-hidog-amplicon': CATEGORY_CRISPR,
   'bioskills-crispr-screen-pipeline': CATEGORY_CRISPR,
-  // 任务管理与通用工具（集群作业排查与磁盘空间清理已迁移至 skills/hpc/ 技能库）
-  'builtin-blast': CATEGORY_OPS,
+  // 序列比对（集群作业排查与磁盘空间清理已迁移至 skills/hpc/ 技能库）
+  'builtin-blast': CATEGORY_ALIGNMENT,
 };
 
 /** 读取用户删除过的内置种子 id（文件缺失/损坏时视为空）。 */

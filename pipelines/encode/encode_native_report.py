@@ -217,8 +217,9 @@ def build_qc_rows(data, language='zh', assay=''):
             r = spot[s]
             if len(r) >= 2:
                 v = round(int(r[2]) / int(r[1]), 4) if len(r) >= 3 and int(r[1]) else float(r[1])
-                # SPOT is a Hotspot2 diagnostic here. A universal pass threshold is not
-                # established for DAP-seq, ChIP-seq, or ATAC-seq, so display it neutrally.
+                # SPOT is computed via ENCODE 5M random subsampling (rthurman/hotspot two-pass model).
+                # A universal pass threshold is not established for DAP-seq, ChIP-seq, or ATAC-seq,
+                # so display it neutrally.
                 sym, css = ('●', 'na')
                 rows.append((labels['SPOT'], s, v, sym, css))
         if s in tss and len(tss[s]) >= 2:

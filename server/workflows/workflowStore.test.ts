@@ -99,7 +99,7 @@ describe('内置流程分类映射', () => {
     expect(store.BUILTIN_CATEGORIES['bioskills-gwas-pipeline']).toBe('基因组与变异分析');
     expect(store.BUILTIN_CATEGORIES['bioskills-tcr-pipeline']).toBe('单细胞与免疫分析');
     expect(store.BUILTIN_CATEGORIES['builtin-hidog-vector-trace']).toBe('基因编辑与 CRISPR');
-    expect(store.BUILTIN_CATEGORIES['builtin-blast']).toBe('任务管理与通用工具');
+    expect(store.BUILTIN_CATEGORIES['builtin-blast']).toBe('序列比对');
     expect(store.BUILTIN_CATEGORIES['encode-chipseq-tf']).toBe('转录组与表观调控');
     expect(store.BUILTIN_CATEGORIES['encode-rampage']).toBeUndefined();
     expect(store.builtinWorkflows().some(workflow => workflow.id === 'encode-rampage')).toBe(false);
@@ -188,8 +188,9 @@ describe('新装（无存储）种子注入', () => {
     // 10 步（含 Trim Galore + Trimmomatic 去接头步骤）
     expect(chipseq?.steps.length).toBe(10);
     expect(chipseq?.steps[0]?.title).toContain('运行前检查');
-    expect(chipseq?.steps[0]?.command).toContain('command -v hotspot2.sh');
+    expect(chipseq?.steps[0]?.command).toContain('encode_spot.py');
     expect(chipseq?.steps[0]?.command).toContain('command -v trim_galore');
+    expect(chipseq?.steps[0]?.command).not.toContain('hotspot2.sh');
     expect(chipseq?.steps[0]?.command).not.toContain('caper');
     expect(chipseq?.steps[2]?.title).toContain('Trim Galore + Trimmomatic');
     expect(chipseq?.manifest?.qcGates.length).toBeGreaterThan(0);
@@ -220,7 +221,7 @@ describe('新装（无存储）种子注入', () => {
     expect(chip.steps.map(step => step.title).join(' ')).toContain('Trim Galore + Trimmomatic');
     expect(chip.steps.map(step => step.title).join(' ')).toContain('SPP 宽峰调用');
     expect(chip.steps.map(step => step.title).join(' ')).toContain('IDR');
-    expect(chip.params.map(param => param.name)).toEqual(expect.arrayContaining(['INPUT_DIR', 'CONTROL_DIR', 'BWA_INDEX', 'REF_FA', 'TSS_BED', 'TRIMMER']));
+    expect(chip.params.map(param => param.name)).toEqual(expect.arrayContaining(['INPUT_DIR', 'CONTROL_DIR', 'BWA_INDEX', 'REF_FA', 'TSS_BED', 'TRIMMER', 'SPOT_SUBSAMPLE_READS']));
     expect(chip.params.map(param => param.name)).not.toContain('BLACKLIST');
 
     const rna = encode.find(workflow => workflow.id === 'encode-rnaseq-bulk')!;
@@ -270,7 +271,7 @@ describe('内置流程编辑保护（provenance.customized）', () => {
     const blast = reloaded.find(w => w.id === 'builtin-blast')!;
     expect(blast.name).toBe('我的 BLAST 定制版');
     expect(blast.provenance?.customized).toBe(true);
-    expect(blast.category).toBe('任务管理与通用工具');
+    expect(blast.category).toBe('序列比对');
   });
 
   it('编辑 BioSkills 流程后 reload 不回滚', async () => {
@@ -299,7 +300,7 @@ describe('内置流程编辑保护（provenance.customized）', () => {
     const reloaded = await store.loadWorkflows();
     const migrated = reloaded.find(w => w.id === 'builtin-blast')!;
     expect(migrated.name).toBe('BLAST 同源比对流程');
-    expect(migrated.category).toBe('任务管理与通用工具');
+    expect(migrated.category).toBe('序列比对');
   });
 });
 

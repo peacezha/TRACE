@@ -228,7 +228,7 @@ export const WORKFLOW_CATEGORIES = [
   '蛋白代谢与多组学',
   '微生物与病原分析',
   '基因编辑与 CRISPR',
-  '任务管理与通用工具',
+  '序列比对',
 ] as const;
 
 export interface Workflow {
